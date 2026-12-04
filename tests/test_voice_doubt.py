@@ -14,7 +14,6 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-import pytest
 
 from v2m.core.audit import voice_doubt_count
 from v2m.core.notes import VOICE_DOUBT_CONFIDENCE, interpret
@@ -127,13 +126,6 @@ def test_a_clean_live_note_carries_no_doubt():
     assert _live_note(0.05).voice_doubt is False
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def test_the_notes_table_names_the_doubt_in_words(qapp):
     """A per-note fact, in words: a colour alone would not carry it."""
     from v2m.core.grid import BeatGrid
@@ -142,7 +134,7 @@ def test_the_notes_table_names_the_doubt_in_words(qapp):
     from v2m.core.notes import Note
     from v2m.core.pipeline import AnalysisResult
     from v2m.core.tempo import TempoResult
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     set_language("fr")
     panel = ResultsPanel()
@@ -170,7 +162,7 @@ def test_the_roll_outlines_a_doubtful_note_without_moving_it(qapp):
     from PyQt6.QtCore import Qt
 
     from v2m.core.notes import Note
-    from v2m.gui.widgets import PianoRoll
+    from v2m.gui.roll import PianoRoll
 
     roll = PianoRoll()
     doubtful = Note(0.1, 0.4, 60, 0.45, voice_doubt=True)
@@ -190,7 +182,7 @@ def test_a_repaint_keeps_the_doubt_outline(qapp):
     from PyQt6.QtCore import Qt
 
     from v2m.core.notes import Note
-    from v2m.gui.widgets import PianoRoll
+    from v2m.gui.roll import PianoRoll
 
     roll = PianoRoll()
     doubtful = Note(0.1, 0.4, 60, 0.45, voice_doubt=True)

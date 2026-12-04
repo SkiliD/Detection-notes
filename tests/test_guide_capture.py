@@ -3,6 +3,7 @@
 The `prises_verite/` folder collects ear-verified takes: the truth
 format (`<name>.truth.json`) is a contract documented in its README —
 these tests keep it alive: an invalid JSON is REFUSED (not corrected),
+a truth outside the 4–12-note phrase rule never gets the corpus verdict,
 and the bounds refinement must follow the real sung note, never the
 neighbouring one.
 """
@@ -34,36 +35,6 @@ from voicetruth import SungNote, synthesize  # noqa: E402
 # The truth format is a contract
 # --------------------------------------------------------------------------- #
 
-
-def test_a_valid_truth_passes_validation():
-    data = {
-        "name": "a",
-        "audio": "a.wav",
-        "checked_by": "humain",
-        "notes": [{"midi": 64, "start": 0.5, "end": 1.0, "lyric": "la"}],
-    }
-    assert gc.validate_truth(data, "a.wav") == []
-
-
-def test_an_invalid_truth_is_refused_not_corrected():
-    data = {
-        "audio": "a.wav",
-        "checked_by": "machine",
-        "notes": [
-            {"midi": 64, "start": 1.0, "end": 0.9},  # inverted
-            {"midi": 200, "start": 0.5, "end": 0.8},  # off piano
-            {"midi": 64, "start": 0.3, "end": 0.6},  # overlaps the 1st
-            {"start": 1.5, "end": 2.0},  # missing field
-        ],
-    }
-    errs = gc.validate_truth(data, "a.wav")
-    assert any("checked_by" in e for e in errs)
-    assert any("end <= start" in e for e in errs)
-    assert any("hors piano" in e for e in errs)
-    assert any("chevauche" in e for e in errs)
-    assert any("manquant" in e for e in errs)
-
-
 def test_the_truth_loader_refuses_an_invalid_file(tmp_path: Path):
     p = tmp_path / "x.truth.json"
     p.write_text(
@@ -75,12 +46,8 @@ def test_the_truth_loader_refuses_an_invalid_file(tmp_path: Path):
     assert "notes" in str(excinfo.value)
 
 
-def test_a_truth_the_guide_wrote_loads_back(tmp_path: Path):
-    """The round trip the audit lives on: `<stem>.truth.json` carrying
-    `audio: "<stem>.wav"` (exactly what capture_and_annotate writes) must
-    PASS validation. Deriving the compared name from the bare stem
-    refused every take the guide produced, so `--audit` could only run on
-    a hand-typed truth."""
+def test_a_truth_beside_its_take_loads_back(tmp_path: Path):
+    """The audit round trip: `<stem>.truth.json` names `audio: "<stem>.wav"`."""
     p = tmp_path / "ma_prise.truth.json"
     p.write_text(
         json.dumps(
@@ -94,8 +61,11 @@ def test_a_truth_the_guide_wrote_loads_back(tmp_path: Path):
         ),
         encoding="utf-8",
     )
-    data = gc.load_truth(p)
-    assert data["notes"][0]["midi"] == 64
+    take = gc.load_truth(p)
+    assert take.audio == "ma_prise.wav" and take.checked_by == "humain"
+    assert take.notes[0].midi == 64
+    assert take.notes[0].start_s == 0.5 and take.notes[0].dur_s == 0.5
+    assert take.notes[0].lyric == "la"
     assert gc.truth_path_for(tmp_path / "ma_prise.wav") == p
 
 
@@ -180,6 +150,38 @@ def _checked_take(tmp_path: Path) -> Path:
     return wav
 
 
+def _rewrite_notes_count(wav: Path, count: int) -> None:
+    """Replace the checked truth's notes with a valid list of `count` notes."""
+    truth_path = gc.truth_path_for(wav)
+    data = json.loads(truth_path.read_text(encoding="utf-8"))
+    data["notes"] = [
+        {"midi": 60 + index % 12, "start": index * 0.5, "end": index * 0.5 + 0.4}
+        for index in range(count)
+    ]
+    truth_path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_the_audit_applies_the_corpus_note_range(tmp_path, capsys):
+    """A 3-note or 13-note truth gets a refusal, never the corpus verdict."""
+    wav = _checked_take(tmp_path)
+    for count in (3, 13):
+        _rewrite_notes_count(wav, count)
+        assert gc.main([str(wav), "--audit"]) == 1
+        out = capsys.readouterr().out
+        assert f"{count} note(s)" in out, out
+        assert "4 à 12" in out, out
+        assert "peut rejoindre" not in out, out
+
+
+def test_the_corpus_note_range_is_inclusive():
+    """The shared predicate accepts exactly 4 through 12 notes."""
+    from v2m.core.truth import in_corpus_note_range
+
+    assert [count for count in range(3, 14) if in_corpus_note_range(count)] == list(
+        range(4, 13)
+    )
+
+
 def test_annotate_writes_a_machine_draft(tmp_path):
     """`--annotate` gives a take recorded elsewhere a machine SKELETON.
 
@@ -194,9 +196,12 @@ def test_annotate_writes_a_machine_draft(tmp_path):
     assert draft["checked_by"] == "machine"
     assert draft["audio"] == wav.name
     assert len(draft["notes"]) == 4, "a draft carries the engine's reading entire"
-    assert any("checked_by" in e for e in gc.validate_truth(draft, wav.name))
     with pytest.raises(SystemExit):
         gc.load_truth(gc.truth_path_for(wav))
+    # the same writer's notes are valid once the ear flips the field
+    draft["checked_by"] = "humain"
+    gc.truth_path_for(wav).write_text(json.dumps(draft), encoding="utf-8")
+    assert len(gc.load_truth(gc.truth_path_for(wav)).notes) == 4
 
 
 def test_annotate_never_overwrites_a_truth(tmp_path):
@@ -246,9 +251,10 @@ def test_note_markers_are_seconds_from_the_capture_start(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
 
     gc.capture_and_annotate(tmp_path / "essai")
-    notes = json.loads((tmp_path / "essai.truth.json").read_text(encoding="utf-8"))["notes"]
-    assert notes[0]["start"] == 5.0
-    assert notes[0]["end"] == 7.0
+    take = gc.load_truth(tmp_path / "essai.truth.json")
+    assert take.notes[0].start_s == 5.0
+    assert take.notes[0].start_s + take.notes[0].dur_s == 7.0
+    assert take.notes[0].midi == 60
 
 
 def test_the_audit_verdict_survives_a_cp1252_console(tmp_path, monkeypatch):

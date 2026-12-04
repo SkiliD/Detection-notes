@@ -5,7 +5,7 @@ Offline absorbs the global tuning offset BEFORE rounding, the live rounds
 its raw median: the same plateau read by two roundings is THE dominant
 family of ±1 label gaps between the live counter and the JSON (measured
 on the real takes: 19/37, 10/24, 13/21). The live snap, applied at each
-note's close in `LiveTake._apply_grid_policy` (the sole owner of the live
+note's close by `core.live_grid.publish` (the sole owner of the live
 policy), reads `LiveNote.dev` — the live twin of `Note.deviation`.
 
 What the test pins:
@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from v2m.core import live_session
+from v2m.core import live_grid, live_session
+from v2m.core.grid import BeatGrid
 from v2m.core.liveseg import LiveNote
 
 
@@ -132,31 +133,32 @@ def test_an_ambiguous_live_note_snaps_toward_the_scale(monkeypatch):
 def test_closed_note_keeps_its_facts_when_the_detected_key_changes(monkeypatch):
     from types import SimpleNamespace
 
-    from v2m.core.intonation_live import LiveIntonation
+    from v2m.core.intonation import LiveIntonation
     from v2m.core.keys import KeyCandidate
 
     keys = iter(["C", "D", "C"])
     monkeypatch.setattr(
-        live_session,
+        live_grid,
         "detect_key",
         lambda notes: SimpleNamespace(best=KeyCandidate(next(keys), "major", 1.0)),
     )
-    take = live_session.LiveTake()
     summary = LiveIntonation()
     first = LiveNote(start=0.0, end=0.3, midi=66, dev=-0.4)
     notes = [first]
-    take._apply_grid_policy(notes, 0.3)
+    published = live_grid.publish(notes, 0.3, current=BeatGrid(None))
+    grid, moved = published.grid, published.snapped
     summary.add(first)
-    published = (first.midi, first.dev, first.snap_st)
+    facts = (first.midi, first.dev, first.snap_st)
     expected_summary = summary.summary()
     for index in [1, 2]:
         notes.append(LiveNote(start=index * 0.4, end=index * 0.4 + 0.3, midi=60))
-        take._apply_grid_policy(notes, index * 0.4 + 0.3)
-        assert (first.midi, first.dev, first.snap_st) == published
+        published = live_grid.publish(notes, index * 0.4 + 0.3, current=grid)
+        grid, moved = published.grid, moved + published.snapped
+        assert (first.midi, first.dev, first.snap_st) == facts
         current = LiveIntonation()
         current.add(first)
         assert current.summary() == expected_summary
-    assert take.snapped_notes == 1
+    assert moved == 1
 
 
 def test_a_clear_live_note_stays_itself(monkeypatch):

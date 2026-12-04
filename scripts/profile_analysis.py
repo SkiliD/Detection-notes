@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import cProfile
 import json
-import pstats
 import sys
 import tempfile
 import time
@@ -218,7 +217,11 @@ def top_functions(profiler: cProfile.Profile) -> list[FuncCost]:
     but flagged: `own` marks the code of this project, which is the only
     part the table's reader can actually change.
     """
-    stats = pstats.Stats(profiler).stats  # {(file, line, func): (cc, nc, tt, ct, ...)}
+    # cProfile.Profile.stats IS the merged table: pstats' own load_stats()
+    # does nothing but call create_stats() and read this attribute, which
+    # typeshed declares here but not on pstats.Stats.
+    profiler.create_stats()
+    stats = profiler.stats  # {(file, line, func): (cc, nc, tt, ct, callers)}
     out: list[FuncCost] = []
     for (filename, lineno, func), values in stats.items():
         if filename.endswith(".py"):
@@ -272,7 +275,8 @@ def print_table(m: Measurement, runs: int, profile_top: int) -> None:
     )
 
     print(
-        f"\n{'Stage':<{LABEL_WIDTH}} {'Start':>5} {'Time':>9} {'Share':>7} {'Real time':>10} {'Mem peak':>9}"
+        f"\n{'Stage':<{LABEL_WIDTH}} {'Start':>5} {'Time':>9} {'Share':>7} "
+        f"{'Real time':>10} {'Mem peak':>9}"
     )
     print("-" * (TABLE_WIDTH + 10))
     for row in m.rows:
@@ -390,11 +394,17 @@ def _force_utf8_stdout() -> None:
     the measuring work; the test runs it with a UTF-8 pipe, the user's
     console is not always so kind.
     """
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, ValueError):
-        pass  # not a reconfigurable stream (redirect, IDE, old Python)
+    # `sys.stdout` is typed as TextIO, which carries no `reconfigure`: the
+    # method belongs to the TextIOWrapper a console actually is, so it is
+    # looked up on the stream instead of assumed.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue  # not a reconfigurable stream (redirect, IDE, old Python)
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -404,7 +414,9 @@ def main(argv: list[str] | None = None) -> int:
         description="Times every analysis stage (tempo, pYIN, segmentation, "
         "tonalité, accords, export) et affiche un tableau.",
     )
-    parser.add_argument("audio", nargs="?", default=DEFAULT_AUDIO, help="Audio file (default: demo.wav)")
+    parser.add_argument(
+        "audio", nargs="?", default=DEFAULT_AUDIO, help="Audio file (default: demo.wav)"
+    )
     parser.add_argument("--repeat", type=int, default=1, help="Runs to average (default: 1)")
     parser.add_argument(
         "--no-warmup",
@@ -414,7 +426,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", action="store_true", help="Add the cProfile table (own time)")
     parser.add_argument("--top", type=int, default=12, help="cProfile table rows (default: 12)")
     parser.add_argument("--json", help="Write the measurements to this JSON file")
-    parser.add_argument("--output", help="Keep the exported artifacts in this folder (else: temporary)")
+    parser.add_argument(
+        "--output", help="Keep the exported artifacts in this folder (else: temporary)"
+    )
     args = parser.parse_args(argv)
 
     path = Path(args.audio)

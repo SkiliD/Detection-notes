@@ -13,6 +13,8 @@ from __future__ import annotations
 from v2m.gui.audition_controller import (
     AuditionController,
     AuditionRequest,
+    AuditionTick,
+    PlaybackTick,
 )
 
 PIANO = "piano"
@@ -27,6 +29,9 @@ class FakePlayback:
         self.play_calls: list[str] = []
         self.fail = False
         self.stopped = 0
+        self.playing = False
+        self.at = 0.0
+        self.duration = 0.0
 
     def set_sources(self, piano=None, voice=None) -> None:
         self.piano = piano
@@ -40,6 +45,9 @@ class FakePlayback:
 
     def stop(self) -> None:
         self.stopped += 1
+
+    def position(self) -> float:
+        return self.at
 
 
 def _note(index: int = 3) -> AuditionRequest:
@@ -264,3 +272,60 @@ def test_cancel_and_completion_on_an_idle_controller_are_no_ops():
     assert not controller.active
     assert (cancelled.previous, cancelled.active) == (None, None)
     assert (completed.previous, completed.active) == (None, None)
+
+
+def test_a_stopping_tick_reports_the_second_clip_observed():
+    """A drag's first completion STARTS clip 2 inside the same tick, so the
+    observer decision comes back WITH the transition — a caller that reads
+    the adapter afterwards races the clip it just started."""
+    playback = FakePlayback()
+    controller = AuditionController(playback)
+    controller.start(_drag())
+
+    tick = controller.observe_stopped()
+
+    assert isinstance(tick, AuditionTick)
+    assert tick.keep_observing is True
+    assert tick.transition.active == ("result", 5)
+    assert playback.play_calls == [PIANO, PIANO]
+
+
+def test_a_stopping_tick_without_an_audition_observes_nothing():
+    playback = FakePlayback()
+    controller = AuditionController(playback)
+
+    tick = controller.observe_stopped()
+
+    assert tick.keep_observing is False
+    assert tick.transition.active is None
+    assert tick.transition.previous is None
+    assert playback.play_calls == []
+
+
+def test_a_playing_tick_carries_the_position_and_no_transition():
+    playback = FakePlayback()
+    playback.playing = True
+    playback.at = 1.25
+    playback.duration = 3.0
+    controller = AuditionController(playback)
+
+    tick = controller.observe()
+
+    assert isinstance(tick, PlaybackTick)
+    assert (tick.position, tick.duration) == (1.25, 3.0)
+    assert tick.transition is None
+    assert tick.keep_observing is False
+
+
+def test_an_idle_tick_carries_the_audition_facts():
+    playback = FakePlayback()
+    playback.duration = 3.0
+    controller = AuditionController(playback)
+    controller.start(_drag())
+
+    tick = controller.observe()
+
+    assert tick.position is None
+    assert tick.transition is not None
+    assert tick.transition.active == ("result", 5)
+    assert tick.keep_observing is True

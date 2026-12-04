@@ -6,7 +6,7 @@ import queue
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 import numpy as np
 
@@ -211,19 +211,19 @@ def load_file(path: str, sr: int = SR) -> np.ndarray:
     Raises AudioLoadError with a clear message on missing, empty or
     undecodable input instead of leaking a low-level exception.
     """
-    p = Path(path)
-    if not p.exists():
-        raise AudioLoadError(tr("err missing file").format(path=p))
+    path_obj = Path(path)
+    if not path_obj.exists():
+        raise AudioLoadError(tr("err missing file").format(path=path_obj))
     try:
         import librosa
 
-        y, _ = librosa.load(str(p), sr=sr, mono=True)
+        y, _ = librosa.load(str(path_obj), sr=sr, mono=True)
     except AudioLoadError:
         raise
     except Exception as e:
-        raise AudioLoadError(tr("err undecodable").format(name=p.name, e=e)) from e
+        raise AudioLoadError(tr("err undecodable").format(name=path_obj.name, e=e)) from e
     if len(y) == 0:
-        raise AudioLoadError(tr("err empty file").format(name=p.name))
+        raise AudioLoadError(tr("err empty file").format(name=path_obj.name))
     return np.asarray(y, dtype=np.float32)
 
 
@@ -237,10 +237,10 @@ def save_file(signal: np.ndarray, path: str, sr: int = SR) -> str:
     """
     import soundfile as sf
 
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(p), np.asarray(signal, dtype=np.float32), sr, subtype="PCM_16")
-    return str(p)
+    path_obj = Path(path)
+    path_obj.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(path_obj), np.asarray(signal, dtype=np.float32), sr, subtype="PCM_16")
+    return str(path_obj)
 
 
 @dataclass
@@ -267,11 +267,11 @@ class LiveCapture:
     blocksize: int = 1024  # ~23 ms per block
     sr: int = SR  # analysis sample rate
     gate_rms: float = GATE_RMS  # the silence gate (blocks below it are mute)
-    on_block: Optional[Callable[[np.ndarray, float], None]] = None
+    on_block: Callable[[np.ndarray, float], None] | None = None
     # The InputStream opener (same contract as `sd.InputStream`). None = the
     # real device; a replay or a test injects its own fake — never by
     # patching `audio_io.sd` while a GUI capture might read it.
-    stream_factory: Optional[StreamFactory] = None
+    stream_factory: StreamFactory | None = None
     device: int | None = None  # None delegates to PortAudio's current default
     # Open the endpoint in RAW (WASAPI exclusive) mode: shared mode is where
     # the driver's audio effects chain runs, so exclusive is the only way past
@@ -285,7 +285,7 @@ class LiveCapture:
     # closed stream is set back to None; both call sites re-guard.
     _stream: Any = None
     _queue: queue.Queue = field(default_factory=queue.Queue, repr=False)
-    _worker: Optional[threading.Thread] = field(default=None, repr=False)
+    _worker: threading.Thread | None = field(default=None, repr=False)
     _n_samples: int = field(default=0, repr=False)
     # Real-time honesty counters: a block QUEUED by the callback is not a
     # block HANDLED. `_n_dropped` counts the backlog abandoned at a stop;
@@ -297,6 +297,13 @@ class LiveCapture:
     # sampling rides the loop that already exists, and a mid-take starvation
     # that the stop-time snapshot never sees is still in the number.
     _worst_drain: float = field(default=1.0, repr=False)
+    # A block the DSP REFUSED (its `on_block` raised) is not lost audio:
+    # the callback already archived it and the final analysis reads it.
+    # The LIVE reading has a hole exactly there, and `dropped` /
+    # `drain_progress` stay clean through it — so this count and the last
+    # message are the only witness the take can report.
+    _n_block_errors: int = field(default=0, repr=False)
+    _last_block_error: str = field(default="", repr=False)
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001
         if status:
@@ -325,6 +332,10 @@ class LiveCapture:
             try:
                 on_block(block, t)
             except Exception as e:  # one bad block must not end the capture
+                # ... but it must not vanish either: the take carries the
+                # count and the message to the stop-time status line
+                self._n_block_errors += 1
+                self._last_block_error = str(e)
                 print(f"[live] {e}")
             finally:
                 self._n_drained += 1
@@ -341,6 +352,22 @@ class LiveCapture:
     def dropped(self) -> int:
         """Blocks the drain abandoned (a stop past the join timeout)."""
         return self._n_dropped
+
+    @property
+    def failed_blocks(self) -> int:
+        """Blocks the live DSP REFUSED (their `on_block` raised).
+
+        Not lost audio: the callback archived the block, so the offline
+        analysis reads the take whole. What is lost is the LIVE reading of
+        it, at a place the take's other numbers cannot show — a take that
+        refused blocks still reads `dropped` 0 and progress 1.0.
+        """
+        return self._n_block_errors
+
+    @property
+    def last_block_error(self) -> str:
+        """The last refused block's message (what the status line names)."""
+        return self._last_block_error
 
     @property
     def drain_min(self) -> float:

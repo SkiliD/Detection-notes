@@ -18,13 +18,6 @@ from v2m.core.pipeline import AnalysisResult
 from v2m.core.pitch import PitchTrack
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def result(suspect=False):
     times = np.arange(100) * 0.02
     midis = np.full(100, 60.0)
@@ -54,8 +47,8 @@ def win(qapp):
 
     window = MainWindow()
     window.result = result(True)
-    window._signal_cache = {"guide.wav": np.ones(2 * SR, dtype=np.float32)}
-    window._show_result(window.result)
+    window.cache_signal("guide.wav", np.ones(2 * SR, dtype=np.float32))
+    window.show_result(window.result)
     window.show()
     qapp.processEvents()
     yield window
@@ -86,7 +79,7 @@ def test_audition_plays_only_the_target_and_advances_on_stop(win, monkeypatch):
     monkeypatch.setattr(win.playback, "play", lambda mode="piano", t=0: played.append(mode) or True)
     page.btn_guide.click()
     assert played == ["voice"]
-    assert page._selected_note_indices() == [1]
+    assert page.selected_note_indices() == [1]
     assert page._guide_listening
     assert len(win.playback.voice) == SR
     win.stop_playback()
@@ -95,7 +88,7 @@ def test_audition_plays_only_the_target_and_advances_on_stop(win, monkeypatch):
     assert not page.tools_toggle.isChecked()
     assert not page.group_adjust.isHidden()
     assert page.group_export.isHidden()
-    assert page._selected_note_indices() == [1]
+    assert page.selected_note_indices() == [1]
     assert page.btn_guide.text() == tr("ui export")
 
 
@@ -116,7 +109,7 @@ def test_completed_phrase_advances_without_an_explicit_stop(win, monkeypatch):
     monkeypatch.setattr(win.playback, "play", lambda mode="piano", t=0: True)
     page.btn_guide.click()
     assert page._guide_listening
-    win._on_play_tick()
+    win._play_timer.timeout.emit()
     assert not page._guide_listening
     assert page.btn_guide.text() == tr("ui guide review")
     assert not page.group_listen.isHidden()
@@ -138,7 +131,7 @@ def test_skip_exports_without_forcing_listening_or_an_edit(win, monkeypatch):
     QTest.mouseClick(page.btn_guide_skip, Qt.MouseButton.LeftButton)
     page.btn_guide.click()
     assert exported == [True]
-    assert page._selected_note_indices() == []
+    assert page.selected_note_indices() == []
 
 
 def test_clean_missing_audio_and_new_take_reset(win):
@@ -183,14 +176,14 @@ def multiple_passages():
 def test_passages_are_reviewed_in_order_with_explicit_advancement(win, monkeypatch):
     page = win.page_results
     win.result = multiple_passages()
-    win._show_result(win.result)
+    win.show_result(win.result)
     monkeypatch.setattr(win.playback, "play", lambda mode="piano", t=0: True)
     assert page._guide_targets == [[0], [1]]
     assert tr("ui guide progress").format(current=1, total=2) in page.label_guide.text()
     for index in (0, 1):
         assert page.btn_guide.text() == tr("ui guide listen passage")
         page.btn_guide.click()
-        assert page._selected_note_indices() == [index]
+        assert page.selected_note_indices() == [index]
         win.stop_playback()
         page.btn_guide.click()
         assert page._guide_index == index
@@ -201,7 +194,7 @@ def test_passages_are_reviewed_in_order_with_explicit_advancement(win, monkeypat
             assert page._guide_index == 0
             page.btn_guide.click()
             assert page._guide_index == 1
-            assert page._selected_note_indices() == [1]
+            assert page.selected_note_indices() == [1]
             assert page.group_adjust.isHidden()
     assert page.btn_guide.text() == tr("ui export")
     assert page.btn_guide_skip.isHidden()
@@ -223,7 +216,7 @@ def test_new_reading_rebuilds_passages_without_old_indices(win):
 def test_correcting_a_passage_recomputes_the_remaining_doubts(win, monkeypatch):
     page = win.page_results
     win.result = multiple_passages()
-    win._show_result(win.result)
+    win.show_result(win.result)
     monkeypatch.setattr(win.playback, "play", lambda mode="piano", t=0: True)
     page.btn_guide.click()
     win.stop_playback()
@@ -245,7 +238,7 @@ def test_correcting_a_passage_recomputes_the_remaining_doubts(win, monkeypatch):
 def test_skip_from_a_multiple_passage_review_offers_export(win, monkeypatch):
     page = win.page_results
     win.result = multiple_passages()
-    win._show_result(win.result)
+    win.show_result(win.result)
     monkeypatch.setattr(win.playback, "play", lambda mode="piano", t=0: True)
     page.btn_guide.click()
     page.btn_guide_skip.click()

@@ -73,8 +73,10 @@ prises_live/
 *.pdf
 *.json
 *.csv
-# NB: the repo tracks no .json/.csv/.pdf today; should a JSON config file
-# ever be tracked, negotiate it here with a !.
+# NB: `*.json` hides CONFIG files too, which is how `scripts/lots.toml` came
+# to exist. The tracked exceptions are listed below (`tests/reference/`,
+# `web/`, `prises_verite/*.fingerprint.json`); a NEW json a clone must carry
+# gets its own `!` here — or is written as TOML.
 
 # exceptions: keep a possibly versioned sample audio, and the test
 # artifacts reference (tests/reference/artifacts.json, see AGENTS.md):
@@ -128,19 +130,20 @@ docker-compose.override.yml
 /wide-*.png
 # the home page's before/after captures: evidence for a UI review, not sources
 /page-prise-*.png
-# Root docs: only the two READMEs are sources. The local working files
-# (AGENTS.md, CONTEXT.md, SKILLS.md, constraints.txt) and any other root
-# .md/.txt — audit, diagnostic or proposal reports, the throwaway notes about
-# the problems being worked on — stay machine-local: ignored, so git never
-# proposes them (not selectable, not addable).
+# Root docs: only the two READMEs and the install pin are sources. The local
+# working files (AGENTS.md, CONTEXT.md, SKILLS.md) and any other root .md/.txt
+# — audit, diagnostic or proposal reports, the throwaway notes about the
+# problems being worked on — stay machine-local: ignored, so git never proposes
+# them (not selectable, not addable). `constraints.txt` is the exception: CI
+# installs with it, so a clone must carry it.
 /AGENTS.md
 /CONTEXT.md
 /SKILLS.md
-/constraints.txt
 /*.md
 /*.txt
 !/README.md
 !/README.fr.md
+!/constraints.txt
 /_dbg.log
 /out_dir
 adr/

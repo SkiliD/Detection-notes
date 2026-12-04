@@ -22,14 +22,9 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QVBoxLayout, QWidget
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
+from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
 
 def _page(played: list[int] | None = None):
@@ -123,6 +118,37 @@ def test_the_needle_scale_names_both_directions_in_the_active_language(qapp):
 # --------------------------------------------------------------------------- #
 # The history is a row of playable chips
 # --------------------------------------------------------------------------- #
+
+
+def _text_axis(label, host) -> float:
+    """The horizontal axis of the TEXT, not of a full-width label widget."""
+    left = label.mapTo(host, QPoint(0, 0)).x()
+    if label.alignment() & Qt.AlignmentFlag.AlignHCenter:
+        return left + label.width() / 2
+    return left + label.fontMetrics().horizontalAdvance(label.text()) / 2
+
+
+@pytest.mark.parametrize("width", [640, 1280])
+def test_the_history_title_shares_the_card_and_empty_state_center(qapp, width):
+    """The heading is centered on the answer card, like its empty state."""
+    page = _page()
+    host = _host(page)
+    try:
+        host.resize(width, 800)
+        page.retranslate()
+        qapp.processEvents()
+        assert page.label_history.isVisible()
+        assert page.label_history_empty.isVisible()
+        assert not page.history_chips
+        card_axis = (
+            page.box_answer.mapTo(host, QPoint(0, 0)).x() + page.box_answer.width() / 2
+        )
+        title_axis = _text_axis(page.label_history, host)
+        empty_axis = _text_axis(page.label_history_empty, host)
+        assert abs(title_axis - card_axis) <= 2, (title_axis, card_axis)
+        assert abs(empty_axis - card_axis) <= 2, (empty_axis, card_axis)
+    finally:
+        host.close()
 
 
 def test_a_confirmed_note_becomes_a_playable_chip(qapp):

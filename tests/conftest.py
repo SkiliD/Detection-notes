@@ -13,6 +13,14 @@ from v2m.gui import main_window, widgets
 SR = 22_050
 
 
+@pytest.fixture(scope="module")
+def qapp():
+    """The one QApplication a GUI test module builds its widgets under."""
+    from tests.qt_app import qt_app
+
+    return qt_app()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _sandbox_language_file(tmp_path_factory):
     """The suite never reads or writes the user's language/theme preferences.
@@ -222,3 +230,64 @@ def silence(dur_s: float, sr: int = SR) -> np.ndarray:
 @pytest.fixture
 def sr() -> int:
     return SR
+
+
+def destroy_window(window) -> None:
+    """Close a test window and let Qt delete its C++ tree before the next test.
+
+    `close()` hides a window, it never deletes it: the tree survives until the
+    collector happens to break the Python cycles around it. The deletion goes
+    through Qt's own event loop (`deleteLater` + one pass) rather than
+    `sip.delete`: destroying the window straight from Python takes the process
+    down with a segmentation fault in `sip.delete`, measured on the first live
+    test that had just run a capture.
+    """
+    window.close()
+    window.deleteLater()
+    _flush_deferred_deletes()
+
+
+def _flush_deferred_deletes() -> None:
+    """Run the deferred deletes now.
+
+    `processEvents()` alone leaves a DeferredDelete queued (Qt holds a strong
+    reference on it), so the tree would outlive the test it belongs to.
+    """
+    from PyQt6.QtCore import QCoreApplication, QEvent
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.fixture(autouse=True)
+def _each_test_window_is_destroyed():
+    """Destroy the windows a test built, at the moment that test ends.
+
+    Measured without it: `tests/test_live_gui.py` alone carried 1 328 live
+    widgets at its peak and 763 at its end, because every closed window stays
+    alive in a cycle. Only HIDDEN windows are taken, so a module-scoped
+    fixture's window — shown, and still open while its module runs — is never
+    touched; a test's own window is closed (or never shown) by the time its
+    teardown runs.
+    """
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication, QMainWindow
+
+    app = QApplication.instance()
+    yield
+    if app is None:
+        return
+    from PyQt6 import sip
+
+    for window in list(app.topLevelWidgets()):
+        if sip.isdeleted(window) or window.isVisible():
+            continue
+        if isinstance(window, QMainWindow):
+            destroy_window(window)
+        elif window.windowType() == Qt.WindowType.Popup:
+            # A context menu / pyqtgraph ViewBox menu is created on demand and
+            # owned by nobody: it is hidden, never closed, and never freed. Only
+            # `deleteLater` is safe here — `close()` on a pyqtgraph widget
+            # reaches a plotItem that is already gone (measured: AttributeError,
+            # then a segmentation fault on `sip.delete`).
+            window.deleteLater()
+    _flush_deferred_deletes()

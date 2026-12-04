@@ -5,7 +5,7 @@ behavior, dependencies are injected at construction, and the window
 only composes it (navigation + the callables the page cannot own —
 where home is, where errors go). Python state that outlives a click
 lives HERE, not on the window: `FinderSession` (the readings/history
-deep module), the capture thread and the level meter. The window keeps
+deep module), the capture session and the level meter. The window keeps
 no finder mirror.
 
 The two contracts this page serves (measured, see FinderSession):
@@ -38,7 +38,9 @@ Layout decisions, each answering a measured reading of the page:
 
 The mic is faked in tests at the `sounddevice.InputStream` level (the
 `LiveThread` module global), so the thread is injected as a zero-arg
-factory and the page stays Qt-and-audio agnostic.
+factory and the page stays Qt-and-audio agnostic. The factory's thread
+lifecycle belongs to `MicSession`; the page only binds its own frame
+signals there and renders the session's failure.
 """
 
 from __future__ import annotations
@@ -62,23 +64,22 @@ from ..core.music import PIANO_MAX_MIDI, PIANO_MIN_MIDI, on_piano
 from . import widgets
 from .display_stabilizer import DisplayStabilizer
 from .finder_session import FinderSession
+from .keyboard import PianoView
+from .meters import LevelMeter, TuningMeter
+from .mic_session import MicSession
 from .widgets import (
-    PianoView,
-    TuningMeter,
     action_button_style,
     cents_deviation,
     page_scroll,
+    render_driver_effects,
     tuning_advice,
 )
 
 if TYPE_CHECKING:
-    from .main_window import LiveThread
+    from .live_capture import LiveThread
 
 # The invite and the answer do not share a style: a 34 pt accent name is
 # an answer, and a first-run page must not shout one it does not have.
-LEVEL_GATE_COLOR = "#D8877C"  # the silence gate, drawn where it lives
-
-
 def finder_note_style() -> str:
     """Style the answer note with the current theme's prominent text color."""
     return f"font-size: 34pt; font-weight: bold; color: {widgets.NOTE_TEXT_COLOR};"
@@ -89,30 +90,18 @@ def finder_idle_style() -> str:
     return f"font-size: 15pt; font-style: italic; color: {widgets.TEXT_FAINT};"
 
 
-def level_bar_style() -> str:
-    """Frame the mic level meter with the current surface and border colors."""
-    return (
-        f"background: {widgets.BG_CARD}; border: 1px solid {widgets.BORDER}; "
-        "border-radius: 4px;"
-    )
-# The level bar's full scale (block RMS): a sung voice close to the mic
-# lands 0.05..0.3, so 0.20 keeps the useful range in the left two thirds
-# and clipping a shout is honest.
-LEVEL_FULL_SCALE = 0.20
 # The answer card is a reading column, not a page-wide table: bounded so
 # the needle keeps a readable scale on a wide window.
 ANSWER_CARD_MAX_W = 620
 def caption_style() -> str:
-    """Apply the active secondary-text color to compact page labels."""
     return f"color: {widgets.TEXT_DIM}; font-size: 9pt;"
 
 
 def chip_style() -> str:
-    """Build playable note chips using the application's current palette."""
     return (
         "QPushButton {"
         f" background: {widgets.BG_CARD}; border: 1px solid {widgets.BORDER}; "
-        f"border-radius: 11px; padding: 3px 12px; font-weight: bold; color: {widgets.TEXT};"
+        f"border-radius: 2px; padding: 3px 12px; font-weight: bold; color: {widgets.TEXT};"
         "}"
         f"QPushButton:hover, QPushButton:focus {{ border-color: {widgets.ACCENT}; }}"
     )
@@ -125,74 +114,6 @@ KEYBOARD_RANGES: tuple[tuple[str, int, int], ...] = (
     ("ui finder range all", PIANO_MIN_MIDI, PIANO_MAX_MIDI),
 )
 _UNSET = object()
-
-
-class LevelMeter(QWidget):
-    """The mic level as one thin bar, the silence gate drawn on it.
-
-    The bar makes the LEVEL visible and the gate mark makes the SILENCE
-    DECISION visible: a fill that cannot reach the red mark is the mic
-    saying "trop faible", not "rien entendu". No decay, no smoothing:
-    the raw block RMS, redrawn per event (a width change on a QLabel is
-    cheap at 20 Hz).
-
-    The other end is just as decision-bearing: a block whose RMS reaches
-    the rail (CLIP_RMS_RMS >= 0.95) turns the fill to the gate's red —
-    "the input is clipping, turn the input DOWN". The 0.95 threshold is
-    an ABSOLUTE: the WAV is PCM_16, the rail is physical, not a
-    relative heuristic.
-    """
-
-    CLIP_RMS_RMS = 0.95
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._fill = QLabel(self)
-        self._fill.setStyleSheet(f"background: {widgets.NOTE_TEXT_COLOR}; border-radius: 3px;")
-        self._fill.hide()
-        self._gate = QLabel(self)
-        self._gate.setFixedWidth(2)
-        self._gate.setStyleSheet(f"background: {LEVEL_GATE_COLOR};")
-        self._gate_share = 0.04
-        self._clipping = False
-        self.setFixedHeight(8)
-        self.setStyleSheet(level_bar_style())
-
-    def set_gate_rms(self, gate_rms: float, full_scale: float = LEVEL_FULL_SCALE) -> None:
-        """Where the silence gate sits on the bar (fraction of full scale)."""
-        self._gate_share = max(0.02, min(1.0, gate_rms / full_scale))
-        self._place()
-
-    def set_level(self, rms: float) -> None:
-        share = max(0.0, min(1.0, rms / LEVEL_FULL_SCALE))
-        if share <= 0.001:
-            self._fill.hide()
-            self._clipping = False
-            return
-        clipping = rms >= self.CLIP_RMS_RMS
-        if clipping != self._clipping:
-            # the gate's red: one red per bar, already a CSS string — the
-            # clipping fill is the same "turn it down" family of signal
-            self._fill.setStyleSheet(
-                f"background: {LEVEL_GATE_COLOR}; border-radius: 3px;"
-                if clipping
-                else f"background: {widgets.NOTE_TEXT_COLOR}; border-radius: 3px;"
-            )
-        self._clipping = clipping
-        self._fill.show()
-        self._fill.setFixedWidth(max(2, int(round(share * self.width()))))
-        self._fill.setFixedHeight(self.height() - 2)
-        self._fill.move(1, 1)
-        self._fill.raise_()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
-        super().resizeEvent(event)
-        self._place()
-
-    def _place(self) -> None:
-        self._gate.setFixedHeight(self.height())
-        self._gate.move(int(round(self._gate_share * self.width())), 0)
-        self._gate.raise_()
 
 
 class FinderPage(QWidget):
@@ -208,6 +129,11 @@ class FinderPage(QWidget):
     ) -> None:
         super().__init__()
         self._thread_factory = thread_factory
+        # the auxiliary capture's lifecycle has ONE owner; this page connects
+        # its own frame signals in the factory and renders the session's
+        # failure through its existing vocabulary
+        self.mic = MicSession(self._build_thread, self)
+        self.mic.failed.connect(self._on_failed)
         self._go_home = go_home
         self._show_error = show_error
         self._clear_error = clear_error
@@ -216,7 +142,6 @@ class FinderPage(QWidget):
         # the name channel is vibration-tolerant (a ±0.5-st vibrato must
         # not flicker the big name): DisplayStabilizer decides the name
         self._stabilizer = DisplayStabilizer()
-        self._thread: "LiveThread | None" = None
         self._last_rms = 0.0
         self._note_heard = False
         self._gate_rms: float = 0.008  # refreshed from the capture at open
@@ -233,11 +158,32 @@ class FinderPage(QWidget):
     # widgets
     # ------------------------------------------------------------------
     def _build(self) -> None:
-        # the page's whole content sits in ONE vertical scroll surface: the
-        # big name, the history and the piano keys all stay reachable in a
-        # SHORT window instead of being clipped
+        """Assemble the page from named sections, in the order it listens.
+
+        The page's whole content sits in ONE vertical scroll surface: the
+        big name, the history and the piano keys all stay reachable in a
+        SHORT window instead of being clipped. Each section adds itself to
+        the layout it is handed, so the calls read as the screen does and one
+        section can be changed without the other sections in the same scope.
+        """
         content = QWidget()
         root = QVBoxLayout(content)
+        self._build_top_bar(root)
+        self._build_answer(root)
+        self._build_hint(root)
+        self._build_history(root)
+        self._build_keyboard(root)
+
+        self._apply_focus_order()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll_area = page_scroll(content)
+        outer.addWidget(self.scroll_area)
+        self._refresh_history(force=True)
+
+    def _build_top_bar(self, root: QVBoxLayout) -> None:
+        """The way back, the listening toggle, the state and the capture facts."""
         top = QHBoxLayout()
         self.btn_back = QPushButton("")
         self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -265,10 +211,12 @@ class FinderPage(QWidget):
         top.addWidget(self.label_driver_effects)
         root.addLayout(top)
 
-        # The answer: ONE card holding the name, the tuning needle with its
-        # named directions, and the mic's reception. They answer the same
-        # question ("what does the mic hear right now?"), so sharing a
-        # surface keeps them read as one composition.
+    def _build_answer(self, root: QVBoxLayout) -> None:
+        """The answer card: the name, the tuning needle and the mic's reception.
+
+        They answer the same question ("what does the mic hear right now?"),
+        so sharing a surface keeps them read as one composition.
+        """
         self.box_answer = QGroupBox("")
         answer = QVBoxLayout(self.box_answer)
         self.label_note = QLabel("")
@@ -318,6 +266,8 @@ class FinderPage(QWidget):
         card_row.addStretch(1)
         root.addLayout(card_row)
 
+    def _build_hint(self, root: QVBoxLayout) -> None:
+        """The bounded one-line hint under the answer card."""
         self.label_hint = QLabel("")
         self.label_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.label_hint.setWordWrap(True)
@@ -330,10 +280,15 @@ class FinderPage(QWidget):
         hint_lay.addStretch(1)
         root.addLayout(hint_lay)
 
+    def _build_history(self, root: QVBoxLayout) -> None:
+        """The playable chips of heard notes (rebuilt with every reading)."""
         # The history: a short row of PLAYABLE chips rather than an empty
         # box — each entry is the note itself, and one click hears it again.
         self.label_history = QLabel("")
         self.label_history.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-weight: bold;")
+        # The heading shares the answer card's centered axis, above the chips
+        # and the empty invitation that already sit on it.
+        self.label_history.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self.label_history)
         self.history_row = QWidget()
         self._history_layout = QHBoxLayout(self.history_row)
@@ -348,6 +303,19 @@ class FinderPage(QWidget):
         root.addWidget(self.label_history_empty)
         root.addStretch(1)
 
+    def _apply_focus_order(self) -> None:
+        """Keyboard traversal in task order: leave, listen, read, then audition.
+
+        The history chips are rebuilt with the readings, so
+        `_link_history_tab_order` keeps this chain true as they appear and
+        disappear.
+        """
+        self._focus_order = (self.btn_back, self.btn_toggle, self.keys)
+        QWidget.setTabOrder(self.btn_back, self.btn_toggle)
+        QWidget.setTabOrder(self.btn_toggle, self.keys)
+
+    def _build_keyboard(self, root: QVBoxLayout) -> None:
+        """The range choice and the piano the page auditions from."""
         # The keyboard's span is CHOSEN, never guessed: a singing range names
         # its keys, an explicit choice widens it to the whole piano.
         keys_row = QHBoxLayout()
@@ -373,32 +341,17 @@ class FinderPage(QWidget):
         self.keys.key_clicked.connect(self._audition_note)
         root.addWidget(self.keys, stretch=2)
 
-        # Keyboard traversal in task order: leave, run the listening, read
-        # the history chips, then audition a key on the piano. The chips are
-        # rebuilt with the readings, so `_link_history_tab_order` keeps this
-        # chain true as they appear and disappear.
-        self._focus_order = (self.btn_back, self.btn_toggle, self.keys)
-        QWidget.setTabOrder(self.btn_back, self.btn_toggle)
-        QWidget.setTabOrder(self.btn_toggle, self.keys)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        self.scroll = page_scroll(content)
-        outer.addWidget(self.scroll)
-        self._refresh_history(force=True)
-
     # ------------------------------------------------------------------
     # page surface (what the window composes)
     # ------------------------------------------------------------------
     @property
     def running(self) -> bool:
-        thread = self._thread
-        return thread is not None and thread.isRunning()
+        return self.mic.running
 
     @property
     def thread(self) -> "LiveThread | None":
         """The capture thread, for callers that must stop and wait (tests)."""
-        return self._thread
+        return self.mic.thread
 
     @property
     def history_chips(self) -> tuple[QPushButton, ...]:
@@ -433,10 +386,7 @@ class FinderPage(QWidget):
         )
         self.label_tuning.setStyleSheet(f"color: {widgets.TEXT}; font-size: 11pt;")
         self.tuning.update()
-        self.level.setStyleSheet(level_bar_style())
-        self.level._fill.setStyleSheet(
-            f"background: {widgets.NOTE_TEXT_COLOR}; border-radius: 3px;"
-        )
+        self.level.refresh_theme()
         self._refresh_history(force=True)
         self.update()
 
@@ -481,26 +431,26 @@ class FinderPage(QWidget):
         self._refresh_history()
         self._driver_effects = False  # the previous capture's fact
         self._render_driver_effects()
-        self._thread = self._thread_factory()
-        self._thread.finderFrame.connect(self._on_note)
-        self._thread.blockStats.connect(self._on_block)
-        self._thread.failed.connect(self._on_failed)
+        self.mic.start()
         # the gate mark on the level bar is the REAL silence gate: read
         # from the capture the thread opens (the same number the DSP uses)
-        capture = self._thread.capture
+        thread = self.mic.thread
+        capture = thread.capture if thread is not None else None
         if capture is not None:
             self._gate_rms = capture.gate_rms
             self.level.set_gate_rms(capture.gate_rms)
-        self._thread.start()
         self._refresh_state()
         self._refresh_input_state()
 
+    def _build_thread(self) -> "LiveThread":
+        """Build the capture and bind this page's frame signals before start."""
+        thread = self._thread_factory()
+        thread.finderFrame.connect(self._on_note)
+        thread.blockStats.connect(self._on_block)
+        return thread
+
     def _stop(self) -> None:
-        thread = self._thread
-        if thread is not None and thread.isRunning():
-            thread.stop()
-            thread.wait(6000)
-        self._thread = None
+        self.mic.stop()
         self._driver_effects = False
         self._render_driver_effects()
         self._refresh_state()
@@ -518,10 +468,7 @@ class FinderPage(QWidget):
         self._render_driver_effects()
 
     def _render_driver_effects(self) -> None:
-        self.label_driver_effects.setText(
-            tr("ui input device effects") if self._driver_effects else ""
-        )
-        self.label_driver_effects.setVisible(self._driver_effects)
+        render_driver_effects(self.label_driver_effects, self._driver_effects)
 
     def _render_input_device_status(self) -> None:
         if self._input_device_fell_back:
@@ -578,7 +525,8 @@ class FinderPage(QWidget):
             # Legacy test doubles and callers that publish only the immediate
             # reading retain the old behavior; production events always carry
             # the block's full snapshot, including explicit None readings.
-            seg = self._thread.segmenter if self._thread is not None else None
+            thread = self.mic.thread
+            seg = thread.segmenter if thread is not None else None
             if confirmed is _UNSET:
                 confirmed = seg.confirmed() if seg is not None else None
             if heard is _UNSET:
@@ -613,19 +561,18 @@ class FinderPage(QWidget):
         self.set_tuning(cents_deviation(probe) if probe is not None else None)
         self._refresh_history()
 
-    def _on_failed(self, msg: str, _signal: bytes = b"") -> None:
-        """The capture failed: stop, announce. The live thread's `failed`
-        signal also carries the take's signal (the failure trace reads
-        it) — the finder ignores it, it keeps no take.
+    def _on_failed(self, msg: str, failure_key: str = "") -> None:
+        """The session failed: announce in the page's own vocabulary.
 
-        The sentence is the page's own vocabulary (refused, missing, busy); the
-        thread's key is read BEFORE `_stop()` forgets the thread.
+        The session has already stopped and joined the capture, and it hands
+        the failure key it read before dropping the thread; this page owns
+        only the sentence (refused, missing, busy), never the lifecycle.
         """
-        thread = self._thread
-        sentence = capture_failure.capture_failure_message(
-            msg, thread.failure_key if thread is not None else ""
-        )
-        self._stop()
+        sentence = capture_failure.capture_failure_message(msg, failure_key)
+        self._driver_effects = False
+        self._render_driver_effects()
+        self._refresh_state()
+        self._refresh_input_state()
         self._show_error(sentence)
 
     def set_note(self, midi_float, light: bool = True) -> None:
@@ -710,13 +657,17 @@ class FinderPage(QWidget):
         self._history_shown = shown
         while self._history_layout.count() > 2:  # the two end stretches stay
             item = self._history_layout.takeAt(1)
+            if item is None:  # the layout keeps its two end stretches
+                break
             widget = item.widget()
             if widget is not None:
                 # taking it out of the layout is not enough: an unparented
                 # layout item keeps painting at its last geometry (measured:
                 # a stale chip drew a 640x480 band over the page until the
                 # next event-loop cleanup), so it leaves the widget tree now
-                widget.setParent(None)
+                # Qt's own `setParent(None)` detaches the widget; the stub types
+                # the argument as QWidget, so the None travels through a cast.
+                widget.setParent(cast(QWidget, None))
                 widget.deleteLater()
         self._chips = []
         for position, midi in enumerate(shown):

@@ -3,8 +3,8 @@
 The state is swapped WHOLESALE in `on_start_live`: a stale value is
 structurally impossible, no buffer able to survive exists anymore.
 Tests simulating a mid-take state build THIS object (a single entry
-point), no need to drive the whole window; the `win._live_*` faces
-stay readable on top.
+point), no need to drive the whole window; the window publishes it as
+`win.live`.
 """
 
 from __future__ import annotations
@@ -22,22 +22,15 @@ import pytest
 pytestmark = pytest.mark.slow
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def test_a_new_take_swaps_the_whole_render_state(qapp, monkeypatch):
     """A new take restarts from a FRESH state: signal, closed notes, pitch
     cloud, grid — nothing of the previous take survives, by construction
-    (a new object), not by discipline (nine resets)."""
+    (a new object), not by discipline (a reset per field)."""
     from v2m.gui import main_window as mw
 
     win = mw.MainWindow()
     try:
-        old = win._live
+        old = win.live
         # the PREVIOUS take left everything dirty
         old.signal = np.ones(1000, dtype=np.float32)
         old.closed_notes = [object()]
@@ -48,11 +41,11 @@ def test_a_new_take_swaps_the_whole_render_state(qapp, monkeypatch):
 
         win.on_start_live()
 
-        assert win._live is not old, "the new take must own ITS state"
-        assert win._live.signal is None
-        assert win._live.closed_notes == []
-        assert win._live.pitch_t == [] and win._live.pitch_m == []
-        assert win._live.t == 0.0
+        assert win.live is not old, "the new take must own ITS state"
+        assert win.live.signal is None
+        assert win.live.closed_notes == []
+        assert win.live.pitch_t == [] and win.live.pitch_m == []
+        assert win.live.t == 0.0
     finally:
         win.on_stop_live()
         win.close()
@@ -68,45 +61,40 @@ def test_the_audio_box_choice_is_read_at_take_start(qapp, monkeypatch):
     try:
         win.page_live.chk_record_audio.setChecked(True)
         win.on_start_live()
-        assert win._live.record_audio is True
+        assert win.live.record_audio is True
         # a mid-take toggle must not change what THIS take writes
         win.page_live.chk_record_audio.setChecked(False)
-        assert win._live.record_audio is True
+        assert win.live.record_audio is True
     finally:
         win.on_stop_live()
         win.close()
 
 
-def test_the_familiar_faces_read_the_owned_state(qapp):
-    """The `win._live_*` readers (and the tests using them) see the SAME
-    state through the properties: write through the face, read through
-    the object — one storage."""
+def test_the_window_publishes_the_state_and_keeps_no_alias(qapp):
+    """The suite crosses ONE name: `win.live`. The nine `_live_*` properties
+    are GONE, so a field cannot be read through two spellings that drift."""
+    from v2m.core.grid import BeatGrid
     from v2m.gui import main_window as mw
 
     win = mw.MainWindow()
     try:
-        win._live_signal = np.zeros(4, dtype=np.float32)
-        assert win._live.signal is win._live_signal
-        win._closed_live_notes = [1, 2]
-        assert win._live.closed_notes is win._closed_live_notes
-        win._live_t = 3.5
-        assert win._live.t == 3.5
-        win._live_grid = mw.BeatGrid(90.0)
-        assert win._live.grid.bpm == 90.0
+        assert isinstance(win.live, mw.LiveRenderState)
+        win.live.signal = np.zeros(4, dtype=np.float32)
+        assert win.live.signal.shape == (4,)
+        win.live.grid = BeatGrid(90.0)
+        assert win.live.grid.bpm == 90.0
+        for alias in (
+            "_live_signal",
+            "_live_record_audio",
+            "_closed_live_notes",
+            "_last_take_live_notes",
+            "_live_pitch_t",
+            "_live_pitch_m",
+            "_live_curve",
+            "_live_t",
+            "_live_grid",
+            "_accuracy_plot_target",
+        ):
+            assert alias not in vars(mw.MainWindow), f"{alias} is back"
     finally:
         win.close()
-
-
-def test_the_live_tests_no_longer_need_the_whole_window(qapp):
-    """A mid-take state is built in ONE line: the export test no longer has
-    to replay the whole window to place a signal."""
-    from v2m.gui import main_window as mw
-
-    state = mw.LiveRenderState()
-    state.signal = np.ones(8, dtype=np.float32)
-    state.record_audio = True
-    assert state.signal.shape == (8,)
-    assert state.record_audio is True
-    # a fresh state has nothing of a take in it
-    fresh = mw.LiveRenderState()
-    assert fresh.signal is None and fresh.closed_notes == []

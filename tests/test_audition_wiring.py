@@ -7,8 +7,9 @@ and volume/transpose leave an in-flight audition untouched.
 
 The playback session keeps its identity (the controller holds it): the probe
 replaces the instance's `play`/`stop`/`set_sources` so the wiring is observed
-end to end without a sound device, and completion is driven through the
-window's own `_on_play_tick()` — the observable path, never an internal one.
+end to end without a sound device, and completion is driven by the window's
+own 33 ms timer (`_play_timer.timeout`) — the event as the timer delivers it,
+never the handler behind it.
 """
 
 from __future__ import annotations
@@ -20,18 +21,10 @@ from types import MethodType
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-import pytest
 from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtGui import QKeyEvent
 
 from v2m.core.audio_io import SR
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _result(source: str = "song.wav"):
@@ -58,8 +51,8 @@ def _window():
     win = mw.MainWindow()
     result = _result()
     win.result = result
-    win._signal_cache = {result.source: np.ones(2 * SR, dtype=np.float32)}
-    win._show_result(result)
+    win.cache_signal(result.source, np.ones(2 * SR, dtype=np.float32))
+    win.show_result(result)
     win.stack.setCurrentWidget(win.page_results)
     return win
 
@@ -74,7 +67,7 @@ def _session_probe(monkeypatch, win, *, fail: bool = False) -> dict:
     """Replace the session instance's transport; record what lands there.
 
     `play` sets the session's `_t0` so the REAL `playing` property (and the
-    window's own toggles) behave like a sounding clip; only `_on_play_tick`
+    window's own toggles) behave like a sounding clip; only the timer's tick
     completes it — completion is observed, never assumed.
     """
     calls: dict = {"plays": [], "stops": 0, "pianos": [], "fail": fail}
@@ -199,12 +192,9 @@ def test_the_mode_matching_voice_button_replaces_a_note_audition(qapp, monkeypat
 def test_seek_cancels_the_audition_and_follows_its_own_guard(qapp, monkeypatch):
     win = _window()
     try:
-        from v2m.core.playback import NotePlayer
-
         calls = _session_probe(monkeypatch, win)
         result = win.result
         assert result is not None
-        win.player = NotePlayer(result.notes, sr=SR)
         table = win.page_results.results._notes_table
         table.setCurrentCell(0, 0)
         _press_space(table)
@@ -274,16 +264,33 @@ def test_the_drag_sequence_runs_entirely_through_the_controller(qapp, monkeypatc
         assert np.array_equal(calls["pianos"][-1], win._rendered_note(old))
 
         win.playback._t0 = None  # the first clip completes
-        win._on_play_tick()
+        win._play_timer.timeout.emit()
         assert calls["plays"] == ["piano", "piano"]
         assert len(calls["pianos"]) == 3
         assert moved is not None
         assert np.array_equal(calls["pianos"][-1], win._rendered_note(moved))
 
         win.playback._t0 = None  # the second clip completes
-        win._on_play_tick()
+        win._play_timer.timeout.emit()
         assert calls["plays"] == ["piano", "piano"]  # nothing restarts
         assert len(calls["pianos"]) == 3
+    finally:
+        win.close()
+
+
+def test_the_drag_s_second_clip_shows_playing_buttons(qapp, monkeypatch):
+    """The first completion starts clip 2, so the buttons must show it in
+    the SAME tick: the transition runs BEFORE the synchronisation."""
+    win = _window()
+    try:
+        _session_probe(monkeypatch, win)
+        win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
+
+        win.playback._t0 = None  # the old note's clip completes
+        win._play_timer.timeout.emit()
+
+        assert win.page_results._play_mode == "piano"
+        assert win.page_results.btn_play.text().startswith("■")
     finally:
         win.close()
 
@@ -295,7 +302,7 @@ def test_an_explicit_stop_cancels_a_running_drag_sequence(qapp, monkeypatch):
         win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
         win.stop_playback()
         win.playback._t0 = None
-        win._on_play_tick()  # a tick after the cancel starts nothing
+        win._play_timer.timeout.emit()  # a tick after the cancel starts nothing
         assert calls["plays"] == ["piano"]
     finally:
         win.close()
@@ -324,19 +331,19 @@ def test_finder_and_phrase_auditions_start_the_observer(qapp, monkeypatch):
             key=None,
             pitch=None,
         )
-        win._live_signal = np.ones(int(1.5 * SR), dtype=np.float32)
+        win.live.signal = np.ones(int(1.5 * SR), dtype=np.float32)
         from v2m.core.edits import snapshot_state
 
-        replacement = win._workflow.begin_replacement(
-            snapshot_state(win.result, win._live_signal, action="replacement"),
+        replacement = win.workflow.begin_replacement(
+            snapshot_state(win.result, win.live.signal, action="replacement"),
             0,
             0,
             False,
         )
         assert replacement is not None
-        assert win._workflow.begin_splice_analysis(replacement.token) is not None
-        assert win._workflow.set_splice_window(replacement.token, (0.1, 0.4))
-        assert win._workflow.complete_replacement_analysis(replacement.token) is not None
+        assert win.workflow.begin_splice_analysis(replacement.token) is not None
+        assert win.workflow.set_splice_window(replacement.token, (0.1, 0.4))
+        assert win.workflow.complete_replacement_analysis(replacement.token) is not None
         win.on_audition_replacement()
         assert win._play_timer.isActive()
     finally:
@@ -349,8 +356,8 @@ def test_a_live_note_audition_moves_its_readout_through_the_controller(qapp, mon
 
     win = _window()
     try:
-        win._live_signal = np.ones(int(1.5 * SR), dtype=np.float32)
-        win._last_take_live_notes = [LiveNote(0.2, 0.5, 60), LiveNote(0.6, 0.9, 64)]
+        win.live.signal = np.ones(int(1.5 * SR), dtype=np.float32)
+        win.live.last_take_notes = [LiveNote(0.2, 0.5, 60), LiveNote(0.6, 0.9, 64)]
         calls = _session_probe(monkeypatch, win)
 
         win.on_audition_live_note(1)
@@ -384,7 +391,7 @@ def test_a_failed_start_leaves_no_active_observation(qapp, monkeypatch):
         # the failed start also left nothing for a later completion to spend:
         # nothing sounds, a tick changes nothing
         win.playback._t0 = None
-        win._on_play_tick()
+        win._play_timer.timeout.emit()
         assert not win._play_timer.isActive()
     finally:
         win.close()

@@ -19,20 +19,19 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..core import mic_cal
+from ..core import capture_failure, mic_cal
 from ..core.i18n import format_number, note_display, tr
 from ..core.music import hz_to_midi
-from .widgets import (
-    BG_SUNKEN,
-    BORDER,
-    TEXT,
-    TEXT_DIM,
-    action_button_style,
-)
+from . import widgets
+from .widgets import action_button_style, render_driver_effects
 
 
 class CalibrationCard(QWidget):
-    """The flow's presentation; the window owns the capture."""
+    """The flow's presentation: it renders CalibrationRun's public state.
+
+    The window composes the capture session; the card only asks for the
+    flow's start/close and renders the outcome.
+    """
 
     def __init__(self, page, on_close: Callable[[], None] | None = None) -> None:
         super().__init__()
@@ -41,80 +40,97 @@ class CalibrationCard(QWidget):
         # asked for is the window's to stop (a hidden card with a live mic
         # is a leak, not a state)
         self._on_close = on_close or (lambda: None)
-        self._heard: list[float] = []
-        self._targets: list[float] = []
-        self._round = 0
+        # the sequence owns the targets, the round and the heard pitches;
+        # this widget only renders its public state. The e2e test reads the
+        # same state, instead of three private widget fields.
+        self.run = mic_cal.CalibrationRun()
+        # the endpoint the report must keep saying in the active language:
+        # None (run in progress), "saved" or "forgotten". A finished run has
+        # no armed target, so retranslate renders this state, not a round.
+        self._outcome: str | None = None
+        # the two LIVE lines are formatted from these facts, never frozen
+        # sentences: the heard note and a capture refusal must follow the
+        # active language like every other line.
+        self._heard_hz: float | None = None
+        self._error: str | None = None
+        self._error_key = ""
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
-        self.setStyleSheet(
-            f"background: {BG_SUNKEN}; border: 1px solid {BORDER}; border-radius: 8px;"
-        )
         self.prompt = QLabel("")
         self.prompt.setWordWrap(True)
-        self.prompt.setStyleSheet(f"color: {TEXT}; font-size: 10pt;")
         root.addWidget(self.prompt)
         self.progress = QLabel("")
-        self.progress.setStyleSheet(f"color: {TEXT_DIM};")
         root.addWidget(self.progress)
         # what the mic reads RIGHT NOW: the one proof the flow is hearing
         # something. Without it a dead mic and a wrong note look identical
         # (a frozen prompt) and the user concludes the mic is not detected.
         self.heard_line = QLabel("")
-        self.heard_line.setStyleSheet(f"color: {TEXT_DIM};")
         self.heard_line.setVisible(False)
         root.addWidget(self.heard_line)
         # a driver effects chain filters a SHARED capture before the app hears
         # it, so the offset measured here would carry someone else's processing
         self._driver_effects = False
         self.label_driver_effects = QLabel("")
-        self.label_driver_effects.setStyleSheet(f"color: {TEXT_DIM}; font-size: 9pt;")
         self.label_driver_effects.setWordWrap(True)
         self.label_driver_effects.setVisible(False)
         root.addWidget(self.label_driver_effects)
         self.error_line = QLabel("")
         self.error_line.setWordWrap(True)
-        self.error_line.setStyleSheet(f"color: {TEXT};")
         self.error_line.setVisible(False)
         root.addWidget(self.error_line)
         self.verdict = QLabel("")
         self.verdict.setWordWrap(True)
-        self.verdict.setStyleSheet(f"color: {TEXT}; font-size: 10pt;")
         self.verdict.setVisible(False)
         root.addWidget(self.verdict)
         actions = QHBoxLayout()
         self.btn_stop = QPushButton("")
-        self.btn_stop.setStyleSheet(action_button_style(primary=False))
         self.btn_stop.clicked.connect(self.reset)
         actions.addWidget(self.btn_stop)
         self.btn_save = QPushButton("")
-        self.btn_save.setStyleSheet(action_button_style(primary=True))
         self.btn_save.clicked.connect(self._save)
         self.btn_save.setVisible(False)
         actions.addWidget(self.btn_save)
         self.btn_forget = QPushButton("")
-        self.btn_forget.setStyleSheet(action_button_style(primary=False))
         self.btn_forget.clicked.connect(self._forget)
         actions.addWidget(self.btn_forget)
         actions.addStretch(1)
         root.addLayout(actions)
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        """Rebuild the card's local styles from the active shared palette.
+
+        The tokens are read THROUGH the module: a `from .widgets import`
+        copy keeps the palette it was imported with, so the card kept the
+        dark sheet under a light theme.
+        """
+        self.setStyleSheet(
+            f"background: {widgets.BG_SUNKEN}; border: 1px solid {widgets.BORDER};"
+            " border-radius: 2px;"
+        )
+        self.prompt.setStyleSheet(f"color: {widgets.TEXT}; font-size: 10pt;")
+        self.progress.setStyleSheet(f"color: {widgets.TEXT_DIM};")
+        self.heard_line.setStyleSheet(f"color: {widgets.TEXT_DIM};")
+        self.label_driver_effects.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.error_line.setStyleSheet(f"color: {widgets.TEXT};")
+        self.verdict.setStyleSheet(f"color: {widgets.TEXT}; font-size: 10pt;")
+        self.btn_stop.setStyleSheet(action_button_style(primary=False))
+        self.btn_save.setStyleSheet(action_button_style(primary=True))
+        self.btn_forget.setStyleSheet(action_button_style(primary=False))
 
     # the flow's states
     def start(self) -> None:
         """A fresh run: rounds cleared, first target named."""
-        self._heard = []
-        self._targets = []
-        self._round = 0
+        self.run.start()
+        self._outcome = None
         self.verdict.setVisible(False)
         self.btn_save.setVisible(False)
         self.error_line.setVisible(False)
         self.heard_line.setVisible(False)
         self._driver_effects = False  # a new flow opens its own capture
+        self._heard_hz = None
+        self._error = None
         self._render_driver_effects()
-        self._ask_round()
-
-    def _ask_round(self) -> None:
-        """Arm the round: its target is appended, then NAMED to the singer."""
-        self._targets.append(self._target_of(self._round))
         self._render_round()
 
     def _render_round(self) -> None:
@@ -125,25 +141,32 @@ class CalibrationCard(QWidget):
         five rounds — refused by the ±TARGET_ST gate every time, with no
         difference on screen from a microphone that hears nothing.
         """
-        target = self._targets[-1] if self._targets else self._target_of(self._round)
+        target = self.run.target
+        if target is None:
+            return
         self.prompt.setText(
             tr("ui calibrate target").format(
-                n=self._round + 1,
+                n=self.run.round + 1,
                 total=mic_cal.ROUNDS,
-                note=note_display(int(round(hz_to_midi(target)))),
+                note=note_display(int(round(float(hz_to_midi(target))))),
             )
         )
         self.progress.setText(self._age_line())
 
     def set_heard(self, hz: float | None) -> None:
         """What the capture reads NOW (None = nothing above the gate)."""
+        self._heard_hz = hz
+        self._render_heard()
+        self.heard_line.setVisible(True)
+
+    def _render_heard(self) -> None:
+        """Format the last pitch in the active language (never freeze it)."""
+        hz = self._heard_hz
         if hz is None or not math.isfinite(hz) or hz <= 0:
             self.heard_line.setText(tr("ui calibrate silent"))
         else:
-            self.heard_line.setText(
-                tr("ui calibrate heard").format(note=note_display(int(round(hz_to_midi(hz)))))
-            )
-        self.heard_line.setVisible(True)
+            midi = int(round(float(hz_to_midi(hz))))
+            self.heard_line.setText(tr("ui calibrate heard").format(note=note_display(midi)))
 
     def set_driver_effects(self, flagged: bool) -> None:
         """Say whether the driver may have processed this flow's capture."""
@@ -151,16 +174,25 @@ class CalibrationCard(QWidget):
         self._render_driver_effects()
 
     def _render_driver_effects(self) -> None:
-        self.label_driver_effects.setText(
-            tr("ui input device effects") if self._driver_effects else ""
-        )
-        self.label_driver_effects.setVisible(self._driver_effects)
+        render_driver_effects(self.label_driver_effects, self._driver_effects)
 
-    def set_error(self, message: str) -> None:
-        """A capture that never opened must be SAID (never a frozen prompt)."""
+    def set_error(self, error: str, failure_key: str = "") -> None:
+        """A capture that never opened must be SAID (never a frozen prompt).
+
+        The error and its key stay as facts; the sentence is rendered from
+        them, so a language switch cannot leave the old one on screen.
+        """
         self.heard_line.setVisible(False)
-        self.error_line.setText(message)
+        self._error = error
+        self._error_key = failure_key
+        self._render_error()
         self.error_line.setVisible(True)
+
+    def _render_error(self) -> None:
+        if self._error is not None:
+            self.error_line.setText(
+                capture_failure.capture_failure_message(self._error, self._error_key)
+            )
 
     def _age_line(self) -> str:
         saved = mic_cal.read()
@@ -176,31 +208,27 @@ class CalibrationCard(QWidget):
     def feed(self, hz: float | None) -> bool:
         """One heard round; False while the held pitch is not the target.
 
-        Without this gate, the previous round's held note was graded
-        against the NEXT round's target (read -122 cents, measured): the
-        round waits until the singer reaches the asked note.
+        The sequence owns the ±TARGET_ST gate and the advance; this method
+        only renders the state it returns. Without the gate, the previous
+        round's held note was graded against the NEXT round's target (read
+        -122 cents, measured): the round waits until the singer reaches the
+        asked note.
         """
-        if self._round >= mic_cal.ROUNDS:
+        if self.run.finished:
             return True
-        if hz is None or not math.isfinite(hz) or hz <= 0:
+        if not self.run.feed(hz):
             return False
-        target = self._targets[self._round]
-        if abs(1200.0 * math.log2(hz / target)) > mic_cal.TARGET_ST * 100.0:
-            return False  # not the asked note: the round waits
-        self._heard.append(hz)
-        self._round += 1
-        if self._round >= mic_cal.ROUNDS:
-            self._finish()
+        if self.run.finished:
+            self._render_verdict()
         else:
-            self._ask_round()
+            self._render_round()
         return True
 
-    def _finish(self) -> None:
-        from ..core.mic_cal import collect
-
-        # five consecutive semitones from middle C
-        verdict = collect(self._heard, self._targets)
-        self._verdict = verdict
+    def _render_verdict(self) -> None:
+        """The run's public verdict, rendered once the five rounds are in."""
+        verdict = self.run.verdict
+        if verdict is None:
+            return
         if verdict.recordable:
             self.prompt.setText(
                 tr("ui calibrate found").format(
@@ -218,23 +246,50 @@ class CalibrationCard(QWidget):
         self.verdict.setText(tr("ui calibrate context"))
 
     def _save(self) -> None:
-        verdict = getattr(self, "_verdict", None)
-        if verdict is not None and mic_cal.write(verdict, self._targets):
-            self.progress.setText(self._age_line())
-            self.btn_save.setVisible(False)
-            self.prompt.setText(tr("ui calibrate saved now"))
+        verdict = self.run.verdict
+        if verdict is not None and mic_cal.write(verdict, self.run.targets):
+            self._outcome = "saved"
+            self._render_state()
 
     def _forget(self) -> None:
         mic_cal.clear()
-        self.progress.setText("")
+        self._outcome = "forgotten"
+        self._heard_hz = None
+        self._error = None
         self.heard_line.setVisible(False)
         self.error_line.setVisible(False)
-        self.prompt.setText(tr("ui calibrate forgotten"))
-        self.verdict.setVisible(False)
+        self._render_state()
+
+    def _render_state(self) -> None:
+        """Render the run's endpoint, so a language switch cannot lose it.
+
+        The prompt is a state machine, not the last round: a finished
+        verdict, a saved offset and a forgotten calibration each own a
+        sentence, and `retranslate` must re-render the CURRENT one. Save
+        stays hidden after it was spent, and Forget after it was used — a
+        language switch must never offer a second write.
+        """
+        if self._outcome == "forgotten":
+            self.prompt.setText(tr("ui calibrate forgotten"))
+            self.progress.setText("")
+            self.verdict.setVisible(False)
+            self.btn_save.setVisible(False)
+        elif self._outcome == "saved":
+            self.progress.setText(self._age_line())
+            self.btn_save.setVisible(False)
+            self.prompt.setText(tr("ui calibrate saved now"))
+            self.verdict.setVisible(True)
+            self.verdict.setText(tr("ui calibrate context"))
+        elif self.run.finished:
+            self._render_verdict()
+        elif self.run.target is not None:
+            self._render_round()
 
     def reset(self) -> None:
         """Close the card; the next open starts fresh."""
         self.setVisible(False)
+        self._heard_hz = None
+        self._error = None
         self.heard_line.setVisible(False)
         self.error_line.setVisible(False)
         self._on_close()
@@ -244,10 +299,6 @@ class CalibrationCard(QWidget):
         self.btn_save.setText(tr("ui calibrate save"))
         self.btn_forget.setText(tr("ui calibrate forget"))
         self._render_driver_effects()  # the sentence follows the language
-        if self._targets:
-            self._render_round()  # the asked note follows the language
-
-    @staticmethod
-    def _target_of(round_index: int) -> float:
-        """The round's target: middle C rising by semitones."""
-        return 440.0 * (2.0 ** ((round_index - 9) / 12.0)) if round_index >= 0 else 440.0
+        self._render_heard()  # the live pitch follows it too
+        self._render_error()  # so does a capture refusal
+        self._render_state()  # round, verdict, saved and forgotten all follow it

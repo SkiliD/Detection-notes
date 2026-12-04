@@ -27,15 +27,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 
-from v2m.core import audio_io
+from v2m.core import audio_io, takes
 from v2m.core import take_export as te
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _fake_live_result() -> SimpleNamespace:
@@ -54,16 +47,16 @@ def _redirect(monkeypatch, mw, tmp_path) -> None:
         Path(stem).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(te, "export_result", fake_export)
-    monkeypatch.setattr(mw, "live_export_dir", lambda stem: tmp_path / Path(stem).name)
+    monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path)
 
 
 @pytest.fixture(autouse=True)
 def _fake_replay_worker(monkeypatch):
     """No worker thread in these tests: stems recorded, `started` per test."""
-    from v2m.gui import replay_worker as rw
+    from v2m.gui import main_window as mw
 
     FakeWorker.started = []
-    monkeypatch.setattr(rw, "ReplayWorker", FakeWorker)
+    monkeypatch.setattr(mw, "ReplayWorker", FakeWorker)
     yield
 
 
@@ -99,14 +92,14 @@ def test_the_sidecar_is_written_once_and_the_stem_is_stable(qapp, monkeypatch, t
     win = mw.MainWindow()
     try:
         win.result = cast(Any, _fake_live_result())
-        win._live_signal = np.zeros(audio_io.SR, dtype=np.float32)
-        win._export_results()
+        win.live.signal = np.zeros(audio_io.SR, dtype=np.float32)
+        win.export_results()
         first_stem = win.take_ctl.take_stem()
         assert first_stem
         sidecars = list(tmp_path.rglob("*.live_vs_final.json"))
         assert len(sidecars) == 1, "the sidecar was written twice"
         # a RE-EXPORT (the Export button) reuses the SAME take folder
-        win._export_results()
+        win.export_results()
         assert win.take_ctl.take_stem() == first_stem
         assert list(tmp_path.glob(f"{first_stem}")) == list(tmp_path.glob(f"{first_stem}"))
         stems = {p.parent.name for p in tmp_path.rglob("*.live_vs_final.json")}
@@ -122,8 +115,8 @@ def test_the_worker_replays_the_exported_take_not_a_fresh_name(qapp, monkeypatch
     win = mw.MainWindow()
     try:
         win.result = cast(Any, _fake_live_result())
-        win._live_signal = np.zeros(audio_io.SR, dtype=np.float32)
-        win._export_results()
+        win.live.signal = np.zeros(audio_io.SR, dtype=np.float32)
+        win.export_results()
         stem_name = win.take_ctl.take_stem()
         # the export QUEUES the cross-check (the WAV exists now) and the
         # pump starts it on the take's OWN stem — not on a re-minted name
@@ -139,7 +132,7 @@ def test_live_analysis_stays_pending_until_user_exports(qapp, monkeypatch, tmp_p
     _redirect(monkeypatch, mw, tmp_path)
     win = mw.MainWindow()
     try:
-        win._live_signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
+        win.live.signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
         res = cast(
             Any,
             SimpleNamespace(
@@ -149,15 +142,16 @@ def test_live_analysis_stays_pending_until_user_exports(qapp, monkeypatch, tmp_p
                 tempo=SimpleNamespace(bpm=120.0),
                 key=SimpleNamespace(best=SimpleNamespace(label="C major")),
                 notes=[],
+                sr=audio_io.SR,
                 observation=None,
             ),
         )
-        win._on_live_analysis_done(res, b"")
+        win.live_session.apply_analysis(res, b"")
         assert FakeWorker.started == []
         assert win.take_ctl.take_stem() is None
         assert not list(tmp_path.rglob("*.live_vs_final.json"))
 
-        win._export_results()
+        win.export_results()
         # explicit export mints the take stem, archives its initial comparison,
         # and only then allows the cross-check replay to start.
         assert FakeWorker.started == [win.take_ctl.take_stem()]
@@ -180,6 +174,7 @@ def _queued_result() -> SimpleNamespace:
         tempo=SimpleNamespace(bpm=120.0),
         key=SimpleNamespace(best=SimpleNamespace(label="C major")),
         notes=[],
+        sr=audio_io.SR,
         observation=None,
     )
 
@@ -199,10 +194,10 @@ def test_a_replay_never_starts_while_a_capture_is_running(qapp, monkeypatch, tmp
             def isRunning(self):
                 return True
 
-        win.live_thread = cast(Any, RunningThread())
+        win.live_session.thread = cast(Any, RunningThread())
         win.result = cast(Any, _fake_live_result())
-        win._live_signal = np.zeros(audio_io.SR, dtype=np.float32)
-        win._export_results()  # mints the stem, QUEUES (guards hold)
+        win.live.signal = np.zeros(audio_io.SR, dtype=np.float32)
+        win.export_results()  # mints the stem, QUEUES (guards hold)
         # NOTHING started: a replay would starve the live capture's DSP
         assert FakeWorker.started == []
         # but the deferred take is QUEUED, not lost
@@ -234,10 +229,10 @@ def test_the_queue_drains_when_the_capture_stops(qapp, monkeypatch, tmp_path):
         # the chained-takes case: the NEXT capture is already live when
         # this take exports — its cross-check is deferred into the queue
         win.page_live.start_timer()
-        win.live_thread = cast(Any, RunningThread())
+        win.live_session.thread = cast(Any, RunningThread())
         win.result = cast(Any, _fake_live_result())
-        win._live_signal = np.zeros(audio_io.SR, dtype=np.float32)
-        win._export_results()
+        win.live.signal = np.zeros(audio_io.SR, dtype=np.float32)
+        win.export_results()
         deferred_stem = win.take_ctl.take_stem()
         assert FakeWorker.started == [] and win.take_ctl.replay_queue()
         # the singer starts ANOTHER take: the take's buffers reset through
@@ -249,7 +244,7 @@ def test_the_queue_drains_when_the_capture_stops(qapp, monkeypatch, tmp_path):
         win.take_ctl.begin_take()
         assert win.take_ctl.replay_queue() == [deferred_stem]
         # the singer stops that take: the pump may now run
-        win.live_thread = cast(Any, StoppedThread())
+        win.live_session.thread = cast(Any, StoppedThread())
         win.on_stop_live()
         assert FakeWorker.started == [deferred_stem]
         assert win.take_ctl.replay_queue() == []
@@ -275,14 +270,14 @@ def test_a_newer_capture_keeps_its_live_render(qapp, monkeypatch, tmp_path):
             def isRunning(self):
                 return True
 
-        win.live_thread = cast(Any, RunningThread())
-        win._on_live_analysis_done(_queued_result(), b"")
+        win.live_session.thread = cast(Any, RunningThread())
+        win.live_session.apply_analysis(_queued_result(), b"")
         assert win.page_live.timer_active(), (
             "the in-progress take's rendering must stay alive"
         )
         # ...and when NO capture is running, the timer stops (normal end)
-        win.live_thread = None
-        win._on_live_analysis_done(_queued_result(), b"")
+        win.live_session.thread = None
+        win.live_session.apply_analysis(_queued_result(), b"")
         assert not win.page_live.timer_active()
     finally:
         win.page_live.stop_timer()
@@ -302,21 +297,21 @@ def test_silence_over_two_seconds_warns_the_singer(qapp):
     win = mw.MainWindow()
     try:
         # a voiced block resets the clock (no message, no state kept)
-        win._watch_live_silence(0.0, 0.5)
-        win._watch_live_silence(1.0, 0.2)
-        assert win._live.silence_since is None
+        win.page_live.watch_silence(0.0, 0.5)
+        win.page_live.watch_silence(1.0, 0.2)
+        assert win.live.silence_watch.since is None
         # silence starts: the clock opens, nothing said yet
-        win._watch_live_silence(2.0, 0.0)
-        assert win._live.silence_since == 2.0
+        win.page_live.watch_silence(2.0, 0.0)
+        assert win.live.silence_watch.since == 2.0
         # 1 s in: still under the threshold, quiet
-        win._watch_live_silence(3.0, 0.0)
+        win.page_live.watch_silence(3.0, 0.0)
         assert not win.statusBar().currentMessage()
         # past 2 s of silence: the singer is TOLD, with the duration
-        win._watch_live_silence(4.2, 0.0)
+        win.page_live.watch_silence(4.2, 0.0)
         assert "2" in win.statusBar().currentMessage()
         # the voice returns: the clock closes again, the take is untouched
-        win._watch_live_silence(4.4, 0.4)
-        assert win._live.silence_since is None
+        win.page_live.watch_silence(4.4, 0.4)
+        assert win.live.silence_watch.since is None
     finally:
         win.close()
 
@@ -328,11 +323,11 @@ def test_silence_watch_is_per_take_state(qapp, monkeypatch, tmp_path):
     _redirect(monkeypatch, mw, tmp_path)
     win = mw.MainWindow()
     try:
-        win._watch_live_silence(0.0, 0.0)  # this take's clock is running
-        assert win._live.silence_since == 0.0
+        win.page_live.watch_silence(0.0, 0.0)  # this take's clock is running
+        assert win.live.silence_watch.since == 0.0
         # a NEW take swaps the render state wholesale: no stale clock
-        win._live = mw.LiveRenderState()
-        assert win._live.silence_since is None
+        win.live = mw.LiveRenderState()
+        assert win.live.silence_watch.since is None
     finally:
         win.close()
 
@@ -356,12 +351,12 @@ def test_low_mic_is_named_before_the_take_starts(qapp):
     try:
         gate = audio_io.GATE_RMS
         # settling: under the gate, under the threshold — quiet
-        win._on_live_block(0.0, 0.0)
-        win._on_live_block(1.0, gate * 0.5)
+        win.page_live.on_block(0.0, 0.0)
+        win.page_live.on_block(1.0, gate * 0.5)
         assert not win.statusBar().currentMessage()
-        assert win._live.low_since == 0.0
+        assert win.live.low_watch.since == 0.0
         # past 3 s of nothing above the gate: the singer is TOLD
-        win._on_live_block(3.2, 0.0)
+        win.page_live.on_block(3.2, 0.0)
         msg = win.statusBar().currentMessage()
         assert "3" in msg and (
             "niveau" in msg.lower()
@@ -371,11 +366,11 @@ def test_low_mic_is_named_before_the_take_starts(qapp):
         ), msg
         # a clear block disarms the pre-take watch for the WHOLE take:
         # silence at t=5 is now the DURING-take watch's business
-        win._on_live_block(4.0, gate * 3.0)
-        assert win._live.heard_once
-        assert win._live.low_since is None
-        win._on_live_block(7.5, 0.0)
-        assert win._live.silence_since == 7.5  # the other watch owns it now
+        win.page_live.on_block(4.0, gate * 3.0)
+        assert win.live.low_watch.heard_once
+        assert win.live.low_watch.since is None
+        win.page_live.on_block(7.5, 0.0)
+        assert win.live.silence_watch.since == 7.5  # the other watch owns it now
     finally:
         win.close()
 
@@ -388,11 +383,11 @@ def test_low_mic_watch_rearms_on_a_new_take(qapp, monkeypatch, tmp_path):
     _redirect(monkeypatch, mw, tmp_path)
     win = mw.MainWindow()
     try:
-        win._on_live_block(0.0, 0.5)  # take 1 heard the singer
-        assert win._live.heard_once
-        win._live = mw.LiveRenderState()  # on_start_live swaps the state
-        assert not win._live.heard_once
-        win._on_live_block(0.0, 0.0)  # take 2: the mic went mute meanwhile
-        assert win._live.low_since == 0.0
+        win.page_live.on_block(0.0, 0.5)  # take 1 heard the singer
+        assert win.live.low_watch.heard_once
+        win.live = mw.LiveRenderState()  # on_start_live swaps the state
+        assert not win.live.low_watch.heard_once
+        win.page_live.on_block(0.0, 0.0)  # take 2: the mic went mute meanwhile
+        assert win.live.low_watch.since == 0.0
     finally:
         win.close()

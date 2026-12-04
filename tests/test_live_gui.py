@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 
-from v2m.core import audio_io
+from v2m.core import audio_io, takes
 from v2m.core import take_export as te
 from v2m.core.i18n import format_number
 
@@ -70,13 +70,6 @@ class FakeMic:
         pass
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def _pump_until(app, predicate, timeout: float) -> bool:
     """Run the Qt event loop until `predicate()` (queued signals need it)."""
     deadline = time.monotonic() + timeout
@@ -86,6 +79,28 @@ def _pump_until(app, predicate, timeout: float) -> bool:
             return True
         time.sleep(0.01)
     return False
+
+
+def _await_reading(app, win, thread) -> bool:
+    """Wait for the take's reading; the budget is the ANALYSIS, not the clock.
+
+    `CaptureMechanism.stop()` gives the capture thread 6 s to drain and then
+    drops the window's reference, so the take's `finalize()` — pYIN and the
+    segmentation over the whole buffered audio — can still be running with
+    nobody pointing at it. On a loaded machine that is where a fixed 60 s of
+    wall clock gave up while the analysis was merely slow; the thread object
+    the caller kept IS the state: pump while it runs, however long that takes,
+    then drain the queued publish with a short budget. A reading that never
+    arrives now fails at once instead of waiting out a machine-speed budget.
+    """
+    while thread is not None and thread.isRunning():
+        app.processEvents()
+        if win.result is not None:
+            return True
+        time.sleep(0.01)
+    # the worker has returned: `analysisFinished` was emitted inside `run()`,
+    # so its delivery is one queued event away — this budget covers only that
+    return _pump_until(app, lambda: win.result is not None, timeout=5)
 
 
 def test_live_take_reaches_results_and_export(qapp, monkeypatch):
@@ -104,12 +119,15 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
         win.on_start_live()
         captured = _pump_until(
             qapp,
-            lambda: win.live_thread is not None and win.live_thread.elapsed() >= 1.8,
+            lambda: (
+                win.live_session.thread is not None
+                and win.live_session.thread.elapsed() >= 1.8
+            ),
             timeout=60,
         )
         assert captured, "the fake mic delivered nothing to the live capture"
-        live_thread = win.live_thread
-        assert live_thread is not None
+        capture_thread = win.live_session.thread
+        assert capture_thread is not None
 
         # during capture: the page groups capture settings, monitoring and
         # feedback, while the roll and staff already show closed notes.
@@ -128,23 +146,22 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
         )
         assert not page.box_monitor.isHidden() and not page.level_meter.isHidden()
         assert page.live_indicator.label_note.text() != "—", "the sung pitch was not shown"
-        seg = live_thread.segmenter
+        seg = capture_thread.segmenter
         assert seg is not None and seg.notes, "no note detected during live"
         assert win.page_live.piano_live._bar_items, "the live piano roll stayed empty"
         assert win.page_live.staff_live.layout().notes, "the live staff stayed empty"
 
+        thread = win.live_session.thread
         win.on_stop_live()
-        assert _pump_until(qapp, lambda: win.result is not None, timeout=60), (
-            "no final analysis after stopping the live"
-        )
+        assert _await_reading(qapp, win, thread), "no final analysis after stopping the live"
 
         result = win.result
         assert result is not None
         assert result.notes, "the live final analysis is empty"
-        assert win._live_signal is not None and len(win._live_signal) > 0
-        assert win._voice_signal() is win._live_signal
+        assert win.live.signal is not None and len(win.live.signal) > 0
+        assert win._voice_signal() is win.live.signal
         assert not exported, "a live transcription must remain pending until export"
-        win._export_results()
+        win.export_results()
         assert exported, "the explicit export action did not write the live take"
         res, stem, _ = exported[-1]
         assert res is win.result
@@ -157,14 +174,14 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
         assert win.stack.currentWidget() is win.page_results
         assert len(win.page_results.piano._bar_items) == len(result.notes)
         assert win.page_results.piano_keys._spans
-        from v2m.core.i18n import tr, tr_key_label
+        from v2m.core.i18n import key_fact_text, tr
 
         summary = win.page_results.label_summary.text()
         assert summary == tr("ui summary facts").format(
             notes=len(result.notes),
             duration=format_number(result.duration_s, 1),
             tempo=f"{format_number(result.tempo.bpm, 0)} BPM",
-            key=tr_key_label(result.key.best.label) if result.key is not None else "—",
+            key=key_fact_text(result.key),
         )
         assert win.page_results.summary_card.title() == tr("ui take summary")
         assert win.page_results.progress.value() == 100
@@ -174,9 +191,9 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
         assert all(1 <= n.measure for n in staff_notes)
         assert win.error_banner.isHidden(), win.error_banner.text()
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
         win.close()
 
 
@@ -205,7 +222,7 @@ def test_phrase_replacement_stays_pending_until_explicit_export(qapp, monkeypatc
         return {}
 
     monkeypatch.setattr(te, "export_result", fake_export)
-    monkeypatch.setattr(mw, "live_export_dir", lambda stem: tmp_path / Path(stem).name)
+    monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path)
 
     win = mw.MainWindow()
     win.page_live.chk_record_audio.setChecked(False)
@@ -214,16 +231,20 @@ def test_phrase_replacement_stays_pending_until_explicit_export(qapp, monkeypatc
         win.on_start_live()
         assert _pump_until(
             qapp,
-            lambda: win.live_thread is not None and win.live_thread.elapsed() >= 1.8,
+            lambda: (
+                win.live_session.thread is not None
+                and win.live_session.thread.elapsed() >= 1.8
+            ),
             timeout=60,
         )
+        thread = win.live_session.thread
         win.on_stop_live()
-        assert _pump_until(qapp, lambda: win.result is not None, timeout=60)
+        assert _await_reading(qapp, win, thread)
         original = win.result
         assert original is not None
-        original_audio = win._live_signal
-        automatic_result = win._automatic_live_result
-        automatic_signal = win._automatic_live_signal
+        original_audio = win.live.signal
+        automatic_result = win.live.automatic_result
+        automatic_signal = win.live.automatic_signal
         assert original_audio is not None
         assert automatic_result is not None
         assert automatic_signal is not None
@@ -233,20 +254,23 @@ def test_phrase_replacement_stays_pending_until_explicit_export(qapp, monkeypatc
         assert not exported
 
         win.page_results.results._notes_table.selectRow(1)
-        assert win.page_results._selected_note_indices() == [1]
+        assert win.page_results.selected_note_indices() == [1]
         win.on_start_phrase_replacement()
-        assert win._live_record_audio is False
+        assert win.live.record_audio is False
         assert win.page_live._replacement_mode
         assert _pump_until(
             qapp,
-            lambda: win.live_thread is not None and win.live_thread.elapsed() >= 1.8,
+            lambda: (
+                win.live_session.thread is not None
+                and win.live_session.thread.elapsed() >= 1.8
+            ),
             timeout=60,
         )
         win.on_finish_phrase_replacement()
         assert _pump_until(
             qapp,
             lambda: (
-                win._workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
+                win.workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
                 and win._signal_analysis_thread is None
                 and win.result is not original
             ),
@@ -255,26 +279,37 @@ def test_phrase_replacement_stays_pending_until_explicit_export(qapp, monkeypatc
 
         assert win.result is not None
         assert len(win.result.notes) > original_count
-        assert win._live_signal is not None
-        assert len(win._live_signal) > original_samples
+        assert win.live.signal is not None
+        assert len(win.live.signal) > original_samples
         assert win.result.observation is not None
+        from v2m.core.playback import prepare_playback
+
+        expected = prepare_playback(
+            win.result.notes,
+            win.live.signal,
+            sr=win.result.sr,
+            transpose=win.page_results.transpose_st(),
+            gain=win.page_results.piano_gain(),
+        )
+        assert np.array_equal(win.playback.piano, expected.piano)
+        assert np.array_equal(win.playback.voice, expected.voice)
 
         # the spliced take awaits the singer's decision: the audition/keep/
         # cancel row is up, export waits with it (isHidden: the window is
         # never shown here — isVisible() is False for every widget)
-        assert win._workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
+        assert win.workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
         assert not win.page_results.btn_accept_replacement.isHidden()
         assert not exported, "phrase replacement must not export implicitly"
-        win._export_results()
+        win.export_results()
         assert not exported, "export waits for the keep/cancel decision"
 
         win._on_accept_replacement()
-        assert win._workflow.phase is mw.WorkflowPhase.IDLE
-        assert win._edit_history.can_undo, "the kept splice is an undoable edit"
+        assert win.workflow.phase is mw.WorkflowPhase.IDLE
+        assert win.edits.can_undo, "the kept splice is an undoable edit"
         assert win.result.manual_pitch_corrections
-        assert win._automatic_live_result is automatic_result
-        assert win._automatic_live_signal is automatic_signal
-        win._export_results()
+        assert win.live.automatic_result is automatic_result
+        assert win.live.automatic_signal is automatic_signal
+        win.export_results()
         assert len(exported) == 2
         assert exported[0][0] is automatic_result
         assert exported[1][0] is win.result
@@ -293,9 +328,9 @@ def test_phrase_replacement_stays_pending_until_explicit_export(qapp, monkeypatc
             {"midi": note.midi} for note in win.result.notes
         ]
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
         win.close()
 
 
@@ -326,14 +361,18 @@ def test_audition_clip_of_a_real_resing_contains_the_new_singing(qapp, monkeypat
         win.on_start_live()
         assert _pump_until(
             qapp,
-            lambda: win.live_thread is not None and win.live_thread.elapsed() >= 1.8,
+            lambda: (
+                win.live_session.thread is not None
+                and win.live_session.thread.elapsed() >= 1.8
+            ),
             timeout=60,
         )
+        thread = win.live_session.thread
         win.on_stop_live()
-        assert _pump_until(qapp, lambda: win.result is not None, timeout=60)
+        assert _await_reading(qapp, win, thread)
         original = win.result
-        assert original is not None and win._live_signal is not None
-        original_audio = win._live_signal
+        assert original is not None and win.live.signal is not None
+        original_audio = win.live.signal
         notes = original.notes
         assert len(notes) >= 1, "the fake-mic take found no notes"
 
@@ -373,12 +412,12 @@ def test_audition_clip_of_a_real_resing_contains_the_new_singing(qapp, monkeypat
         )
         before = win._edit_snapshot(action="replacement")
         assert before is not None
-        context = win._workflow.begin_replacement(before, first, last, win._live_record_audio)
+        context = win.workflow.begin_replacement(before, first, last, win.live.record_audio)
         assert context is not None
-        assert win._workflow.begin_splice_analysis(context.token) is not None
-        assert win._workflow.set_splice_window(context.token, window)
+        assert win.workflow.begin_splice_analysis(context.token) is not None
+        assert win.workflow.set_splice_window(context.token, window)
         win._on_replacement_analysis_done(spliced, merged_signal, context.token)
-        assert win._workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
+        assert win.workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
 
         # the audition clip: spectral fingerprint of the NEW singing
         win.on_audition_replacement()
@@ -405,9 +444,9 @@ def test_audition_clip_of_a_real_resing_contains_the_new_singing(qapp, monkeypat
         old_dominant = old_freqs[old_band][int(np.argmax(old_spectrum[old_band]))]
         assert abs(old_dominant - old_hz) < 25.0
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
         win.close()
 
 
@@ -443,9 +482,9 @@ def test_correction_and_replacement_recover_with_undo_and_redo(qapp, monkeypatch
             sr=sr,
         )
         win.result = result
-        win._live_signal = np.linspace(-0.2, 0.2, 3 * sr, dtype=np.float32)
-        win._signal_cache = {}
-        win._show_result(result)
+        win.live.signal = np.linspace(-0.2, 0.2, 3 * sr, dtype=np.float32)
+        win.audio.clear()
+        win.show_result(result)
 
         # -- a correction is undoable and redoable ---------------------------
         win.page_results.results._notes_table.selectRow(1)
@@ -460,7 +499,7 @@ def test_correction_and_replacement_recover_with_undo_and_redo(qapp, monkeypatch
         assert win.result.notes[1].midi == 64
         assert not win.result.manual_pitch_corrections
         assert win.page_results.btn_redo.isEnabled()
-        assert win.take_ctl.signal() == win._live_signal.tobytes(), (
+        assert win.take_ctl.signal() == win.live.signal.tobytes(), (
             "the exportable audio follows the restored state"
         )
 
@@ -475,7 +514,7 @@ def test_correction_and_replacement_recover_with_undo_and_redo(qapp, monkeypatch
             """Splice the phrase by hand and open the decision phase."""
             before = win._edit_snapshot()
             current = win.result
-            signal = win._live_signal
+            signal = win.live.signal
             assert before is not None and current is not None and signal is not None
             notes, merged, delta = splice_phrase(
                 current.notes, signal, replacement, sung, 1, 1, sr=sr
@@ -489,17 +528,17 @@ def test_correction_and_replacement_recover_with_undo_and_redo(qapp, monkeypatch
                 pitch=None,
                 sr=sr,
             )
-            context = win._workflow.begin_replacement(before, 1, 1, win._live_record_audio)
+            context = win.workflow.begin_replacement(before, 1, 1, win.live.record_audio)
             assert context is not None
-            assert win._workflow.begin_splice_analysis(context.token) is not None
-            assert win._workflow.set_splice_window(context.token, (0.9, 1.4 + delta))
+            assert win.workflow.begin_splice_analysis(context.token) is not None
+            assert win.workflow.set_splice_window(context.token, (0.9, 1.4 + delta))
             win._on_replacement_analysis_done(spliced, merged, context.token)
             return merged
 
         before_state = win._edit_snapshot()
         assert before_state is not None
         merged = begin_decision()
-        assert win._workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
+        assert win.workflow.phase is mw.WorkflowPhase.REPLACEMENT_DECISION
         assert not win.page_results.btn_accept_replacement.isHidden()
         assert not win.page_results.btn_export.isEnabled()
         assert not win.page_results.btn_undo.isEnabled()
@@ -513,40 +552,40 @@ def test_correction_and_replacement_recover_with_undo_and_redo(qapp, monkeypatch
         assert len(win.playback.voice) == int(round(0.8 * sr))
 
         win._on_cancel_replacement()
-        assert win._workflow.phase is mw.WorkflowPhase.IDLE
+        assert win.workflow.phase is mw.WorkflowPhase.IDLE
         assert len(win.result.notes) == 3  # the splice is gone
         assert win.result.notes[1].midi == 65  # the correction survived it
-        assert len(win._live_signal) == 3 * sr  # the original audio is back
+        assert len(win.live.signal) == 3 * sr  # the original audio is back
         assert win.page_results.btn_accept_replacement.isHidden()
         assert win.page_results.btn_undo.isEnabled()  # the correction is still undoable
 
         # -- keeping the splice turns it into an undoable edit -----------------
         begin_decision()
         win._on_accept_replacement()
-        assert win._workflow.phase is mw.WorkflowPhase.IDLE
+        assert win.workflow.phase is mw.WorkflowPhase.IDLE
         assert win.result.manual_pitch_corrections
-        assert win._automatic_live_result is not before_state.result
-        assert [note.midi for note in win._automatic_live_result.notes] == [
+        assert win.live.automatic_result is not before_state.result
+        assert [note.midi for note in win.live.automatic_result.notes] == [
             note.midi for note in before_state.result.notes
         ]
-        assert win._automatic_live_signal is not before_state.signal
-        assert np.array_equal(win._automatic_live_signal, before_state.signal)
+        assert win.live.automatic_signal is not before_state.signal
+        assert np.array_equal(win.live.automatic_signal, before_state.signal)
         assert len(win.result.notes) == 4
-        assert len(win._live_signal) == len(merged)
+        assert len(win.live.signal) == len(merged)
         assert win.page_results.btn_accept_replacement.isHidden()
-        assert win._edit_history.can_undo
+        assert win.edits.can_undo
 
         win.on_undo_edit()
         assert len(win.result.notes) == 3
         assert win.result.notes[1].midi == 65
-        assert len(win._live_signal) == 3 * sr
-        assert win.take_ctl.signal() == win._live_signal.tobytes()
-        assert win._edit_history.can_redo
+        assert len(win.live.signal) == 3 * sr
+        assert win.take_ctl.signal() == win.live.signal.tobytes()
+        assert win.edits.can_redo
 
         win.on_redo_edit()
         assert len(win.result.notes) == 4
-        assert len(win._live_signal) == len(merged)
-        assert win.take_ctl.signal() == win._live_signal.tobytes()
+        assert len(win.live.signal) == len(merged)
+        assert win.take_ctl.signal() == win.live.signal.tobytes()
     finally:
         win.close()
 
@@ -576,8 +615,8 @@ def test_state_dropdown_jumps_to_any_previous_state(qapp, monkeypatch):
             sr=sr,
         )
         win.result = result
-        win._live_signal = np.zeros(3 * sr, dtype=np.float32)
-        win._show_result(result)
+        win.live.signal = np.zeros(3 * sr, dtype=np.float32)
+        win.show_result(result)
 
         # two corrections build a two-row timeline (the rows always end with
         # the current state, never jumpable-to)
@@ -650,8 +689,8 @@ def test_audition_original_plays_the_selected_span_of_the_current_audio(qapp, mo
         )
         win.result = result
         signal = np.linspace(-0.3, 0.3, 3 * sr, dtype=np.float32)
-        win._live_signal = signal
-        win._show_result(result)
+        win.live.signal = signal
+        win.show_result(result)
 
         win.page_results.results._notes_table.selectRow(1)
         played: list[str] = []
@@ -689,7 +728,7 @@ def test_clicking_results_piano_corrects_only_the_selected_note(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     win.page_results.results._notes_table.selectRow(0)
 
     try:
@@ -727,12 +766,12 @@ def test_a_graph_gesture_selects_the_row_and_drives_the_edit(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         page = win.page_results
         table = page.results._notes_table
 
-        page.piano.note_selection.emit([0, 1])  # the gesture on the graph
+        page.piano.note_selection.emit([0, 1], 1)  # the gesture on the graph
 
         rows = sorted({i.row() for i in table.selectedIndexes()})
         assert rows == [0, 1]
@@ -742,7 +781,7 @@ def test_a_graph_gesture_selects_the_row_and_drives_the_edit(qapp):
 
         # a single-bar press narrows the selection — the correction path
         # corrects exactly one row
-        page.piano.note_selection.emit([1])
+        page.piano.note_selection.emit([1], 1)
         assert sorted({i.row() for i in table.selectedIndexes()}) == [1]
         assert page.piano._bar_items[0].opts["brush"] == page.piano._color_for_conf(0.9)
 
@@ -770,7 +809,7 @@ def test_a_table_row_lights_the_graph_and_a_new_result_clears_it(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         page = win.page_results
         page.results._notes_table.selectRow(1)
@@ -788,7 +827,7 @@ def test_a_table_row_lights_the_graph_and_a_new_result_clears_it(qapp):
             pitch=None,
         )
         win.result = fresh
-        win._show_result(fresh)
+        win.show_result(fresh)
 
         assert page.piano._selection == []
         assert not page.results._notes_table.selectedIndexes()
@@ -816,7 +855,7 @@ def test_the_toolbar_readout_reports_the_selected_notes(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         label = win.page_results.label_selection
         assert label.isHidden()  # no selection, no readout
@@ -871,7 +910,7 @@ def test_del_removes_the_selected_range_as_one_undoable_edit(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         page = win.page_results
         page.results._notes_table.selectRow(1)
@@ -889,10 +928,10 @@ def test_del_removes_the_selected_range_as_one_undoable_edit(qapp):
         assert [n.midi for n in win.result.notes] == [60, 67]
 
         page.results._notes_table.clearSelection()
-        depth = win._edit_history.undo_depth
+        depth = win.edits.undo_depth
         win.on_delete_selection()  # no selection: silent, nothing recorded
         assert [n.midi for n in win.result.notes] == [60, 67]
-        assert win._edit_history.undo_depth == depth
+        assert win.edits.undo_depth == depth
         assert win.error_banner.isHidden()
     finally:
         win.close()
@@ -916,13 +955,13 @@ def test_del_that_would_empty_the_take_is_refused_and_announced(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         win.page_results.results._notes_table.selectRow(0)
         win.on_delete_selection()
 
         assert [n.midi for n in win.result.notes] == [60]  # untouched
-        assert not win._edit_history.can_undo
+        assert not win.edits.can_undo
         prefix = tr("err note deletion failed").split("{e}")[0]
         assert prefix in win.error_banner.text()  # the banner adds its ⚠ mark
     finally:
@@ -947,7 +986,7 @@ def test_the_status_bar_reports_a_deletion_and_a_correction(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         table = win.page_results.results._notes_table
         table.selectRow(0)
@@ -960,6 +999,44 @@ def test_the_status_bar_reports_a_deletion_and_a_correction(qapp):
         win.on_delete_selection()
         assert win.statusBar().currentMessage() == tr("ui status notes deleted").format(n=1)
     finally:
+        win.close()
+
+
+def test_the_take_ready_status_qualifies_a_thin_key(qapp, monkeypatch):
+    """The status line marks thin evidence like every other surface."""
+    from types import SimpleNamespace
+
+    from v2m.core.i18n import set_language, tr
+    from v2m.core.keys import KeyCandidate, KeyResult
+    from v2m.core.pipeline import AnalysisResult
+    from v2m.gui import main_window as mw
+    from v2m.gui.live_outcome import LiveOutcome
+
+    win = mw.MainWindow()
+    monkeypatch.setattr(win, "show_result", lambda res, signal: None)
+    result = AnalysisResult(
+        source="live",
+        duration_s=1.0,
+        notes=[],
+        tempo=SimpleNamespace(bpm=120.0),
+        key=KeyResult(KeyCandidate("A", "minor", 0.74), [], n_pitch_classes=4),
+        pitch=None,
+    )
+    try:
+        set_language("fr")
+        win.publish_live_reading(
+            LiveOutcome(
+                result=result,
+                detached=result,
+                signal=np.zeros(32, dtype=np.float32),
+                duration_s=1.0,
+            )
+        )
+        assert win.statusBar().currentMessage() == tr("ui status live ready").format(
+            bpm=120, key="A mineur — peu d’évidence (notes distinctes : 4)", n=0
+        )
+    finally:
+        set_language("fr")
         win.close()
 
 
@@ -1002,9 +1079,9 @@ def test_results_page_final_render_sets_name_progress_and_signal(qapp, monkeypat
         page.retranslate()
         assert page.summary_card.title() == "Your transcription"
         assert page.label_summary.text() == "0 notes · 1.0 s · — · —"
-        assert page.details_toggle.text() == "＋ Show details"
+        assert page.details_toggle.text() == "Show details"
         page.details_toggle.setChecked(True)
-        assert page.details_toggle.text() == "− Hide details"
+        assert page.details_toggle.text() == "Hide details"
         set_language("fr")
         page.retranslate()
         assert page.summary_card.title() == tr("ui take summary")
@@ -1064,14 +1141,14 @@ def test_show_result_resolves_audio_in_main_window_before_rendering(qapp, monkey
     explicit = np.full(8, 0.2, dtype=np.float32)
     live = np.full(8, 0.3, dtype=np.float32)
     try:
-        win._signal_cache = {file_result.source: cached}
-        win._show_result(file_result)
-        win._show_result(file_result, explicit)
+        win.cache_signal(file_result.source, cached)
+        win.show_result(file_result)
+        win.show_result(file_result, explicit)
         assert received == [cached, explicit]
 
         # No cache or live signal means the old waveform is left alone.
-        win._signal_cache = {}
-        win._show_result(file_result)
+        win.audio.clear()
+        win.show_result(file_result)
         assert received == [cached, explicit]
 
         live_result = AnalysisResult(
@@ -1082,9 +1159,9 @@ def test_show_result_resolves_audio_in_main_window_before_rendering(qapp, monkey
             key=None,
             pitch=None,
         )
-        win._live_signal = live
-        win._show_result(live_result)
-        win._show_result(live_result, explicit)
+        win.live.signal = live
+        win.show_result(live_result)
+        win.show_result(live_result, explicit)
         assert received == [cached, explicit, live, explicit]
     finally:
         win.close()
@@ -1108,7 +1185,7 @@ def test_the_results_page_reaches_the_frozen_live_roll(qapp):
         pitch=None,
     )
     win.result = file_result
-    win._show_result(file_result)
+    win.show_result(file_result)
     try:
         page = win.page_results
         assert page.btn_live_roll.isHidden()  # a file take has no captured roll
@@ -1122,7 +1199,7 @@ def test_the_results_page_reaches_the_frozen_live_roll(qapp):
             pitch=None,
         )
         win.result = live_result
-        win._show_result(live_result)
+        win.show_result(live_result)
         assert not page.btn_live_roll.isHidden()
 
         win.on_show_live_roll()
@@ -1157,24 +1234,28 @@ def test_the_live_roll_is_pickable_only_after_the_take_stops(qapp, monkeypatch):
     win = mw.MainWindow()
     try:
         win.on_start_live()
-        assert win.live_thread is not None
+        assert win.live_session.thread is not None
         assert not win.page_live.piano_live._selectable  # a running take
 
         captured = _pump_until(
             qapp,
-            lambda: win.live_thread is not None and win.live_thread.elapsed() >= 1.8,
+            lambda: (
+                win.live_session.thread is not None
+                and win.live_session.thread.elapsed() >= 1.8
+            ),
             timeout=60,
         )
         assert captured, "the fake mic delivered nothing to the live capture"
         assert win.page_live.piano_live._bar_items, "no live notes to explore"
 
+        thread = win.live_session.thread
         win.on_stop_live()
         # the final analysis is still queued: the closed notes are frozen
         # on the live page, now pickable read-only
         assert win.page_live.piano_live._selectable
         assert win.page_live.piano_live._bar_items
 
-        assert _pump_until(qapp, lambda: win.result is not None, timeout=60)
+        assert _await_reading(qapp, win, thread)
         assert win.page_live.piano_live._selectable  # the analysis changes nothing
     finally:
         win.close()
@@ -1223,9 +1304,9 @@ def test_live_grid_is_the_take_published_one(qapp, monkeypatch):
         win.on_start_live()
 
         def published_grid() -> bool:
-            thr = win.live_thread
+            thr = win.live_session.thread
             seg = thr.segmenter if thr is not None else None
-            return seg is not None and bool(seg.notes) and win._live_grid.bpm != 120.0
+            return seg is not None and bool(seg.notes) and win.live.grid.bpm != 120.0
 
         assert _pump_until(qapp, published_grid, timeout=60), (
             "the live grid published by LiveTake never reached the GUI"
@@ -1233,20 +1314,21 @@ def test_live_grid_is_the_take_published_one(qapp, monkeypatch):
         # the live staff engraves the consumed grid (the staff reads
         # grid.bpm — any drift of the publication would show here)
         assert _pump_until(
-            qapp, lambda: win.page_live.staff_live._grid is win._live_grid, timeout=5
+            qapp, lambda: win.page_live.staff_live._grid is win.live.grid, timeout=5
         ), "the live staff did not receive the published grid"
         # the published meter reaches the status label, next to the beat count
-        assert win._live_grid.meter.label in win.page_live.label_status.text(), (
+        assert win.live.grid.meter.label in win.page_live.label_status.text(), (
             f"meter absent from the live status : {win.page_live.label_status.text()}"
         )
         # clean stop: the take finishes its analysis during THIS test,
         # else the queued event delivers during the next test
+        thread = win.live_session.thread
         win.on_stop_live()
-        assert _pump_until(qapp, lambda: win.result is not None, timeout=60)
+        assert _await_reading(qapp, win, thread)
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
         win.close()
 
 
@@ -1270,13 +1352,16 @@ def test_a_failed_take_leaves_a_trace_in_its_folder(qapp, monkeypatch, tmp_path)
         win.on_start_live()
         captured = _pump_until(
             qapp,
-            lambda: win.live_thread is not None and win.live_thread.elapsed() >= 0.3,
+            lambda: (
+                win.live_session.thread is not None
+                and win.live_session.thread.elapsed() >= 0.3
+            ),
             timeout=60,
         )
         assert captured, "the fake mic delivered nothing to the live capture"
         # make finalize() refuse the take (a capture too short): the failure
         # event is the real queued signal the window must answer
-        thread = win.live_thread
+        thread = win.live_session.thread
         assert thread is not None
         thread._stop = True
         take = thread.take
@@ -1302,9 +1387,9 @@ def test_a_failed_take_leaves_a_trace_in_its_folder(qapp, monkeypatch, tmp_path)
         # the failure reached the singer too: the status label says why
         assert win.page_live.label_status.text().strip()
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
         win.close()
 
 
@@ -1427,7 +1512,7 @@ def _synthetic_result(win):
     result.notes = [Note(start=0.1, end=0.9, midi=60, confidence=0.9)]
     win.result = result
     sr = audio_io.SR
-    win._live_signal = (0.4 * np.sin(2 * np.pi * 220 * np.arange(int(0.3 * sr)) / sr)).astype(
+    win.live.signal = (0.4 * np.sin(2 * np.pi * 220 * np.arange(int(0.3 * sr)) / sr)).astype(
         np.float32
     )
 
@@ -1442,7 +1527,6 @@ def test_voice_and_both_follow_the_playhead(qapp, monkeypatch):
     try:
         _synthetic_result(win)
         assert win.result is not None
-        win.player = mw.NotePlayer(win.result.notes, sr=audio_io.SR)
 
         win.on_toggle_voice()
         assert _pump_until(qapp, lambda: win.page_results.waveform._line.value() > 0.0, 5), (
@@ -1475,8 +1559,7 @@ def test_voice_replay_uses_cached_file_audio(qapp, monkeypatch):
         sr = audio_io.SR
         result = AnalysisResult(source="take.wav", duration_s=1.0, notes=[], tempo=None, key=None)
         win.result = result
-        win._signal_cache["take.wav"] = np.zeros(sr, dtype=np.float32)
-        win.player = mw.NotePlayer(result.notes, sr=sr)
+        win.cache_signal("take.wav", np.zeros(sr, dtype=np.float32))
         win.on_toggle_voice()
         assert win.playback.mode == "voice"
         win.stop_playback()
@@ -1484,8 +1567,45 @@ def test_voice_replay_uses_cached_file_audio(qapp, monkeypatch):
         win.close()
 
 
-def test_voice_transpose_shifts_without_reanalysis(qapp, monkeypatch):
-    """The spin box re-creates the voice player at the new pitch, in place."""
+def test_the_transpose_path_stages_the_export_transposed_voice(qapp, monkeypatch):
+    """The session receives the shifted voice, not just a helper's return value."""
+    from v2m.core.playback import prepare_playback
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        _synthetic_result(win)
+        raw = win.live.signal
+        assert raw is not None and win.result is not None
+        staged: list[tuple[np.ndarray, np.ndarray]] = []
+        real_set_sources = win.playback.set_sources
+
+        def recording(*, piano=None, voice=None):
+            staged.append((piano, voice))
+            return real_set_sources(piano=piano, voice=voice)
+
+        monkeypatch.setattr(win.playback, "set_sources", recording)
+        win.page_results.spin_transpose.setValue(2)
+        assert staged, "transposing must restage the playback session"
+        expected = prepare_playback(
+            win.result.notes,
+            raw,
+            sr=win.result.sr,
+            transpose=win.page_results.transpose_st(),
+            gain=win.page_results.piano_gain(),
+        )
+        piano, voice = staged[-1]
+        assert piano is not None and voice is not None
+        assert np.array_equal(piano, expected.piano)
+        assert np.array_equal(voice, expected.voice)
+        assert np.array_equal(win.playback.piano, expected.piano)
+        assert np.array_equal(win.playback.voice, expected.voice)
+    finally:
+        win.close()
+
+
+def test_transpose_restarts_the_shared_timeline_once(qapp, monkeypatch):
+    """Both sources are prepared before ONE resume, never old-mix-then-new."""
     from v2m.gui import main_window as mw
 
     _fake_sd_for_gui(monkeypatch)
@@ -1493,22 +1613,99 @@ def test_voice_transpose_shifts_without_reanalysis(qapp, monkeypatch):
     try:
         _synthetic_result(win)
         assert win.result is not None
-        win.player = mw.NotePlayer(win.result.notes, sr=audio_io.SR)
         win.on_toggle_voice()
-        assert _pump_until(qapp, lambda: win._voice_player is not None and win.playback.playing, 5)
-        voice_player = win._voice_player
-        assert voice_player is not None
-        old_signal = voice_player.signal
+        assert _pump_until(qapp, lambda: win.playback.playing, 5)
+
+        calls: list[str] = []
+        real_play = win.playback.play
+
+        def counting(mode: str = "piano", t: float = 0.0) -> bool:
+            calls.append(mode)
+            return real_play(mode, t)
+
+        monkeypatch.setattr(win.playback, "play", counting)
+        win.page_results.spin_transpose.setValue(2)
+        assert calls == ["voice"], calls
+        assert win.playback.playing, "transposing must not cut the playback"
+        assert win.page_results._play_mode == "voice", "the buttons must show the resume"
+        assert win.page_results.btn_voice.text().startswith("■")
+    finally:
+        win.stop_playback()
+        win.close()
+
+
+def test_transpose_keeps_a_piano_only_take_playing(qapp, monkeypatch):
+    """No voice source must never turn a transposition into a stop."""
+    from v2m.gui import main_window as mw
+
+    _fake_sd_for_gui(monkeypatch)
+    win = mw.MainWindow()
+    try:
+        _synthetic_result(win)
+        assert win.result is not None
+        win.live.signal = None  # a file/piano-only view has no audible voice
+        win._start("piano")
+        assert _pump_until(qapp, lambda: win.playback.playing, 5)
+
+        win.page_results.spin_transpose.setValue(2)
+        assert win.playback.playing, "a piano-only take must keep sounding"
+        assert win.playback.mode == "piano"
+        assert win.page_results._play_mode == "piano", "the buttons must show the resume"
+        assert win.page_results.btn_play.text().startswith("■")
+    finally:
+        win.stop_playback()
+        win.close()
+
+
+def test_a_new_take_does_not_restage_the_previous_voice(qapp):
+    """A new take replaces the voice; no previous buffer may survive."""
+    from v2m.core.notes import Note
+    from v2m.core.pipeline import AnalysisResult
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        _synthetic_result(win)
+        win._rebuild_piano()
+        assert float(np.max(np.abs(win.playback.voice))) == pytest.approx(0.4, abs=1e-3)
+
+        result = AnalysisResult(source="live", duration_s=1.0, notes=[], tempo=None, key=None)
+        result.notes = [Note(start=0.1, end=0.9, midi=62, confidence=0.9)]
+        sr = audio_io.SR
+        win.result = result
+        win.live.signal = (0.7 * np.sin(2 * np.pi * 247 * np.arange(int(0.3 * sr)) / sr)).astype(
+            np.float32
+        )
+        win._rebuild_piano()
+
+        assert np.max(np.abs(win.playback.voice)) == pytest.approx(0.7, abs=1e-3), (
+            "volume must restage the new take's voice, never the previous one"
+        )
+    finally:
+        win.close()
+
+
+def test_voice_transpose_shifts_without_reanalysis(qapp, monkeypatch):
+    """The spin box re-stages the voice at the new pitch, in place."""
+    from v2m.gui import main_window as mw
+
+    _fake_sd_for_gui(monkeypatch)
+    win = mw.MainWindow()
+    try:
+        _synthetic_result(win)
+        assert win.result is not None
+        win.on_toggle_voice()
+        assert _pump_until(qapp, lambda: win.playback.playing, 5)
+        old_signal = win.playback.voice
         pos = win.playback.position()
 
         win.page_results.spin_transpose.setValue(2)  # audible live transpose
-        voice_player = win._voice_player
-        assert voice_player is not None
-        assert voice_player.signal is not old_signal
-        assert len(voice_player.signal) == len(old_signal), (
+        new_signal = win.playback.voice
+        assert new_signal is not old_signal
+        assert len(new_signal) == len(old_signal), (
             "the duration must stay exact so the piano does not desync"
         )
-        assert not np.allclose(voice_player.signal, old_signal)
+        assert not np.allclose(new_signal, old_signal)
         assert win.playback.playing, "transposing must not cut the playback"
         assert win.playback.mode == "voice"
         assert win.playback.position() >= pos - 0.2
@@ -1531,7 +1728,6 @@ def test_both_is_noop_without_a_take(qapp, monkeypatch):
         from v2m.core.notes import Note
 
         result.notes = [Note(start=0.1, end=0.9, midi=60, confidence=0.9)]
-        win.player = mw.NotePlayer(result.notes, sr=audio_io.SR)
         win.on_toggle_both()  # no voice available: the piano still sounds
         assert win.playback.playing
         assert win.playback.mode == "both"
@@ -1548,20 +1744,20 @@ def test_live_accuracy_history_is_displayed(qapp):
     win = mw.MainWindow()
     try:
         assert win.page_live.label_accuracy.text() != ""
-        win._on_live_note((60.1, 262.0))
-        win._on_live_note((60.2, 263.0))
+        win.page_live.on_note((60.1, 262.0))
+        win.page_live.on_note((60.2, 263.0))
         txt = win.page_live.label_accuracy.text()
         # mean of 10 and 20 cents on C4: any language, no history-dependence
         assert ("C4 / Do4" in txt or "Do4 / C4" in txt) and "15" in txt
         win.page_live.accuracy.reset()
-        win._refresh_live_accuracy()
+        win.page_live.refresh_accuracy()
         assert win.page_live.label_accuracy.text() == tr("ui accuracy empty")
     finally:
         win.close()
 
 
 def test_live_level_bar_shows_the_silence_gate(qapp):
-    """The mic level bar on the live page (the finder's LevelMeter):
+    """The mic level bar on the live page (the shared LevelMeter):
     fed by every block, the gate drawn on it — "am I being heard?" is
     answerable before and during a take."""
     from v2m.core import audio_io
@@ -1571,9 +1767,9 @@ def test_live_level_bar_shows_the_silence_gate(qapp):
     try:
         meter = win.page_live.level_meter
         assert meter._gate_share > 0.02  # the gate IS drawn on the bar
-        win._on_live_block(1.0, audio_io.GATE_RMS * 6.0)  # a sung-level block
+        win.page_live.on_block(1.0, audio_io.GATE_RMS * 6.0)  # a sung-level block
         assert not meter._fill.isHidden()
-        win._on_live_block(1.1, 0.0)  # silence: the fill drops
+        win.page_live.on_block(1.1, 0.0)  # silence: the fill drops
         assert meter._fill.isHidden()
     finally:
         win.close()
@@ -1594,17 +1790,17 @@ def test_piano_volume_rebuilds_player(qapp):
             tempo=None,
             key=None,
         )
-        win._live_signal = np.zeros(audio_io.SR, np.float32)
+        win.live.signal = np.zeros(audio_io.SR, np.float32)
         win.page_results.slider_volume.setValue(70)
         win.on_piano_volume_changed(70)
-        assert win.player is not None and len(win.player.signal) > 0
-        peak70 = float(np.max(np.abs(win.player.signal)))
+        assert len(win.playback.piano) > 0
+        peak70 = float(np.max(np.abs(win.playback.piano)))
         win.page_results.slider_volume.setValue(35)  # half gain
         win.on_piano_volume_changed(35)
-        peak35 = float(np.max(np.abs(win.player.signal)))
+        peak35 = float(np.max(np.abs(win.playback.piano)))
         assert peak35 == pytest.approx(peak70 / 2, rel=0.1)
         # the voice button toggles against the stored live signal
-        assert win._live_signal is not None
+        assert win.live.signal is not None
     finally:
         win.close()
 
@@ -1628,8 +1824,7 @@ def test_back_home_stops_the_audio(qapp, monkeypatch):
             tempo=None,
             key=None,
         )
-        win._live_signal = np.zeros(audio_io.SR, np.float32)
-        win.player = mw.NotePlayer(win.result.notes, sr=audio_io.SR)
+        win.live.signal = np.zeros(audio_io.SR, np.float32)
         win.on_toggle_both()
         assert win.playback.playing, "the playback did not start"
 
@@ -1649,17 +1844,100 @@ def test_stopped_take_announces_the_dropped_blocks(qapp, monkeypatch):
 
     win = mw.MainWindow()
     try:
-        win.live_thread = cast(
+        win.live_session.thread = cast(
             Any,
             SimpleNamespace(
                 segmenter=None,
                 isRunning=lambda: False,
-                take=SimpleNamespace(dropped_blocks=3),
+                take=SimpleNamespace(
+                    dropped_blocks=3,
+                    failed_blocks=0,
+                    last_block_error="",
+                ),
             ),
         )
         win.on_stop_live()
         assert tr("ui dropped blocks").format(n=3) in win.page_live.label_status.text()
-        assert win.live_thread is None  # the reference still goes away
+        assert win.live_session.thread is None  # the reference still goes away
+    finally:
+        win.close()
+
+
+def test_stopped_take_announces_the_refused_blocks(qapp):
+    """Un bloc refusé par le DSP est nommé sur la ligne de statut.
+
+    Without this announcement the refusal stays on the drain thread's
+    console line: a take whose segmenter refused blocks reads exactly
+    like a healthy one.
+    """
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from v2m.core.i18n import tr
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        message = "pending window desynced: 5 times, 4 midis"
+        win.live_session.thread = cast(
+            Any,
+            SimpleNamespace(
+                segmenter=None,
+                isRunning=lambda: False,
+                take=SimpleNamespace(
+                    dropped_blocks=0,
+                    failed_blocks=2,
+                    last_block_error=message,
+                ),
+            ),
+        )
+        win.on_stop_live()
+        assert tr("ui block errors").format(n=2, err=message) in (
+            win.page_live.label_status.text()
+        )
+        assert win.live_session.thread is None
+    finally:
+        win.close()
+
+
+def test_stopped_take_announces_both_counts_in_one_line(qapp):
+    """Une prise qui perd ET refuse des blocs joint les deux annonces.
+
+    The two facts are independent (a lost block never reaches the DSP, a
+    refused one does and fails), so a take can carry both. The producer
+    reads them onto ONE status line joined by a space; without this pin,
+    dropping one of the two `notices.append` calls would still pass both
+    single-fact tests above.
+    """
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from v2m.core.i18n import tr
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        message = "pending window desynced: 5 times, 4 midis"
+        win.live_session.thread = cast(
+            Any,
+            SimpleNamespace(
+                segmenter=None,
+                isRunning=lambda: False,
+                take=SimpleNamespace(
+                    dropped_blocks=3,
+                    failed_blocks=2,
+                    last_block_error=message,
+                ),
+            ),
+        )
+        win.on_stop_live()
+        expected = (
+            tr("ui dropped blocks").format(n=3)
+            + " "
+            + tr("ui block errors").format(n=2, err=message)
+        )
+        assert expected in win.page_live.label_status.text()
+        assert win.live_session.thread is None
     finally:
         win.close()
 
@@ -1682,13 +1960,13 @@ def test_dragging_a_bar_moves_the_note_as_one_recorded_edit(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
         moved = win.result.notes[1]
         assert (moved.start, moved.end, moved.midi) == (0.7, 1.1, 62)
         assert "déplacée" in win.statusBar().currentMessage(), win.statusBar().currentMessage()
-        assert win._edit_history.can_undo
+        assert win.edits.can_undo
         win.on_undo_edit()
         restored = win.result.notes[1]  # the undo lands a restored COPY
         assert (restored.start, restored.end, restored.midi) == (0.6, 1.0, 64)
@@ -1714,7 +1992,7 @@ def test_a_drag_is_refused_where_no_edit_may_happen(qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         win.on_back_home()  # the edits live on the results page only
         win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
@@ -1722,7 +2000,7 @@ def test_a_drag_is_refused_where_no_edit_may_happen(qapp):
             (0.1, 0.5, 60),
             (0.6, 1.0, 64),
         ]
-        assert not win._edit_history.can_undo
+        assert not win.edits.can_undo
     finally:
         win.close()
 
@@ -1733,7 +2011,7 @@ def test_the_roll_drag_state_machine_previews_and_publishes_one_move(qapp):
     the preview clamps to the neighbours, a no-op release emits nothing
     and the bar always lands back on the real note."""
     from v2m.core.notes import Note
-    from v2m.gui.widgets import PianoRoll
+    from v2m.gui.roll import PianoRoll
 
     piano = PianoRoll(selectable=True)
     piano.set_editable(True)
@@ -1797,7 +2075,7 @@ def test_ctrl_c_at_the_console_closes_the_window(qapp):
 
 
 def test_reinterpret_button_rereads_evidence_without_pyin(qapp, monkeypatch):
-    """↻ re-run the analysis: the interpretation alone, never pYIN or
+    """Re-run the analysis: the interpretation alone, never pYIN or
     decoding (via the cached observation). The proof is the same as the
     script's: the heavy inputs are replaced by raising guards — if the
     handler goes through them, the test falls.
@@ -1806,6 +2084,7 @@ def test_reinterpret_button_rereads_evidence_without_pyin(qapp, monkeypatch):
     from v2m.core.observation import VoiceObservation
     from v2m.core.pipeline import AnalysisResult
     from v2m.core.pitch import PitchTrack
+    from v2m.core.playback import prepare_playback
     from v2m.gui import main_window as mw
 
     # a small real observation: 3 held semitones, far enough for interpret
@@ -1861,6 +2140,12 @@ def test_reinterpret_button_rereads_evidence_without_pyin(qapp, monkeypatch):
         assert len(win.result.notes) >= before  # a reading happened, views refilled
         assert win.result.observation is observation  # same evidence object
         assert win.result.source == "test.wav"  # identity preserved
+        expected = prepare_playback(
+            win.result.notes, sr=win.result.sr, gain=win.page_results.piano_gain()
+        ).piano
+        assert np.array_equal(win.playback.piano, expected), (
+            "the session must hold the re-read take, not the previous pair"
+        )
     finally:
         win.close()
 
@@ -1922,8 +2207,8 @@ def test_full_reanalysis_uses_retained_audio_and_publishes_only_on_success(qapp,
         key=None,
     )
     win.result = original
-    win._signal_cache = {original.source: audio}
-    win._show_result(original, audio)
+    win.cache_signal(original.source, audio)
+    win.show_result(original, audio)
     try:
         win.page_results.spin_min_note.setValue(80)
         win.page_results.btn_full_reanalyze.click()
@@ -1937,9 +2222,10 @@ def test_full_reanalysis_uses_retained_audio_and_publishes_only_on_success(qapp,
         assert win.page_results._full_reanalysis_active
         assert not win.page_results.btn_export.isEnabled()
 
-        worker.progress.emit(0.42, "Tracking pitch (pYIN)...")
+        progress = tr("progress pitch")
+        worker.progress.emit(0.42, progress)
         assert win.page_results.progress.value() == 42
-        assert win.page_results.label_play_pos.text() == "Tracking pitch (pYIN)..."
+        assert win.page_results.label_play_pos.text() == progress
 
         updated = AnalysisResult(
             source="worker-source",
@@ -1951,7 +2237,7 @@ def test_full_reanalysis_uses_retained_audio_and_publishes_only_on_success(qapp,
         worker.succeed(updated)
         assert win.result is updated
         assert win.result.source == original.source
-        assert np.array_equal(win._signal_cache[original.source], audio)
+        assert np.array_equal(win.audio.file_signal(original.source), audio)
         assert win.page_results.results._values["key notes count"].text() == "2"
         assert not win.page_results._full_reanalysis_active
         assert win.page_results.btn_export.isEnabled()
@@ -1968,11 +2254,11 @@ def test_full_reanalysis_uses_retained_audio_and_publishes_only_on_success(qapp,
         )
         later_audio = np.full(64, 0.25, dtype=np.float32)
         win.result = later
-        win._signal_cache = {later.source: later_audio}
-        win._show_result(later, later_audio)
+        win.cache_signal(later.source, later_audio)
+        win.show_result(later, later_audio)
         worker.finishedOk.emit(updated)
         assert win.result is later
-        assert win._signal_cache[later.source] is later_audio
+        assert win.audio.file_signal(later.source) is later_audio
     finally:
         win.close()
 
@@ -1982,6 +2268,7 @@ def test_full_reanalysis_failure_preserves_result_and_audio(qapp, monkeypatch):
     from v2m.core.i18n import tr
     from v2m.core.notes import Note
     from v2m.core.pipeline import AnalysisResult
+    from v2m.core.playback import prepare_playback
     from v2m.gui import main_window as mw
 
     class SignalProbe:
@@ -2025,8 +2312,8 @@ def test_full_reanalysis_failure_preserves_result_and_audio(qapp, monkeypatch):
         key=None,
     )
     win.result = original
-    win._signal_cache = {original.source: audio}
-    win._show_result(original, audio)
+    win.cache_signal(original.source, audio)
+    win.show_result(original, audio)
     try:
         win.on_full_reanalyze()
         worker = win._full_reanalysis_thread
@@ -2034,7 +2321,12 @@ def test_full_reanalysis_failure_preserves_result_and_audio(qapp, monkeypatch):
         worker.fail("pYIN failed")
 
         assert win.result is original
-        assert np.array_equal(win._signal_cache[original.source], audio)
+        assert np.array_equal(win.audio.file_signal(original.source), audio)
+        expected = prepare_playback(
+            original.notes, audio, sr=original.sr, gain=win.page_results.piano_gain()
+        )
+        assert np.array_equal(win.playback.piano, expected.piano)
+        assert np.array_equal(win.playback.voice, expected.voice)
         assert not win.page_results._full_reanalysis_active
         assert win.page_results.btn_export.isEnabled()
         assert tr("err full reanalysis failed").format(e="pYIN failed") in win.error_banner.text()
@@ -2084,16 +2376,16 @@ def test_abandoned_replacement_completion_cannot_replace_a_newer_reading(qapp):
     )
     original_audio = np.linspace(-0.2, 0.2, int(1.5 * sr), dtype=np.float32)
     win.result = original
-    win._live_signal = original_audio
+    win.live.signal = original_audio
     win.take_ctl.set_signal(original_audio.tobytes())
-    win._show_result(original, original_audio)
+    win.show_result(original, original_audio)
     active_token: int | None = None
     try:
         before = snapshot_state(original, original_audio, action="replacement")
-        replacement = win._workflow.begin_replacement(before, 0, 0, False)
+        replacement = win.workflow.begin_replacement(before, 0, 0, False)
         assert replacement is not None
-        assert win._workflow.begin_splice_analysis(replacement.token) is not None
-        assert win._workflow.set_splice_window(replacement.token, (0.1, 0.4))
+        assert win.workflow.begin_splice_analysis(replacement.token) is not None
+        assert win.workflow.set_splice_window(replacement.token, (0.1, 0.4))
         stale_token = replacement.token
 
         win._abandon_pending_replacement()
@@ -2108,13 +2400,13 @@ def test_abandoned_replacement_completion_cannot_replace_a_newer_reading(qapp):
         )
         newer_audio = np.full(int(0.5 * sr), 0.125, dtype=np.float32)
         win.result = newer
-        win._live_signal = None
-        win._signal_cache = {newer.source: newer_audio}
-        win._show_result(newer, newer_audio)
-        active = win._workflow.begin_full_reanalysis(newer, newer_audio)
+        win.live.signal = None
+        win.cache_signal(newer.source, newer_audio)
+        win.show_result(newer, newer_audio)
+        active = win.workflow.begin_full_reanalysis(newer, newer_audio)
         assert active is not None
         active_token = active.token
-        history = win._edit_history.entries(snapshot_state(newer, newer_audio))
+        history = win.edits.entries(snapshot_state(newer, newer_audio))
 
         stale_candidate = AnalysisResult(
             source="live",
@@ -2130,16 +2422,16 @@ def test_abandoned_replacement_completion_cannot_replace_a_newer_reading(qapp):
         )
 
         assert win.result is newer
-        assert win._signal_cache == {newer.source: newer_audio}
-        assert win._live_signal is None
-        assert win._edit_history.entries(snapshot_state(newer, newer_audio)) == history
-        assert win._workflow.is_current(active.token, mw.WorkflowPhase.FULL_REANALYSIS)
+        assert win.audio.file_signal(newer.source) is newer_audio
+        assert win.live.signal is None
+        assert win.edits.entries(snapshot_state(newer, newer_audio)) == history
+        assert win.workflow.is_current(active.token, mw.WorkflowPhase.FULL_REANALYSIS)
         assert win.page_results.results._values["key notes count"].text() == "1"
     finally:
-        win._workflow.abandon_replacement()
+        win.workflow.abandon_replacement()
         # The synthetic full-reanalysis operation has no thread to finish.
         if active_token is not None:
-            win._workflow.fail_full_reanalysis(active_token)
+            win.workflow.fail_full_reanalysis(active_token)
         win.close()
 
 
@@ -2160,7 +2452,7 @@ def test_results_control_column_scrolls_at_compact_window_height(qapp):
         key=None,
     )
     win.result = result
-    win._show_result(result, np.ones(4 * audio_io.SR, dtype=np.float32))
+    win.show_result(result, np.ones(4 * audio_io.SR, dtype=np.float32))
     try:
         win.resize(1100, 420)
         win.show()
@@ -2222,16 +2514,16 @@ def test_live_keyboard_marks_expected_pitch(qapp):
             tempo=None,
             key=None,
         )
-        win._live_t = 0.5
-        win._on_live_note((60.0, 261.63))
+        win.live.t = 0.5
+        win.page_live.on_note((60.0, 261.63))
         # dead-on pitch -> green (tuning feedback, not only the expected match)
         assert win.page_live.piano_live_keys._active_colors[60] == MATCH_COLOR
 
-        win._on_live_note((62.0, 293.66))
+        win.page_live.on_note((62.0, 293.66))
         # wrong note: red however pure
         assert win.page_live.piano_live_keys._active_colors[62] == MISMATCH_COLOR
         # +20 cents on the right note: amber (NEAR), not a binary match
-        win._on_live_note((60.2, 264.6))
+        win.page_live.on_note((60.2, 264.6))
         assert win.page_live.piano_live_keys._active_colors[60] == AMBER_COLOR
     finally:
         win.close()
@@ -2270,9 +2562,9 @@ def test_live_intonation_feedback_fills_as_notes_close(qapp):
         # the worker's event reaches the page through its Qt signal
         from v2m.core.live_session import LiveEvent
 
-        live_thread = mw.LiveThread()
-        live_thread.liveNoteClosed.connect(win.page_live.on_live_note_closed)
-        live_thread._on_take_event(
+        capture_thread = mw.LiveThread()
+        capture_thread.liveNoteClosed.connect(win.page_live.on_live_note_closed)
+        capture_thread._on_take_event(
             LiveEvent(kind="note_closed", note=LiveNote(1.6, 1.9, 60, dev=-0.25))
         )
         summary = win.page_live.intonation.summary()
@@ -2325,9 +2617,9 @@ def test_releasing_a_drag_auditions_the_note_before_then_after(qapp, monkeypatch
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
         played: list[str] = []
         monkeypatch.setattr(win.playback, "play", lambda mode, t=0.0: played.append(mode) or True)
         win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
@@ -2335,7 +2627,7 @@ def test_releasing_a_drag_auditions_the_note_before_then_after(qapp, monkeypatch
         moved = win.result.notes[1]
         assert (moved.start, moved.end, moved.midi) == (0.7, 1.1, 62)
         # the controller owns the sequence: the drag identity is active
-        assert win._auditions.active_kind == "drag"
+        assert win.auditions.active_kind == "drag"
         # the FIRST clip is the OLD note's render, and it is playing
         assert played == ["piano"]
         assert win.playback.playing is False  # play() is stubbed here
@@ -2348,8 +2640,8 @@ def test_releasing_a_drag_auditions_the_note_before_then_after(qapp, monkeypatch
 
         # the first clip finishes -> the tick plays the moved note
         win.playback.stop()
-        win._on_play_tick()
-        assert win._auditions.active_kind == "drag"  # the second clip runs
+        win._play_timer.timeout.emit()
+        assert win.auditions.active_kind == "drag"  # the second clip runs
         assert played == ["piano", "piano"]
         assert np.array_equal(
             win.playback.piano,
@@ -2358,8 +2650,8 @@ def test_releasing_a_drag_auditions_the_note_before_then_after(qapp, monkeypatch
 
         # the second clip finishes -> the state is spent, nothing restarts
         win.playback.stop()
-        win._on_play_tick()
-        assert win._auditions.active_identity is None
+        win._play_timer.timeout.emit()
+        assert win.auditions.active_identity is None
         assert played == ["piano", "piano"]
     finally:
         win.close()
@@ -2381,28 +2673,28 @@ def test_a_stop_or_another_playback_replaces_the_move_audition(qapp, monkeypatch
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     try:
         monkeypatch.setattr(win.playback, "play", lambda mode, t=0.0: True)
         win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
-        assert win._auditions.active_kind == "drag"
+        assert win.auditions.active_kind == "drag"
 
         # an explicit stop kills the armed sequence before the second clip
         win.stop_playback()
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
 
         # ...and a second audition of the same clip is also spent: the tick
         # after an explicit stop must NOT resurrect the sequence
         win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
-        assert win._auditions.active_kind == "drag"
+        assert win.auditions.active_kind == "drag"
         win.stop_playback()
-        win._on_play_tick()  # a late tick arriving after the stop
-        assert win._auditions.active_identity is None
+        win._play_timer.timeout.emit()  # a late tick arriving after the stop
+        assert win.auditions.active_identity is None
 
         # another playback start (the whole take) replaces the sequence
         win.page_results.piano.note_dragged.emit(1, 0.7, 1.1, 62)
         win.on_toggle_play()
-        assert win._auditions.active_identity is None  # _start() stopped it first
+        assert win.auditions.active_identity is None  # _start() stopped it first
     finally:
         win.close()
 
@@ -2430,5 +2722,26 @@ def test_live_intonation_feedback_carries_the_register_leans(qapp):
         assert "médiums" in txt and "+14 c" in txt, txt
         assert "aigus" in txt and "+29 c" in txt, txt
         assert "graves" not in txt, txt  # the low band's mean is 2.5 c: silent
+    finally:
+        win.close()
+
+
+def test_the_pitch_cloud_is_the_page_s_plot_item(qapp):
+    """The page DRAWS the cloud: it creates the item, replaces it per take,
+    and the state keeps only the frames (the fact the tests read)."""
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        win.page_live.begin_take_render(notation=True)
+        first = win.page_live._pitch_curve
+        assert first is not None
+        win.page_live.on_pitch(0.5, 440.0)
+        xs, ys = first.getData()
+        assert list(xs) == [0.5] and list(ys) == [69.0]
+        assert win.live.pitch_t == [0.5]  # the fact stays on the state
+        win.page_live.begin_take_render(notation=True)
+        assert win.page_live._pitch_curve is not first
+        assert first not in win.page_live.piano_live.listDataItems()
     finally:
         win.close()

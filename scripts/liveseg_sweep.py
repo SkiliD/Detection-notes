@@ -35,10 +35,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
-import numpy as np  # noqa: E402
-
 import voicetruth  # noqa: E402
 from voicetruth import SungNote, measure, synthesize  # noqa: E402
+
 from v2m.core.liveseg import LivePitchStream  # noqa: E402
 
 BLOCK = 1024
@@ -66,8 +65,6 @@ def run_case(
     name: str, truth: list[SungNote], kwargs: dict, seed: int, known: bool
 ) -> bool:
     """True when the case reads exact at this cell (or within its known limits)."""
-    import v2m.core.liveseg as liveseg
-
     y = synthesize(truth, **{**kwargs, "seed": seed})
     stream = LivePitchStream(voicetruth.SR, gate_rms=GATE)
     for i in range(0, len(y) - BLOCK, BLOCK):
@@ -91,8 +88,9 @@ def main() -> int:
     reartics = [float(v) for v in args.reartics.split(",")]
     seeds = [int(s) for s in args.seeds.split(",")]
 
-    import v2m.core.liveseg as liveseg
     from test_voice_accuracy import CASES, LIVE_CASES, LIVE_KNOWN_LIMITS
+
+    import v2m.core.liveseg as liveseg
 
     cases: dict[str, tuple[list, dict, bool]] = {}
     for name in LIVE_CASES:

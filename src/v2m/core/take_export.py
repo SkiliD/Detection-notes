@@ -301,8 +301,12 @@ def _prune_takes() -> tuple[str, ...]:
         return ()
 
 
-def _selected_destination(path: str | Path, suffix: str) -> Path:
-    """Make the selected format authoritative for the filename extension."""
+def selected_destination(path: str | Path, suffix: str) -> Path:
+    """Make the selected format authoritative for the filename extension.
+
+    The desktop's Save As policy calls this too, so the path it shows the
+    singer and this writer's destination cannot disagree.
+    """
     destination = Path(path).expanduser()
     if destination.suffix.lower() != suffix:
         destination = destination.with_suffix(suffix)
@@ -316,7 +320,7 @@ def _write_selected_file(
     if suffix not in SELECTABLE_FORMATS:
         raise ValueError(f"Unsupported export format: {suffix}")
 
-    destination = _selected_destination(destination, suffix)
+    destination = selected_destination(destination, suffix)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".v2m-export-", dir=destination.parent) as temp:
         scratch = Path(temp) / "export"
@@ -376,12 +380,12 @@ def write_take(
                 raise ValueError(f"Unsupported export format: {options.format_suffix}")
             return _write_selected_file(
                 res,
-                _selected_destination(options.save_path, options.format_suffix),
+                selected_destination(options.save_path, options.format_suffix),
                 options.format_suffix,
                 options,
             )
         except PdfToolMissing as error:
-            selected = _selected_destination(
+            selected = selected_destination(
                 options.save_path, options.format_suffix or ".pdf"
             )
             return ExportReceipt(
@@ -391,7 +395,7 @@ def write_take(
                 failed=True,
             )
         except PdfExportError as error:
-            selected = _selected_destination(
+            selected = selected_destination(
                 options.save_path, options.format_suffix or ".pdf"
             )
             return ExportReceipt(
@@ -411,8 +415,13 @@ def write_take(
     #    Corrected notes may be exported repeatedly, but they never replace it.
     wav_path = Path(f"{stem}.wav")
     wav_written = live and wav_path.is_file()
-    has_signal = signal is not None and len(signal) > 0
-    if live and options.record_audio and has_signal and not wav_written:
+    if (
+        live
+        and options.record_audio
+        and signal is not None
+        and len(signal) > 0
+        and not wav_written
+    ):
         try:
             audio_io.save_file(signal, str(wav_path), audio_io.SR)
             wav_written = True
@@ -516,7 +525,7 @@ def write_take(
         try:
             if options.format_suffix not in SELECTABLE_FORMATS:
                 raise ValueError(f"Unsupported export format: {options.format_suffix}")
-            saved_path = _selected_destination(options.save_path, options.format_suffix)
+            saved_path = selected_destination(options.save_path, options.format_suffix)
         except (TypeError, ValueError) as error:
             warnings.append(ExportWarning("export", str(error)))
             return ExportReceipt(

@@ -162,6 +162,62 @@ def test_tr_key_label():
     assert tr_key_label("C major") == "C major"
 
 
+def test_key_fact_text_qualifies_a_tie_and_a_thin_call_in_both_languages():
+    """The shared key display exposes a near-tie and thin evidence."""
+    from v2m.core.keys import KeyCandidate, KeyResult
+
+    close = KeyResult(
+        KeyCandidate("F", "minor", 0.6011), [KeyCandidate("F", "major", 0.5808)]
+    )
+    clear = KeyResult(
+        KeyCandidate("C", "major", 0.91), [KeyCandidate("A", "minor", 0.74)]
+    )
+    thin = KeyResult(KeyCandidate("A", "minor", 0.74), [], n_pitch_classes=4)
+    both = KeyResult(
+        KeyCandidate("F", "minor", 0.6011),
+        [KeyCandidate("F", "major", 0.5808)],
+        n_pitch_classes=4,
+    )
+    five = KeyResult(KeyCandidate("C", "major", 0.91), [], n_pitch_classes=5)
+    no_notes = KeyResult(KeyCandidate("C", "major", 0.0), [], n_pitch_classes=0)
+    assert i18n.key_fact_text(close) == "F mineur — proche de F majeur (écart 0,020)"
+    assert i18n.key_fact_text(clear) == "C majeur"
+    assert i18n.key_fact_text(thin) == (
+        "A mineur — peu d’évidence (notes distinctes : 4)"
+    )
+    assert i18n.key_fact_text(both) == (
+        "F mineur — proche de F majeur (écart 0,020) — "
+        "peu d’évidence (notes distinctes : 4)"
+    )
+    assert i18n.key_fact_text(five) == "C majeur"
+    assert i18n.key_fact_text(no_notes) == "—"
+    set_language("en")
+    assert i18n.key_fact_text(close) == "F minor — close to F major (gap 0.020)"
+    assert i18n.key_fact_text(thin) == (
+        "A minor — limited evidence (distinct notes: 4)"
+    )
+    assert i18n.key_fact_text(None) == "—"
+
+
+def test_chord_fact_text_qualifies_a_close_call_in_both_languages():
+    """The shared chord display exposes a near-tie like the key display."""
+    from v2m.core.chords import ChordCandidate, ChordResult
+
+    close = ChordResult(
+        ChordCandidate("C", "", 0.8011), [ChordCandidate("A", "m", 0.7808)]
+    )
+    clear = ChordResult(
+        ChordCandidate("C", "", 0.91), [ChordCandidate("A", "m", 0.74)]
+    )
+    assert i18n.chord_fact_text(close) == "Do majeur — proche de La mineur (écart 0,020)"
+    assert i18n.chord_fact_text(clear) == "Do majeur"
+    assert i18n.chord_fact_text(None) == "—"
+    set_language("en")
+    # English chord labels stay chord symbols ('C', 'Am'), like every chord
+    # surface: tr_chord_label translates into solfège only for French.
+    assert i18n.chord_fact_text(close) == "C — close to Am (gap 0.020)"
+
+
 def test_tr_chord_label_translates_the_whole_label():
     """The whole-label translator: sol-fa root + French quality.
 
@@ -281,10 +337,10 @@ def test_polish_strings_complete_and_formatted():
     en_keys = set(i18n.STRINGS["en"])
     assert fr_keys == en_keys  # no untranslated (or over-translated) key
     # first-run guidance and empty state are present in both languages
-    for key in ("ui steps", "ui pdf badge", "ui panel waiting", "ui exported ok"):
+    for key in ("ui home title", "ui pdf badge", "ui panel waiting", "ui exported ok"):
         assert key in fr_keys and i18n.STRINGS["en"][key]
     # {placeholders} resolve without KeyError in either language
     set_language("fr")
     assert "mid" in tr("ui status exported").format(files="a.mid")
     set_language("en")
-    assert tr("ui status live done").format(bpm=120.0, key="C major", n=5)
+    assert tr("ui guide progress").format(current=1, total=2)

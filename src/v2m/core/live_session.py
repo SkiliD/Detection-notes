@@ -7,16 +7,12 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio_io
+from . import audio_io, live_grid
 from .audio_io import LiveCapture
-from .figures import label_notes
 from .grid import BeatGrid
 from .i18n import tr
-from .keys import detect_key, snap_to_key
 from .liveseg import LiveNote, LiveNoteSegmenter, LivePitchStream
-from .meter import detect_meter
 from .pipeline import LIVE_CONF, AnalysisResult, AnalyzeOptions, analyze_signal
-from .tempo import estimate_bpm_live
 
 # The captured length under which `finalize` refuses to analyze (a shorter
 # take has nothing readable: `err ui too short`). The failure-vocabulary
@@ -53,10 +49,11 @@ class LiveTake:
 
     Qt and CLI are adapters: they subscribe to events and decide how to
     render or print them. The capture queue, streaming segmenter, stop/drain
-    order, final signal and final AnalysisResult have one owner here — and
-    so has the LIVE GRID POLICY (the approximate BPM from the notes so far,
-    the meter detected from their accents, the figures labeled on its
-    BeatGrid): `note_closed` publishes it, and adapters consume ready-labeled
+    order, final signal and final AnalysisResult have one owner here. The
+    live grid POLICY is `core.live_grid` (BPM from the notes so far, meter
+    from their accents, figures labeled on that grid, the closing note
+    snapped toward the take's key); this class APPLIES its publication and
+    carries the result on `note_closed`, so adapters consume ready-labeled
     notes and a ready grid, never re-derive.
     """
 
@@ -85,7 +82,7 @@ class LiveTake:
         self._state = "idle"
         self._error_emitted = False
         self._failure: Exception | None = None
-        self._snapped = 0  # live notes the key-aware snap retuned (see _apply_grid_policy)
+        self._snapped = 0  # live notes the key-aware snap retuned (see core.live_grid)
 
     @property
     def state(self) -> str:
@@ -179,43 +176,18 @@ class LiveTake:
             )
         )
         if self.stream.elapsed_notes() > before:
-            self._apply_grid_policy(notes=self.stream.seg.notes, now_s=t)
-
-    def _apply_grid_policy(self, notes: list[LiveNote], now_s: float) -> None:
-        """Write the take's live grid once, then publish it on `note_closed`.
-
-        THE grid policy, in one place: approximate BPM from the notes so
-        far (the dotted-pulse reading, if any, is already corrected inside
-        the estimate — the meter must be tested at the tempo the grid
-        uses), the meter from their accents, figures labeled on the grid —
-        all BEFORE the event, so every adapter consumes a ready note and a
-        ready meter.
-        """
-        bpm = estimate_bpm_live(notes)
-        if bpm:
-            # with_meter accepts the detector's None (no conclusion yet):
-            # the grid falls back on the default 4/4 by itself
-            grid = BeatGrid(bpm).with_meter(detect_meter(notes, bpm))
-            label_notes(notes, grid)
-            self._grid = grid
-        # Only the newly closed note is snapped: published labels and measured
-        # deviations remain stable when the take's detected key changes.
-        # The key-aware snap, applied to the CONFIRMED note as it closes:
-        # the live twin of pipeline's snap_to_key. The offline pass absorbs
-        # the global tuning offset BEFORE rounding, the live segmenter rounds
-        # its running median raw — the same plateau read by two roundings is
-        # the dominant family of live/final diffs (the ±1 labels measured on
-        # the real takes). Snapping live toward the key's degree, as soon as
-        # the evidence (the take's own notes so far) can read one, closes
-        # that gap where the singer watches it — the counter and the final
-        # JSON then tell the same story. LiveNote carries its residual
-        # deviation as `dev`, the snap's dev_attr twin of Note.deviation,
-        # and the snap only MOVES labels: the mistune it read stays on the
-        # note, so the live intonation line reports what was sung.
-        if notes:
-            key = detect_key(notes)
-            self._snapped += snap_to_key(notes[-1:], key.best, dev_attr="dev")
-        self._emit(LiveEvent("note_closed", time_s=now_s, note=notes[-1], grid=self._grid))
+            # the policy is core.live_grid; this applies its publication
+            published = live_grid.publish(self.stream.seg.notes, t, current=self._grid)
+            self._grid = published.grid
+            self._snapped += published.snapped
+            self._emit(
+                LiveEvent(
+                    "note_closed",
+                    time_s=published.time_s,
+                    note=published.note,
+                    grid=self._grid,
+                )
+            )
 
     @property
     def snapped_notes(self) -> int:
@@ -248,6 +220,16 @@ class LiveTake:
         whole). The announcement at stop turns the number visible.
         """
         return self.capture.dropped if self.capture is not None else 0
+
+    @property
+    def failed_blocks(self) -> int:
+        """Blocks the live DSP refused (see `LiveCapture.failed_blocks`)."""
+        return self.capture.failed_blocks if self.capture is not None else 0
+
+    @property
+    def last_block_error(self) -> str:
+        """The last refused block's message, for the take's report."""
+        return self.capture.last_block_error if self.capture is not None else ""
 
     @property
     def drain_min(self) -> float:

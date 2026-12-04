@@ -67,6 +67,125 @@ def _expected(lang: str, key: str, **fields) -> str:
     return i18n.STRINGS[lang][key].format(**fields)
 
 
+def test_the_live_export_key_line_uses_the_shared_key_display(
+    tmp_path, monkeypatch, capsys
+):
+    """The live export summary qualifies a thin key like every other surface."""
+    from types import SimpleNamespace
+
+    from v2m.core.i18n import get_language
+
+    key = SimpleNamespace(
+        best=SimpleNamespace(label="A minor", score=0.74),
+        alternatives=[],
+        n_pitch_classes=4,
+    )
+    result = SimpleNamespace(
+        tempo=SimpleNamespace(bpm=90.0), key=key, chord=None, notes=[]
+    )
+    signal = np.zeros(SR, dtype=np.float32)
+    session = cli.LiveSession(out_stem=str(tmp_path / "take"))
+    session.take = SimpleNamespace(
+        state="stopped",
+        result=object(),
+        signal=signal,
+        sr=SR,
+        segmenter=None,
+        finalize=lambda: (result, signal),
+    )
+    monkeypatch.setattr(
+        cli,
+        "write_take",
+        lambda *args, **kwargs: SimpleNamespace(
+            failed=False, warnings=[], file_names=lambda: []
+        ),
+    )
+    monkeypatch.setattr(cli, "live_export_dir", lambda stem: tmp_path)
+    original = get_language()
+    try:
+        set_language("fr")
+        assert session.export() is not None
+    finally:
+        set_language(original)
+    out = capsys.readouterr().out
+    assert "A mineur — peu d’évidence (notes distinctes : 4)" in out, out
+
+
+def test_the_live_export_chord_line_uses_the_shared_chord_display(
+    tmp_path, monkeypatch, capsys
+):
+    """The live export summary qualifies a close chord like every other surface."""
+    from types import SimpleNamespace
+
+    from v2m.core.chords import ChordCandidate, ChordResult
+    from v2m.core.i18n import get_language
+
+    key = SimpleNamespace(
+        best=SimpleNamespace(label="C major", score=0.91),
+        alternatives=[],
+        n_pitch_classes=7,
+    )
+    result = SimpleNamespace(
+        tempo=SimpleNamespace(bpm=90.0),
+        key=key,
+        chord=ChordResult(
+            ChordCandidate("C", "", 0.8011),
+            [ChordCandidate("A", "m", 0.7808)],
+        ),
+        notes=[],
+    )
+    signal = np.zeros(SR, dtype=np.float32)
+    session = cli.LiveSession(out_stem=str(tmp_path / "take"))
+    session.take = SimpleNamespace(
+        state="stopped",
+        result=object(),
+        signal=signal,
+        sr=SR,
+        segmenter=None,
+        finalize=lambda: (result, signal),
+    )
+    monkeypatch.setattr(
+        cli,
+        "write_take",
+        lambda *args, **kwargs: SimpleNamespace(
+            failed=False, warnings=[], file_names=lambda: []
+        ),
+    )
+    monkeypatch.setattr(cli, "live_export_dir", lambda stem: tmp_path)
+    original = get_language()
+    try:
+        set_language("fr")
+        assert session.export() is not None
+    finally:
+        set_language(original)
+    out = capsys.readouterr().out
+    assert "Do majeur — proche de La mineur (écart 0,020)" in out, out
+
+
+def test_the_analyze_key_line_uses_the_shared_key_display(tmp_path, monkeypatch, capsys):
+    """The CLI key line is composed once, like every other surface."""
+    monkeypatch.setattr(cli, "key_fact_text", lambda key: "MARQUEUR")
+    code = cli.main(
+        ["--lang", "fr", "analyze", _wav(tmp_path), "-o", str(tmp_path / "out")]
+    )
+    out, err = capsys.readouterr()
+    expect_or_dump(code == 0, "the analysis failed", out=out, err=err)
+    key_line = next(line for line in out.splitlines() if line.startswith("Tonalité"))
+    assert "MARQUEUR" in key_line, key_line
+
+
+def test_the_analyze_chord_line_uses_the_shared_chord_display(tmp_path, monkeypatch, capsys):
+    """The CLI chord line is composed once, like every other surface."""
+    monkeypatch.setattr(cli, "chord_fact_text", lambda chord: "MARQUEUR")
+    code = cli.main(
+        ["--lang", "fr", "analyze", _wav(tmp_path), "-o", str(tmp_path / "out")]
+    )
+    out, err = capsys.readouterr()
+    expect_or_dump(code == 0, "the analysis failed", out=out, err=err)
+    chord_line = next(line for line in out.splitlines() if line.startswith("Accord"))
+    assert "MARQUEUR" in chord_line, chord_line
+
+
 @pytest.mark.parametrize("lang", LANGS)
 def test_summary_speaks_the_selected_language(lang, tmp_path, monkeypatch, capsys):
     """The full summary (progress + keys + figures) is in the requested language."""
@@ -162,13 +281,13 @@ def test_every_migrated_error_message_follows_the_language(lang, tmp_path, monke
     set_language(lang)
     hint = _expected(lang, "err pdf install hint")
 
-    # --- cli: err ui pdf wrapping err pdf skipped (the real --pdf run) ----
-    monkeypatch.setattr(report, "find_notation_tool", lambda: None)
+    # --- cli: err ui pdf wrapping the absence named by export_pdf ----------
+    monkeypatch.setattr(pdf_export, "find_notation_tool", lambda: None)
     with pytest.raises(PdfToolMissing) as ei:
         report.engrave_pdf(tmp_path / "stem")
-    wrapped = _expected(lang, "err ui pdf", e=_expected(lang, "err pdf skipped", hint=hint))
-    assert _expected(lang, "err pdf skipped", hint=hint) in wrapped
-    assert str(ei.value) == _expected(lang, "err pdf skipped", hint=hint)
+    wrapped = _expected(lang, "err ui pdf", e=_expected(lang, "err pdf no tool", hint=hint))
+    assert _expected(lang, "err pdf no tool", hint=hint) in wrapped
+    assert str(ei.value) == _expected(lang, "err pdf no tool", hint=hint)
 
     # --- pdf_export: no tool, missing file, not runnable, timeout, failed -
     monkeypatch.setattr(pdf_export, "find_notation_tool", lambda: None)

@@ -44,7 +44,7 @@ from __future__ import annotations
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 
 import numpy as np
 
@@ -109,7 +109,7 @@ def engine_fingerprint() -> str:
 def _fake_input_stream(
     audio: np.ndarray,
     sr: int,
-    stop: Optional[Callable[[], bool]] = None,
+    stop: Callable[[], bool] | None = None,
     *,
     finished: threading.Event | None = None,
 ):
@@ -213,9 +213,9 @@ def _final_reading(take, wav_path: Path, y: np.ndarray):
 
 def replay_take(
     wav_path: Path,
-    stream_factory: Optional[Callable] = None,
-    output_factory: Optional[Callable] = None,
-    stop: Optional[Callable[[], bool]] = None,
+    stream_factory: Callable | None = None,
+    output_factory: Callable | None = None,
+    stop: Callable[[], bool] | None = None,
 ) -> dict:
     """Replay one take's WAV through the GUI chain; return its audit row.
 

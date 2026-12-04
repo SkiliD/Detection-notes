@@ -14,9 +14,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import soundfile as sf
-
 from conftest import SR, silence, sine_note
+
 from v2m import cli
 from v2m.core import take_export as te
 from v2m.core.pdf_export import PdfExportError, PdfToolMissing
@@ -30,6 +31,15 @@ def _wav(tmp_path) -> str:
     path = tmp_path / "melody.wav"
     sf.write(str(path), np.concatenate(parts), SR)
     return str(path)
+
+
+def test_export_pdf_without_a_tool_raises_the_missing_kind(tmp_path, monkeypatch):
+    """The absence has ONE name: callers never re-probe the environment."""
+    from v2m.core import pdf_export
+
+    monkeypatch.setattr(pdf_export, "find_notation_tool", lambda: None)
+    with pytest.raises(PdfToolMissing):
+        pdf_export.export_pdf(tmp_path / "in.musicxml", tmp_path / "out.pdf")
 
 
 def test_pdf_failure_still_writes_artifacts_and_prints_summary(tmp_path, monkeypatch, capsys):

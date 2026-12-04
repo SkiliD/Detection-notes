@@ -1,11 +1,13 @@
 """The home page: its widgets and coherence presentation.
 
 The page is a MASTHEAD, not a stack of centered blocks. One measure holds a
-heavy rule, the headline, the deck, a hairline, the three-step standfirst and
-a second hairline above the actions; the type is flush left inside that
-measure so the page has one left edge instead of five centered axes. The
-primary take-off spans the measure and the two secondary ones share a row
-under it (a column when the translated labels do not fit).
+heavy rule, the headline, the deck and a hairline above the actions; the type
+is flush left inside that measure so the page has one left edge instead of
+five centered axes. The primary take-off spans the measure and the two
+secondary ones share a row under it (a column when the translated labels do
+not fit). The quiet settings strip sits in its own full-width band aligned on
+that measure, so its four controls can use the width they need without
+overlapping.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from collections.abc import Sequence
 from typing import Callable
 
 import pyqtgraph as pg
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFontMetrics
 from PyQt6.QtWidgets import (
     QBoxLayout,
@@ -33,6 +35,7 @@ from ..core import coherence as coh
 from ..core.i18n import format_number, tr
 from . import widgets
 from .calibration_card import CalibrationCard
+from .qt_stubs import graphics_scene, plot_item
 from .widgets import action_button_style, page_scroll, quiet_button_style
 
 # The reading measure: wide enough for the two secondary take-offs to share
@@ -41,6 +44,12 @@ from .widgets import action_button_style, page_scroll, quiet_button_style
 # left edge without hunting — a column, not a full-width form.
 ACTION_COLUMN_MAX = 640
 
+# The content layout's left and right breathing room, on the page itself.
+PAGE_MARGIN = 9
+
+# Space between the device section and the diagnostics below it.
+DIAGNOSTICS_GAP = 10
+
 # What `action_button_style` adds to a label's own width: 22 px of side padding
 # plus the 1 px border, on each side.
 ACTION_BUTTON_PADDING = 46
@@ -48,6 +57,10 @@ ACTION_BUTTON_PADDING = 46
 # What `quiet_button_style` adds to a label's own width: 14 px of side padding
 # plus the 1 px border, on each side.
 QUIET_BUTTON_PADDING = 30
+
+# The input device is not a fourth settings control: this gap separates the
+# quiet strip from the field that chooses what the NEXT capture listens to.
+SETTINGS_TO_FIELD_GAP = 24
 
 
 def action_pair_fits(measure: int, button_widths: Sequence[int], spacing: int) -> bool:
@@ -84,9 +97,19 @@ def _chapeau_style() -> str:
     return f"color: {widgets.TEXT_DIM}; font-size: 11pt;"
 
 
-def _sommaire_style() -> str:
-    """The three-step standfirst: quiet, so it reads as a caption, not a menu."""
-    return f"color: {widgets.TEXT_FAINT}; font-size: 9pt;"
+def _combo_style(border: str) -> str:
+    """One combo field with a readable edge and the shared focus ring.
+
+    The microphone field uses the accent edge: it clears 3:1 against both the
+    page and the field in both palettes, where the quieter `BORDER` token falls
+    just short in the light one. The focus rule pays for its extra border pixel
+    out of the padding, so taking focus never resizes the field.
+    """
+    return (
+        f"QComboBox {{ background: {widgets.BG_SUNKEN}; color: {widgets.TEXT}; "
+        f"border: 1px solid {border}; border-radius: 2px; padding: 4px; }}"
+        f"QComboBox:focus {{ border: 2px dashed {widgets.ACCENT}; padding: 3px; }}"
+    )
 
 
 class HomePage(QWidget):
@@ -130,9 +153,20 @@ class HomePage(QWidget):
         open_finder: Callable[[], None],
         toggle_language: Callable[[], None],
     ) -> None:
+        """Assemble the page from named sections, in the order it reads.
+
+        The masthead and actions share one reading measure; the settings strip
+        sits in a full-width band just below it, because its four controls can
+        need more width than that measure and must not be clipped by it. The
+        device line returns to the measure. The band is aligned on the measure's
+        left edge, so the page still reads as one column. Each section is a
+        method of its own; the calls run in creation order, which is also the
+        keyboard's tab order.
+        """
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(9, 9, 9, 9)
+        layout.setContentsMargins(PAGE_MARGIN, PAGE_MARGIN, PAGE_MARGIN, PAGE_MARGIN)
+        layout.setSpacing(0)
         layout.addStretch(2)
 
         # The reading column: ONE measure, every line flush left inside it.
@@ -143,6 +177,66 @@ class HomePage(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
 
+        self._build_masthead(column)
+        self._build_take_offs(column, start_live, open_file, open_finder)
+        layout.addWidget(self._measure, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # The settings band spans the page, not the reading measure: a row of
+        # four controls whose labels need 882 px must not be squeezed into
+        # 640 px and overlap itself.
+        self._footer_host = QWidget()
+        # The host's own width is the page, not the row's: its child is sized
+        # explicitly, and letting the row's width raise the content's minimum
+        # would give a narrow window an unnecessary horizontal scrollbar.
+        self._footer_host.setSizePolicy(
+            self._footer_host.sizePolicy().Policy.Ignored,
+            self._footer_host.sizePolicy().Policy.Fixed,
+        )
+        self._footer_host_layout = QHBoxLayout(self._footer_host)
+        self._footer_host_layout.setContentsMargins(0, 0, 0, 0)
+        self._footer_host_layout.setSpacing(0)
+        self._build_settings_strip(self._footer_host_layout, toggle_language)
+        layout.addWidget(self._footer_host)
+
+        # The device line is back on the reading measure, after the gap that
+        # separates the settings from the NEXT capture's endpoint.
+        self._device_measure = QWidget()
+        lower = QVBoxLayout(self._device_measure)
+        lower.setContentsMargins(0, 0, 0, 0)
+        lower.setSpacing(0)
+        lower.addSpacing(SETTINGS_TO_FIELD_GAP)
+        self._build_input_row(lower)
+        layout.addWidget(self._device_measure, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        layout.addSpacing(DIAGNOSTICS_GAP)
+        self._build_diagnostics(layout)
+
+        layout.addStretch(2)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll_area = page_scroll(content)
+        outer.addWidget(self.scroll_area)
+        scroll_bar = self.scroll_area.verticalScrollBar()
+        assert scroll_bar is not None, "a scroll area owns its bars"
+        scroll_bar.rangeChanged.connect(self._on_scroll_range_changed)
+
+    def _on_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
+        """Reflow after the vertical bar appears or disappears.
+
+        Showing the bar narrows the viewport; the resize event that caused it
+        runs before the bar exists, so the next event-loop pass sees the real
+        width. The signal fires once the range changes, which is exactly when
+        the viewport loses or regains those pixels.
+        """
+        QTimer.singleShot(0, self._arrange_footer)
+
+    def _build_masthead(self, column: QVBoxLayout) -> None:
+        """The heavy rule, the headline, the deck, then the actions.
+
+        One hairline separates the invitation from the controls, so the type
+        runs flush left on one measure instead of stacked centred blocks.
+        """
         self._masthead_rule = _rule("masthead", 2)
         column.addWidget(self._masthead_rule)
         column.addSpacing(16)
@@ -163,19 +257,16 @@ class HomePage(QWidget):
 
         self._deck_rule = _rule("hairline", 1)
         column.addWidget(self._deck_rule)
-        column.addSpacing(10)
-
-        self.steps = QLabel("")
-        self.steps.setStyleSheet(_sommaire_style())
-        self.steps.setWordWrap(True)
-        self.steps.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        column.addWidget(self.steps)
-        column.addSpacing(14)
-
-        self._actions_rule = _rule("hairline", 1)
-        column.addWidget(self._actions_rule)
         column.addSpacing(18)
 
+    def _build_take_offs(
+        self,
+        column: QVBoxLayout,
+        start_live: Callable[[], None],
+        open_file: Callable[[], None],
+        open_finder: Callable[[], None],
+    ) -> None:
+        """The three take-offs: the primary plate over the pair below it."""
         # The take-off actions keep one predictable order: the primary action
         # spans the measure, the two others share ONE row under it.
         self.btn_live = QPushButton("")
@@ -214,14 +305,16 @@ class HomePage(QWidget):
         self._actions_host.setLayout(self._actions_grid)
         self._actions_paired = True
         column.addWidget(self._actions_host)
-
-        # The measure joins the page LAST, once every line it carries (the
-        # actions, the settings strip, the device line and the tip) is on it:
-        # one left edge, no block centred on its own axis.
         column.addSpacing(22)
 
+    def _build_settings_strip(
+        self, host: QHBoxLayout, toggle_language: Callable[[], None]
+    ) -> None:
+        """Language, appearance and the follow-ups, quiet, in one row or column."""
         # Quiet settings and follow-ups form a responsive row at wide sizes;
-        # they stack when translated labels cannot fit side by side.
+        # they stack when translated labels cannot fit side by side. The row
+        # is outside the reading measure so a one-row strip can use the width
+        # its labels need instead of overlapping itself inside 640 px.
         self._footer = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self._footer.setSizeConstraint(QBoxLayout.SizeConstraint.SetNoConstraint)
         self._footer.setContentsMargins(0, 0, 0, 0)
@@ -237,6 +330,13 @@ class HomePage(QWidget):
         # tooltip carry "appearance" without spending a label's width.
         self.theme_selector = QComboBox()
         self.theme_selector.setMinimumWidth(0)
+        # A combo's Preferred horizontal policy absorbs the row's slack; the
+        # arrow then sits at the far edge of a field that is mostly empty.
+        self.theme_selector.setSizePolicy(
+            self.theme_selector.sizePolicy().Policy.Fixed,
+            self.theme_selector.sizePolicy().verticalPolicy(),
+        )
+        self.theme_selector.setStyleSheet(_combo_style(widgets.BORDER))
         self.theme_selector.currentIndexChanged.connect(self._on_theme_selected)
         self._footer.addWidget(self.theme_selector)
         self.btn_coherence = QPushButton("")
@@ -260,8 +360,12 @@ class HomePage(QWidget):
             self._footer_row.sizePolicy().Policy.Fixed,
             self._footer_row.sizePolicy().Policy.Fixed,
         )
-        column.addWidget(self._footer_row)
+        host.addWidget(
+            self._footer_row, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
 
+    def _build_input_row(self, column: QVBoxLayout) -> None:
+        """The endpoint of the NEXT capture, its driver note, and the tip."""
         self.input_device = QComboBox()
         self.input_device.setMinimumWidth(0)
         self.input_device.setMaximumWidth(ACTION_COLUMN_MAX)
@@ -270,6 +374,7 @@ class HomePage(QWidget):
             self.input_device.sizePolicy().Policy.Fixed,
         )
         self.input_device.setAccessibleName(tr("ui home microphone"))
+        self.input_device.setStyleSheet(_combo_style(widgets.ACCENT))
         self.input_device.currentIndexChanged.connect(self._on_input_device_selected)
         device_row = QHBoxLayout()
         device_row.setContentsMargins(0, 0, 0, 0)
@@ -317,21 +422,21 @@ class HomePage(QWidget):
         )
         column.addWidget(self.hint)
 
-        layout.addWidget(self._measure, 0, Qt.AlignmentFlag.AlignHCenter)
-
+    def _build_diagnostics(self, layout: QVBoxLayout) -> None:
+        """The evidence below the measure: calibration, the reading, the chart."""
         self.calibration_card = CalibrationCard(
             self, on_close=lambda: self._on_calibrate_toggled(False)
         )
         self.calibration_card.setVisible(False)
         layout.addWidget(self.calibration_card)
-        layout.addSpacing(10)
+        layout.addSpacing(DIAGNOSTICS_GAP)
 
         self.coherence_text = QPlainTextEdit("")
         self.coherence_text.setReadOnly(True)
         self.coherence_text.setVisible(False)
         self.coherence_text.setStyleSheet(
             f"background: {widgets.BG_SUNKEN}; color: {widgets.TEXT}; "
-            f"border: 1px solid {widgets.BORDER}; border-radius: 8px; padding: 8px; font-size: 9pt;"
+            f"border: 1px solid {widgets.BORDER}; border-radius: 2px; padding: 8px; font-size: 9pt;"
         )
         self.coherence_text.setMinimumHeight(180)
         layout.addWidget(self.coherence_text)
@@ -341,7 +446,7 @@ class HomePage(QWidget):
         self.health_plot.setFixedHeight(140)
         self.health_plot.setMaximumWidth(640)
         self.health_plot.hideAxis("bottom")
-        item = self.health_plot.getPlotItem()
+        item = plot_item(self.health_plot)
         item.hideButtons()
         item.setMouseEnabled(x=False, y=False)
         item.setMenuEnabled(False)
@@ -350,22 +455,26 @@ class HomePage(QWidget):
             item.getAxis(axis).setPen(pg.mkPen(widgets.BORDER))
             item.getAxis(axis).setTextPen(pg.mkPen(widgets.TEXT_DIM))
         item.vb.setBackgroundColor(widgets.BG_SUNKEN)
-        self.health_plot.scene().sigMouseClicked.connect(self._on_health_clicked)
+        graphics_scene(self.health_plot).sigMouseClicked.connect(self._on_health_clicked)
         layout.addWidget(self.health_plot, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        layout.addStretch(2)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        self.scroll = page_scroll(content)
-        outer.addWidget(self.scroll)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._arrange_footer()
+        # The vertical scrollbar appears after the resize event, so the
+        # viewport width can still be the old one here. Reflow once the event
+        # loop has laid the scroll area out; otherwise a 900x560 window puts
+        # the band 3 px off (measured) and may keep the wrong branch.
+        QTimer.singleShot(0, self._arrange_footer)
+
+    def showEvent(self, event) -> None:
+        """Settle the settings band once the page has its real polish."""
+        super().showEvent(event)
+        self._arrange_footer()
+        QTimer.singleShot(0, self._arrange_footer)
 
     def _arrange_footer(self) -> None:
-        """Keep translated secondary actions inside the home-page width."""
+        """Lay the quiet controls on one row when they fit the PAGE, else stack."""
         if not self.btn_lang.text():
             return
         labels = (
@@ -373,52 +482,80 @@ class HomePage(QWidget):
             (self.btn_coherence, tr("ui coherence sessions btn")),
             (self.btn_calibrate, tr("ui calibrate mic button")),
         )
+        # The QSS font and the combo's arrow are applied by polish, which Qt
+        # runs just before a widget is shown. Measuring before it read a 119 px
+        # selector hint where the shown field is 106 px, and the band kept that
+        # too-wide field until the next resize.
+        self.theme_selector.ensurePolished()
+        for button, _label in labels:
+            button.ensurePolished()
         button_widths = [
             QFontMetrics(button.font()).horizontalAdvance(label) + QUIET_BUTTON_PADDING
             for button, label in labels
         ]
-        # Measure the page, not the scroll viewport: during a resize Qt may
-        # still report the previous (narrower) viewport, which stacked the row
-        # on a wide window and never re-ran once the layout settled.
-        available = max(
-            0,
-            self.width() - 18 - self.scroll.verticalScrollBar().sizeHint().width(),
-        )
+        # The viewport width is the width the centred measure actually gets:
+        # it already excludes a visible vertical scrollbar. Reading the bar's
+        # visibility instead missed the bar on the reflow that runs during a
+        # resize, before Qt has shown it, and left the band 3 px off at 560 px.
+        viewport = self.scroll_area.viewport()
+        assert viewport is not None, "a scroll area owns its viewport"
+        available = max(0, viewport.width() - 2 * PAGE_MARGIN)
         measure = min(ACTION_COLUMN_MAX, available)
-        stacked = not quiet_footer_fits(
-            available,
-            button_widths,
-            self.theme_selector.sizeHint().width(),
-            self._footer.spacing(),
+        theme_width = min(self.theme_selector.sizeHint().width(), measure)
+        required = sum(button_widths) + theme_width + self._footer.spacing() * 3
+        # The content layout centres the reading measure, so its left edge is
+        # derived from the width that layout will give it. Reading the widget's
+        # position here instead used to return the PREVIOUS width's x (208 px
+        # at 1280 on first show), because the parent had not laid it out yet.
+        measure_left = PAGE_MARGIN + max(0, (available - measure) // 2)
+        # The page edge, not the content margin: at 1140x560 the one-row strip
+        # is 1 px past the margin, and if that made it stack, the stacked strip
+        # would show a scrollbar and reclaim exactly the pixels that made it
+        # fit. Deciding against the page edge keeps one stable branch.
+        row_fits_page = measure_left + required <= self.width()
+        self._measure.setMinimumWidth(measure)
+        self._measure.setMaximumWidth(measure)
+        self._device_measure.setMinimumWidth(measure)
+        self._device_measure.setMaximumWidth(measure)
+        measure_layout = self._measure.layout()
+        assert measure_layout is not None, "the measure column is built with a layout"
+        measure_layout.invalidate()
+        measure_layout.activate()
+        stacked = not (
+            quiet_footer_fits(
+                available,
+                button_widths,
+                theme_width,
+                self._footer.spacing(),
+            )
+            and row_fits_page
         )
-        # The strip spans the measure whether it folds or not: the settings
-        # start on the headline's own left edge instead of drifting to the
-        # centre of the page.
-        width = measure
-        self._footer_row.setMinimumWidth(0)
-        self._footer_row.setMaximumWidth(width)
-        self._footer_row.setSizePolicy(
-            self._footer_row.sizePolicy().Policy.Fixed,
-            self._footer_row.sizePolicy().Policy.Fixed,
+        row_width = measure if stacked else required
+        self._footer_host_layout.setContentsMargins(
+            max(0, measure_left - PAGE_MARGIN), 0, 0, 0
         )
+        self._footer_row.setFixedWidth(row_width)
+        self._footer_host_layout.invalidate()
+        self._footer_host.updateGeometry()
         self._footer.setDirection(
             QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight
         )
-        self.theme_selector.setMaximumWidth(width)
+        self.theme_selector.setFixedWidth(theme_width)
         self._footer_row.setMinimumHeight(0)
         self._footer_row.setMaximumHeight(16777215)
+        footer_layout = self._footer_row.layout()
+        assert footer_layout is not None, "the footer row is built with a layout"
         self._footer.invalidate()
-        self._footer_row.layout().invalidate()
-        self._footer_row.layout().setGeometry(self._footer_row.rect())
+        footer_layout.invalidate()
         self._device_row.invalidate()
         self._device_row.activate()
         for (button, label), button_width in zip(labels, button_widths, strict=True):
             button.setMinimumWidth(0)
-            button.setMaximumWidth(width)
+            button.setMaximumWidth(row_width)
             if stacked:
-                button.setText(self._wrapped_label(label, button, width - 24))
-                button.setMinimumWidth(width)
-                button.setMaximumWidth(width)
+                button.setText(self._wrapped_label(label, button, row_width - 24))
+                button.setMinimumWidth(row_width)
+                button.setMaximumWidth(row_width)
                 button.setMinimumHeight(40)
                 button.setMaximumHeight(16777215)
             else:
@@ -429,22 +566,23 @@ class HomePage(QWidget):
                 button.setMaximumHeight(40)
         self._footer.invalidate()
         self._footer.activate()
-        # The layout centres this row (its width is fixed above); placing it by
-        # hand pinned the y read before the column re-flowed, which left the
-        # row a few pixels over the action above it.
-        self._footer_row.setSizePolicy(
-            self._footer_row.sizePolicy().Policy.Fixed,
-            self._footer_row.sizePolicy().Policy.Fixed,
-        )
+        # The host places this row on the measure's left edge; activating the
+        # row layout again pins its height after the branch's text change.
         self._footer_row.updateGeometry()
-        self._footer_row.layout().setGeometry(self._footer_row.rect())
-        # The column's width is the ONLY horizontal fact: the layouts inside
-        # it place the headline, the rules and the actions against one edge.
-        self._measure.setMinimumWidth(measure)
-        self._measure.setMaximumWidth(measure)
+        footer_layout.setGeometry(self._footer_row.rect())
+        self._footer_host_layout.activate()
+        self._footer_host.updateGeometry()
+        # The measure's width is the ONLY horizontal fact for the reading
+        # column: the layouts inside it place the headline and actions against
+        # one edge. The settings band is aligned to that edge above, not
+        # constrained to the measure's width.
         self._layout_action_pair(measure)
-        self._measure.layout().invalidate()
-        self._measure.layout().activate()
+        measure_layout.invalidate()
+        measure_layout.activate()
+        device_layout = self._device_measure.layout()
+        assert device_layout is not None, "the device measure is built with a layout"
+        device_layout.invalidate()
+        device_layout.activate()
         self.input_device.setMinimumWidth(measure)
         self.input_device.setMaximumWidth(measure)
         self.input_device.setSizePolicy(
@@ -459,10 +597,13 @@ class HomePage(QWidget):
         )
         self.input_device.updateGeometry()
         self.input_device_status.updateGeometry()
-        content = self.scroll.widget()
-        content.layout().invalidate()
+        content = self.scroll_area.widget()
+        assert content is not None, "the scroll area shows the page it was built with"
+        content_layout = content.layout()
+        assert content_layout is not None, "the page content is built with a layout"
+        content_layout.invalidate()
         content.updateGeometry()
-        self.scroll.updateGeometry()
+        self.scroll_area.updateGeometry()
 
     def _layout_action_pair(self, measure: int) -> None:
         """Keep the two secondary take-offs in one row, or give each its own.
@@ -519,7 +660,6 @@ class HomePage(QWidget):
         self.title.setText(tr("ui home title"))
         self.input_device.setAccessibleName(tr("ui home microphone"))
         self.subtitle.setText(tr("ui app subtitle"))
-        self.steps.setText(tr("ui steps"))
         self.btn_file.setText(tr("ui open file"))
         self.btn_live.setText(tr("ui sing live"))
         self.btn_finder.setText(tr("ui finder button"))
@@ -540,7 +680,7 @@ class HomePage(QWidget):
         self.btn_coherence.setToolTip(tr("ui coherence sessions tooltip"))
         self.calibration_card.retranslate()
         self._arrange_footer()
-        self.health_plot.getPlotItem().setTitle(
+        plot_item(self.health_plot).setTitle(
             tr("ui health chart title"), color=widgets.TEXT, size="9pt"
         )
 
@@ -555,7 +695,6 @@ class HomePage(QWidget):
         """Refresh the home page's inline palette and its plot axes."""
         self.title.setStyleSheet(widgets.display_title_style(28.0))
         self.subtitle.setStyleSheet(_chapeau_style())
-        self.steps.setStyleSheet(_sommaire_style())
         self.btn_live.setStyleSheet(action_button_style(primary=True))
         self.btn_file.setStyleSheet(action_button_style(primary=False))
         self.btn_finder.setStyleSheet(action_button_style(primary=False))
@@ -563,10 +702,11 @@ class HomePage(QWidget):
         self.input_device_note.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
         self.coherence_text.setStyleSheet(
             f"background: {widgets.BG_SUNKEN}; color: {widgets.TEXT}; "
-            f"border: 1px solid {widgets.BORDER}; border-radius: 8px; padding: 8px; font-size: 9pt;"
+            f"border: 1px solid {widgets.BORDER}; border-radius: 2px; padding: 8px; font-size: 9pt;"
         )
         self.hint.setStyleSheet(f"color: {widgets.TEXT_DIM};")
-        item = self.health_plot.getPlotItem()
+        self.calibration_card.refresh_theme()
+        item = plot_item(self.health_plot)
         for axis in ("left", "bottom"):
             item.getAxis(axis).setPen(pg.mkPen(widgets.BORDER))
             item.getAxis(axis).setTextPen(pg.mkPen(widgets.TEXT_DIM))
@@ -576,16 +716,11 @@ class HomePage(QWidget):
         self.btn_lang.setStyleSheet(quiet_button_style())
         self.btn_coherence.setStyleSheet(quiet_button_style())
         self.btn_calibrate.setStyleSheet(quiet_button_style())
-        # The selector paints itself, and a widget-level sheet wins over the
-        # application one for every property it names: without its own `:focus`
-        # rule the shared `QComboBox:focus` ring never reached this Tab stop.
-        # The ring pays for itself out of the padding (1 + 4 = 2 + 3), so the
-        # box keeps its size hint while it holds focus.
-        self.theme_selector.setStyleSheet(
-            f"QComboBox {{ background: {widgets.BG_SUNKEN}; color: {widgets.TEXT}; "
-            f"border: 1px solid {widgets.BORDER}; border-radius: 6px; padding: 4px; }}"
-            f"QComboBox:focus {{ border: 2px dashed {widgets.ACCENT}; padding: 3px; }}"
-        )
+        # Both fields paint themselves, and a widget-level sheet wins over the
+        # application one for every property it names: each carries its own
+        # focus rule. The microphone field's accent edge is the 3:1 boundary.
+        self.theme_selector.setStyleSheet(_combo_style(widgets.BORDER))
+        self.input_device.setStyleSheet(_combo_style(widgets.ACCENT))
 
     def set_theme(self, theme: str) -> None:
         """Keep the selector aligned with the application theme fact."""
@@ -712,8 +847,8 @@ class HomePage(QWidget):
                 pen=pg.mkPen(widgets.BG_SUNKEN),
             )
         )
-        self.health_plot.setXRange(-0.5, len(weeks) - 0.5, padding=0)
-        self.health_plot.setYRange(0, 100, padding=0)
+        plot_item(self.health_plot).setXRange(-0.5, len(weeks) - 0.5, padding=0)
+        plot_item(self.health_plot).setYRange(0, 100, padding=0)
         self.health_plot.setVisible(True)
 
     def _on_health_clicked(self, event) -> None:
@@ -726,7 +861,7 @@ class HomePage(QWidget):
             return
         x = float("nan")
         try:
-            x = self.health_plot.getPlotItem().vb.mapSceneToView(event.scenePos()).x()
+            x = plot_item(self.health_plot).vb.mapSceneToView(event.scenePos()).x()
             index = int(round(x))
         except Exception:
             index = -1

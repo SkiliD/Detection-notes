@@ -93,6 +93,10 @@ test("the policy is 'self' plus one blob:, and nothing wider", () => {
   );
   assert.ok(!policy.includes("*"), `the policy allows a wildcard: ${policy}`);
   assert.ok(!/https?:/i.test(policy), `the policy allows a remote origin: ${policy}`);
+  assert.ok(
+    !policy.includes("frame-ancestors"),
+    `frame-ancestors is ignored in a <meta> (HTTP header only) — do not pretend it here: ${policy}`,
+  );
 
   // The reason it can stay this narrow: the head carries NO inline script. An
   // inline copy would need 'unsafe-inline' or a hash that every edit silently

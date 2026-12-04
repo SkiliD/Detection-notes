@@ -339,6 +339,35 @@ def test_a_broken_on_block_does_not_stop_the_capture(monkeypatch, capsys):
     assert "bug de l'appelant" in capsys.readouterr().out
 
 
+def test_a_refused_block_is_recorded_not_only_printed(monkeypatch, capsys):
+    """Le drain survit au bloc refusé ET garde le fait.
+
+    `on_block` qui lève ne laissait qu'une ligne de console : une prise
+    dont le segmenteur est désynchronisé se lisait comme une prise saine
+    (`dropped` 0, progression 1.0). Le compte et le dernier message
+    voyagent jusqu'à la prise, que l'arrêt nomme sur la ligne de statut.
+    """
+    seen: list[float] = []
+    message = "pending window desynced: 5 times, 4 midis"
+
+    def on_block(block, t):
+        seen.append(t)
+        if len(seen) == 1:
+            raise ValueError(message)
+
+    cap = _capture(monkeypatch, on_block)
+    try:
+        _push(cap, 0.2, n=3)
+        assert _wait(lambda: len(seen) == 3), "la file a été abandonnée après le refus"
+    finally:
+        cap.stop()
+    assert cap.failed_blocks == 1, "le bloc refusé n'est compté nulle part"
+    assert cap.last_block_error == message
+    # the console line stays: it is the trace, not the announcement
+    assert message in capsys.readouterr().out
+    assert cap.dropped == 0, "refusé n'est pas perdu : le WAV garde le bloc"
+
+
 def test_a_stop_past_the_join_timeout_counts_the_dropped_blocks(monkeypatch):
     """A stop that cannot wait out the backlog counts the abandoned blocks
     (the blocks stay in the WAV: the final analysis reads the take whole)."""

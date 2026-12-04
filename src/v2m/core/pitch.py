@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from typing import cast
 
 import librosa
 import numba
@@ -444,7 +445,14 @@ def track_pitch_offline(y: np.ndarray, sr: int, frame_ms: float = 20.0) -> Pitch
     if len(y) >= n_fft:
         from scipy.signal import butter, filtfilt
 
-        bh, ah = butter(4, HF_ENERGY_HZ / (sr / 2), "high")
+        # `output="ba"` is the numpy-array form this filter needs; the cast
+        # states that choice because scipy's stub still offers the SOS tuple
+        # and a `None` path, so the two-name unpack reads as ambiguous.
+        coeffs = cast(
+            "tuple[np.ndarray, np.ndarray]",
+            butter(4, HF_ENERGY_HZ / (sr / 2), "high", output="ba"),
+        )
+        bh, ah = coeffs
         hf = filtfilt(bh, ah, np.asarray(y, dtype=np.float64))
         n_frames = min(len(f0), (len(y) - n_fft) // hop + 1)
         for i in range(n_frames):

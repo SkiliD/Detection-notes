@@ -87,7 +87,9 @@ def reads_dotted_pulse(notes) -> bool:
     labels = [1.0 if s >= mean else 0.0 for s in strengths]
     if 0.0 not in labels or 1.0 not in labels:
         return False  # flat pulse: nothing alternates
-    agree = sum(1 for a, b in zip(labels[2:], labels) if a == b)
+    # lag-2 comparison: the two sequences differ by exactly two items, so the
+    # truncation IS the lag — a strict zip would raise on every take
+    agree = sum(1 for a, b in zip(labels[2:], labels, strict=False) if a == b)
     if agree / len(labels[2:]) < ALTERNATE_SHARE:
         return False
     # a constant run self-agrees at lag 2: a take with ONE strong note (a
@@ -103,7 +105,8 @@ def reads_dotted_pulse(notes) -> bool:
     # run boundary, a real alternation flips at almost every step.
     # `111111000000000` — one run boundary on 14 steps — scores 11/13 at
     # lag 2 and fakes the x1.5 reading; the share guard refuses it.
-    changes = sum(1 for a, b in zip(labels[1:], labels) if a != b)
+    # lag-1 comparison, same structural offset: never a silent data loss
+    changes = sum(1 for a, b in zip(labels[1:], labels, strict=False) if a != b)
     return changes / (len(labels) - 1) >= MIN_CHANGE_SHARE
 
 

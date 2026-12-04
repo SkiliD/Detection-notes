@@ -1,12 +1,11 @@
 """The home page is a MASTHEAD, not a form.
 
 The page holds one bounded measure, centred in the window, whose type runs
-flush left: a heavy rule, the headline, the deck, a hairline, the three-step
-standfirst, a second hairline, then the actions. The primary take-off spans
-the measure and the two secondary ones share a row under it (a column once
-their translated labels no longer fit). Language, appearance and follow-ups
-share the quiet footer below the actions, so settings read as secondary
-controls.
+flush left: a heavy rule, the headline, the deck, then a hairline and the
+actions. The primary take-off spans the measure and the two secondary ones
+share a row under it (a column once their translated labels no longer fit).
+Language, appearance and follow-ups share the quiet footer below the actions,
+so settings read as secondary controls.
 """
 
 from __future__ import annotations
@@ -22,7 +21,9 @@ from v2m.core.i18n import set_language
 from v2m.gui import main_window, widgets
 from v2m.gui.home_page import (
     ACTION_COLUMN_MAX,
+    PAGE_MARGIN,
     QUIET_BUTTON_PADDING,
+    SETTINGS_TO_FIELD_GAP,
     action_pair_fits,
     quiet_footer_fits,
 )
@@ -59,9 +60,9 @@ def _settle_page(page) -> None:
 
     for _ in range(4):
         page._arrange_footer()
-        page.scroll.widget().layout().activate()
-        page.scroll.widget().adjustSize()
-        page.scroll.updateGeometry()
+        page.scroll_area.widget().layout().activate()
+        page.scroll_area.widget().adjustSize()
+        page.scroll_area.updateGeometry()
         QApplication.processEvents()
 
 
@@ -72,13 +73,6 @@ def _apply_action_pair(page, paired: bool) -> None:
     page._set_action_pair(paired)
     page._measure.layout().activate()
     QApplication.processEvents()
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture
@@ -174,7 +168,6 @@ def test_home_invitation_and_next_microphone_retranslate(page, language):
     page.retranslate()
     assert page.title.text() == tr("ui home title")
     assert page.subtitle.text() == tr("ui app subtitle")
-    assert page.steps.text() == tr("ui steps")
     assert page.input_device_status.text() == tr("ui input device fallback next").format(
         device="Studio mic"
     )
@@ -207,7 +200,7 @@ def test_home_actions_keep_their_own_navigation_callbacks(page):
 
 
 def test_the_home_is_a_masthead_with_one_left_edge(page):
-    """Heavy rule, headline, deck, hairline, standfirst, hairline, actions.
+    """Heavy rule, headline, deck, hairline, actions.
 
     A page has ONE left edge: centering each block on its own axis is what
     made the screen read as a stack of panels.
@@ -215,24 +208,19 @@ def test_the_home_is_a_masthead_with_one_left_edge(page):
     from PyQt6.QtCore import Qt
 
     measure_left = page._measure.mapTo(page, page._measure.rect().topLeft()).x()
-    for label in (page.title, page.subtitle, page.steps):
+    for label in (page.title, page.subtitle):
         assert bool(label.alignment() & Qt.AlignmentFlag.AlignLeft), "flush left"
         assert label.mapTo(page, label.rect().topLeft()).x() == measure_left
     title_top = page.title.mapTo(page, page.title.rect().topLeft()).y()
     deck_bottom = page.subtitle.mapTo(page, page.subtitle.rect().bottomLeft()).y()
-    steps_bottom = page.steps.mapTo(page, page.steps.rect().bottomLeft()).y()
     deck_rule = page._deck_rule.mapTo(page, page._deck_rule.rect().bottomLeft()).y()
-    actions_rule = page._actions_rule.mapTo(
-        page, page._actions_rule.rect().bottomLeft()
-    ).y()
     assert page._masthead_rule.mapTo(page, page._masthead_rule.rect().topLeft()).y() < (
         title_top
     )
-    assert deck_bottom <= deck_rule <= steps_bottom
-    assert steps_bottom <= actions_rule <= page.btn_live.mapTo(
+    assert deck_bottom <= deck_rule <= page.btn_live.mapTo(
         page, page.btn_live.rect().topLeft()
     ).y()
-    # the top rule carries weight, the separators stay hairlines
+    # the top rule carries weight, the separator stays a hairline
     assert page._masthead_rule.height() > page._deck_rule.height()
 
 
@@ -287,7 +275,7 @@ def test_the_quiet_controls_share_one_footer_row(page, fixed_home_metrics):
     _settle_page(page)
     buttons = (page.btn_lang, page.btn_coherence, page.btn_calibrate)
     widths = [FIXED_ADVANCE + QUIET_BUTTON_PADDING] * len(buttons)
-    available = page.width() - 18 - page.scroll.verticalScrollBar().sizeHint().width()
+    available = page.scroll_area.viewport().width() - 2 * PAGE_MARGIN
     assert quiet_footer_fits(
         available,
         widths,
@@ -298,6 +286,7 @@ def test_the_quiet_controls_share_one_footer_row(page, fixed_home_metrics):
     assert len({button.y() for button in buttons}) == 1
     assert [button.minimumWidth() for button in buttons] == widths
     assert [button.maximumWidth() for button in buttons] == widths
+    assert page._footer_row.width() == sum(widths) + FIXED_THEME_WIDTH + 3 * page._footer.spacing()
     assert all(button.height() < page.btn_file.height() for button in buttons)
     left = buttons[0].mapTo(page, buttons[0].rect().topLeft()).x()
     measure_left = page._measure.mapTo(page, page._measure.rect().topLeft()).x()
@@ -309,6 +298,117 @@ def test_the_footer_row_sits_below_the_action_column(page):
     bottom = page.btn_finder.mapTo(page, page.btn_finder.rect().bottomLeft()).y()
     footer_top = page.btn_lang.mapTo(page, page.btn_lang.rect().topLeft()).y()
     assert footer_top >= bottom - 2
+
+
+@pytest.mark.parametrize("width", [900, 1280])
+def test_the_settings_strip_leaves_a_real_gap_before_the_microphone(page, width):
+    """The settings strip and the microphone field are separate sections."""
+    page.resize(width, 780)
+    _settle_page(page)
+    footer_bottom = page._footer_row.mapTo(
+        page, page._footer_row.rect().bottomLeft()
+    ).y()
+    field_top = page.input_device.mapTo(page, page.input_device.rect().topLeft()).y()
+    gap = field_top - footer_bottom - 1
+    assert SETTINGS_TO_FIELD_GAP <= gap <= SETTINGS_TO_FIELD_GAP + 2, (
+        f"the settings strip is only {gap}px above the microphone field"
+    )
+
+
+@pytest.mark.parametrize("width", [320, 900, 1024, 1280])
+def test_the_footer_controls_never_overlap_or_leave_their_band(page, width):
+    """A one-row strip may be wider than the measure, never wider than the page."""
+    from PyQt6.QtCore import QPoint, QRect
+
+    page.resize(width, 780)
+    _settle_page(page)
+    band = QRect(page._footer_row.mapTo(page, QPoint(0, 0)), page._footer_row.size())
+    controls = [
+        page.btn_lang,
+        page.theme_selector,
+        page.btn_coherence,
+        page.btn_calibrate,
+    ]
+    assert page.scroll_area.horizontalScrollBar().maximum() == 0
+    assert 0 <= band.left() and band.right() < page.width()
+    rects = [QRect(widget.mapTo(page, QPoint(0, 0)), widget.size()) for widget in controls]
+    for index, rect in enumerate(rects):
+        assert band.contains(rect), f"control {index} escapes the settings band: {rect} vs {band}"
+        for other in rects[index + 1 :]:
+            assert not rect.intersects(other), (
+                f"footer controls {rect} and {other} overlap at {width}px"
+            )
+
+
+@pytest.mark.parametrize("width", [900, 1280])
+def test_the_settings_band_settles_without_a_manual_reflow(page, width):
+    """A resize or the first show places the band; tests must not reflow it."""
+    from PyQt6.QtWidgets import QApplication
+
+    page.resize(width, 780)
+    QApplication.processEvents()
+    row_x = page._footer_row.mapTo(page, page._footer_row.rect().topLeft()).x()
+    measure_x = page._measure.mapTo(page, page._measure.rect().topLeft()).x()
+    assert abs(row_x - measure_x) <= 2, (width, row_x, measure_x)
+    assert page.scroll_area.horizontalScrollBar().maximum() == 0
+    assert page._footer_row.mapTo(page, page._footer_row.rect().topLeft()).x() >= 0
+    assert page.theme_selector.width() <= page.theme_selector.sizeHint().width() + 1
+
+
+def test_the_band_settles_at_the_window_floor_without_a_manual_reflow(page):
+    """The 560 px floor loses a scrollbar; the band must see its viewport."""
+    from PyQt6.QtWidgets import QApplication, QBoxLayout
+
+    for width, height, direction in (
+        (900, 560, QBoxLayout.Direction.TopToBottom),
+        (1140, 560, QBoxLayout.Direction.LeftToRight),
+    ):
+        page.resize(width, height)
+        for _ in range(2):
+            QApplication.processEvents()
+        row_x = page._footer_row.mapTo(page, page._footer_row.rect().topLeft()).x()
+        measure_x = page._measure.mapTo(page, page._measure.rect().topLeft()).x()
+        assert abs(row_x - measure_x) <= 2, (width, height, row_x, measure_x)
+        assert page._footer.direction() == direction, (width, height)
+        assert page.scroll_area.horizontalScrollBar().maximum() == 0
+        if direction == QBoxLayout.Direction.LeftToRight:
+            assert page._footer_row.width() > ACTION_COLUMN_MAX
+        else:
+            assert page._footer_row.width() == page._measure.width()
+
+
+def test_the_band_follows_a_narrow_then_wide_resize(page):
+    """The 320 -> 1280 path must not leave the band at the old width."""
+    from PyQt6.QtWidgets import QApplication
+
+    page.resize(320, 780)
+    QApplication.processEvents()
+    assert page._footer_row.mapTo(page, page._footer_row.rect().topLeft()).x() == (
+        page._measure.mapTo(page, page._measure.rect().topLeft()).x()
+    )
+    assert page.scroll_area.horizontalScrollBar().maximum() == 0
+    page.resize(1280, 780)
+    QApplication.processEvents()
+    row_x = page._footer_row.mapTo(page, page._footer_row.rect().topLeft()).x()
+    measure_x = page._measure.mapTo(page, page._measure.rect().topLeft()).x()
+    assert abs(row_x - measure_x) <= 2, (row_x, measure_x)
+    assert page._footer_row.width() > ACTION_COLUMN_MAX
+    assert page.scroll_area.horizontalScrollBar().maximum() == 0
+
+
+@pytest.mark.parametrize("width", [900, 1280])
+def test_the_theme_selector_keeps_its_natural_width(page, width):
+    """A stretched combo leaves its chevron detached from the field."""
+    page.resize(width, 780)
+    _settle_page(page)
+    selector = page.theme_selector
+    natural = selector.sizeHint().width()
+    assert selector.width() <= natural + 1, (
+        f"the theme selector stretches from {natural}px to {selector.width()}px"
+    )
+    assert selector.width() < page._footer_row.width(), (
+        "the selector absorbed the footer row instead of keeping its field width"
+    )
 
 
 @pytest.mark.parametrize("language", ["fr", "en"])
@@ -323,11 +423,16 @@ def test_home_controls_fit_on_narrow_and_laptop_windows(
     page.retranslate()
     page.resize(width, 700)
     _settle_page(page)
-    assert page.scroll.horizontalScrollBar().maximum() == 0
-    # one row while the labels fit; the strip spans the measure either way
-    available = page.width() - 18 - page.scroll.verticalScrollBar().sizeHint().width()
-    assert page._footer_row.width() == min(ACTION_COLUMN_MAX, available)
+    assert page.scroll_area.horizontalScrollBar().maximum() == 0
+    # one row while the labels fit; the strip spans at least the measure and
+    # grows past it when a one-row footer needs the width
+    available = page.scroll_area.viewport().width() - 2 * PAGE_MARGIN
+    measure = min(ACTION_COLUMN_MAX, available)
+    assert measure <= page._footer_row.width() <= available
     quiet_widths = [FIXED_ADVANCE + QUIET_BUTTON_PADDING] * 3
+    required = sum(quiet_widths) + FIXED_THEME_WIDTH + 3 * page._footer.spacing()
+    measure_left = PAGE_MARGIN + max(0, (available - measure) // 2)
+    row_fits_page = measure_left + required <= page.width()
     expected_direction = (
         QBoxLayout.Direction.LeftToRight
         if quiet_footer_fits(
@@ -336,6 +441,7 @@ def test_home_controls_fit_on_narrow_and_laptop_windows(
             FIXED_THEME_WIDTH,
             page._footer.spacing(),
         )
+        and row_fits_page
         else QBoxLayout.Direction.TopToBottom
     )
     assert page._footer.direction() == expected_direction, (

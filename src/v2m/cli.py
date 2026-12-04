@@ -11,11 +11,12 @@ from . import __version__
 from .core.audio_io import AUDIO_EXTS
 from .core.companion import DEFAULT_PORT as COMPANION_PORT
 from .core.i18n import (
+    chord_fact_text,
     get_language,
+    key_fact_text,
     note_display_pair,
     set_language,
     tr,
-    tr_chord_label,
     tr_figure,
     tr_key_label,
 )
@@ -48,19 +49,21 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         file_analysis = analyze_file(
             str(path),
             opts=AnalyzeOptions(min_conf=args.min_conf, min_note_s=args.min_note / 1000.0),
-            progress=lambda f, m: print(f"  [{int(f * 100):3d}%] {m}", end="\r"),
+            progress=lambda fraction, message: print(
+                f"  [{int(fraction * 100):3d}%] {message}", end="\r"
+            ),
         )
-        res = file_analysis.analysis
+        analysis = file_analysis.analysis
         print()
 
         stem = Path(args.output).with_suffix("") if args.output else path.with_suffix("")
-        quantize_s = res.quantize_step(16) if args.quantize else None
+        quantize_s = analysis.quantize_step(16) if args.quantize else None
         # ONE export entry for both adapters (the GUI window and this one):
         # the module owns the sequence and the PDF's error contract, this
         # adapter only RENDERS the receipt — a missing tool and a failed
         # conversion are the SAME message here, they differ by exit code.
         receipt = write_take(
-            res,
+            analysis,
             stem,
             options=ExportOptions(
                 quantize_s=quantize_s,
@@ -85,24 +88,27 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print("\n" + tr("err analyze failed").format(e=e), file=sys.stderr)
         return 1
     assert receipt is not None and receipt.report is not None
-    rep = receipt.report
+    report = receipt.report
 
     # --- human-readable summary ------------------------------------------
     # analyze_signal always produces a tempo and a key (the detectors return
     # an object even on silence), so the summary reads them unguarded.
-    assert res.tempo is not None and res.key is not None
+    assert analysis.tempo is not None and analysis.key is not None
     # the summary is display: key labels ('C major') and figure names
     # ('noire') are stored canonical and translated HERE, never in the data
-    print(f"{tr('key tempo')}     : {res.tempo.bpm} BPM")
-    print(f"{tr('key key label')} : {tr_key_label(res.key.best.label)} (conf. {res.key.best.score:.2f})")
-    for a in res.key.alternatives:
+    print(f"{tr('key tempo')}     : {analysis.tempo.bpm} BPM")
+    key_label = key_fact_text(analysis.key)
+    print(f"{tr('key key label')} : {key_label} (conf. {analysis.key.best.score:.2f})")
+    for a in analysis.key.alternatives:
         print(f"  {tr('key candidate')}: {tr_key_label(a.label)} ({a.score:.2f})")
-    print(f"{tr('key meter'):<10}: {res.meter.label if res.meter else tr('key detect meter')}")
-    print(f"{tr('key chord label')} : {tr_chord_label(rep['chord']['label']) if rep['chord'] else '—'}")
-    print(f"{tr('key notes label')} : {len(res.notes)}")
-    figs = rep["figures_summary"]
-    if figs:
-        print(f"{tr('key figures')}   : {', '.join(f'{tr_figure(k)} ×{v}' for k, v in figs.items())}")
+    meter_label = analysis.meter.label if analysis.meter else tr('key detect meter')
+    print(f"{tr('key meter'):<10}: {meter_label}")
+    print(f"{tr('key chord label')} : {chord_fact_text(analysis.chord)}")
+    print(f"{tr('key notes label')} : {len(analysis.notes)}")
+    figure_counts = report["figures_summary"]
+    if figure_counts:
+        figures = ", ".join(f"{tr_figure(k)} ×{v}" for k, v in figure_counts.items())
+        print(f"{tr('key figures')}   : {figures}")
     # one owner for the artifact set (the receipt's on-disk suffixes): the
     # summary announces what the export ACTUALLY wrote, nothing it did not
     exports = ", ".join(f"{stem}{ext}" for ext in receipt.suffixes)
@@ -119,7 +125,12 @@ class LiveSession:
     stays unambiguous when navigating. Consumption-only, per ADR 0001.
     """
 
-    def __init__(self, min_conf: float = LIVE_CONF, transpose: int = 0, out_stem: str | None = None):
+    def __init__(
+        self,
+        min_conf: float = LIVE_CONF,
+        transpose: int = 0,
+        out_stem: str | None = None,
+    ):
         self.min_conf = min_conf
         self.transpose = transpose
         self.out_stem = out_stem or live_take_name()
@@ -192,9 +203,9 @@ class LiveSession:
             if warning.kind == "wav":
                 print(tr("err ui wav failed").format(e=warning.detail), file=sys.stderr)
         print(f"{tr('key tempo')}    : {res.tempo.bpm} BPM")
-        print(f"{tr('key key label')} : {tr_key_label(res.key.best.label)}")
+        print(f"{tr('key key label')} : {key_fact_text(res.key)}")
         if res.chord:
-            print(f"{tr('key chord label')} : {tr_chord_label(res.chord.best.label)}")
+            print(f"{tr('key chord label')} : {chord_fact_text(res.chord)}")
         print(f"{tr('key notes label')} : {len(res.notes)}")
         listed = ", ".join(str(take_dir / name) for name in receipt.file_names())
         print(f"{tr('key export label')} : {listed}")
@@ -237,17 +248,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("analyze", help="Analyze an audio file -> MIDI + MusicXML + JSON + CSV")
     p_an.add_argument("input", help="Audio file (WAV/MP3/FLAC/OGG)")
     p_an.add_argument("-o", "--output", help="Output stem (default: same name as input)")
-    p_an.add_argument("--min-conf", type=float, default=FILE_CONF, help="Pitch confidence threshold (0..1)")
-    p_an.add_argument("--min-note", type=int, default=int(DEFAULT_MIN_NOTE_S * 1000), help="Minimum note duration in ms")
-    p_an.add_argument("--quantize", action="store_true", help="Quantize to the 1/16 grid at the detected tempo")
+    p_an.add_argument(
+        "--min-conf", type=float, default=FILE_CONF,
+        help="Pitch confidence threshold (0..1)",
+    )
+    p_an.add_argument(
+        "--min-note", type=int, default=int(DEFAULT_MIN_NOTE_S * 1000),
+        help="Minimum note duration in ms",
+    )
+    p_an.add_argument(
+        "--quantize", action="store_true",
+        help="Quantize to the 1/16 grid at the detected tempo",
+    )
     p_an.add_argument("--transpose", type=int, default=0, help="Transpose in semitones")
-    p_an.add_argument("--pdf", action="store_true", help="Also engrave the score to PDF (needs MuseScore or LilyPond)")
+    p_an.add_argument(
+        "--pdf", action="store_true",
+        help="Also engrave the score to PDF (needs MuseScore or LilyPond)",
+    )
 
     p_live = sub.add_parser("live", help="Real-time mode: sing, Ctrl+C to export")
-    p_live.add_argument("--min-conf", type=float, default=LIVE_CONF, help="Pitch confidence threshold (0..1)")
+    p_live.add_argument(
+        "--min-conf", type=float, default=LIVE_CONF,
+        help="Pitch confidence threshold (0..1)",
+    )
     p_live.add_argument("--transpose", type=int, default=0, help="Transpose in semitones")
 
-    p_gui = sub.add_parser("gui", help="Launch the graphical interface")
+    sub.add_parser("gui", help="Launch the graphical interface")
 
     p_serve = sub.add_parser(
         "serve",
@@ -334,13 +360,18 @@ def _cmd_weekly(args: argparse.Namespace) -> int:
         engrave_weekly_pdf,
     )
 
-    root = Path(args.root) if args.root else None
-    data = wk.build_weekly(root)
+    base = Path(args.root) if args.root else Path("prises_live")
+    if base.exists() and not base.is_dir():
+        # a FILE where the folder belongs: the plain recap read it as "no
+        # data", and --pdf handed it to the engraver as its OUTPUT folder,
+        # which died on NotADirectoryError after printing a recap
+        print(tr("err weekly root").format(path=base), file=sys.stderr)
+        return 1
+    data = wk.build_weekly(base)
     # the retention runs where the user asked for a recap: the folder is
     # looked at, its size is the moment to trim BOTH sweeps — orphan
     # caches, then whole take folders under the budget (the journal keeps
     # history)
-    base = root or Path("prises_live")
     pruned = prune_observations(base)
     if pruned:
         print(tr("cli weekly pruned caches").format(n=pruned))

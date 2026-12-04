@@ -22,13 +22,6 @@ from v2m.core.notes import Note
 from v2m.core.pipeline import AnalysisResult
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def _result(middle: int = 64, source: str = "song.wav"):
     """A three-note reading whose middle note carries the diff."""
     return AnalysisResult(
@@ -50,8 +43,8 @@ def _window():
 
     win = mw.MainWindow()
     win.result = _result()
-    win._signal_cache = {win.result.source: np.ones(2 * SR, dtype=np.float32)}
-    win._show_result(win.result)
+    win.cache_signal(win.result.source, np.ones(2 * SR, dtype=np.float32))
+    win.show_result(win.result)
     return win
 
 
@@ -123,7 +116,7 @@ def test_archived_live_readings_open_in_a_separate_comparison(qapp, monkeypatch,
         automatic_json.write_text(json.dumps(report([60, 64])), encoding="utf-8")
         live_result = _result(source="live")
         win.result = live_result
-        win._show_result(live_result)
+        win.show_result(live_result)
         assert win.page_results.btn_compare_readings.isHidden()
 
         corrected_json.parent.mkdir(parents=True)
@@ -200,7 +193,7 @@ def test_failed_comparison_drops_the_previous_reading_diff(qapp, monkeypatch):
 
     current = _result(middle=65)
     win.result = current
-    win._show_result(current)
+    win.show_result(current)
 
     def fail_comparison(*_args, **_kwargs):
         raise RuntimeError("comparison unavailable")
@@ -274,7 +267,7 @@ def test_direct_note_edits_share_successful_publication(
     publication_order = []
     auditions = []
     original_clear = win._clear_reading_diff
-    original_show = win._show_result
+    original_show = win.show_result
 
     def track_clear():
         publication_order.append("clear")
@@ -285,7 +278,7 @@ def test_direct_note_edits_share_successful_publication(
         original_show(result, signal)
 
     monkeypatch.setattr(win, "_clear_reading_diff", track_clear)
-    monkeypatch.setattr(win, "_show_result", track_show)
+    monkeypatch.setattr(win, "show_result", track_show)
     original_audition = win._start_move_audition
 
     def track_audition(before_note, after_note):
@@ -305,7 +298,7 @@ def test_direct_note_edits_share_successful_publication(
         assert len(calls) == 1
         original, history, intent, outcome = calls[0]
         assert original is before
-        assert history is win._edit_history
+        assert history is win.edits
         assert type(intent).__name__ == expected_intent
         published = win.result
         assert published is outcome.result
@@ -321,7 +314,7 @@ def test_direct_note_edits_share_successful_publication(
         if operation == "move":
             expected_order.append("audition")
         assert publication_order == expected_order
-        assert win._edit_history.undo_depth == 1
+        assert win.edits.undo_depth == 1
         from v2m.core.i18n import note_display_pair, tr
 
         assert win.page_results.combo_edit_states.itemText(0) == tr(expected_action)
@@ -334,7 +327,7 @@ def test_direct_note_edits_share_successful_publication(
         assert win.error_banner.isHidden()
         assert outcome.before.result.notes[1].midi == 64
         if operation == "move":
-            assert win._auditions.active_kind == "drag"
+            assert win.auditions.active_kind == "drag"
             assert len(auditions) == 1
             assert auditions[0][0] is outcome.before.result.notes[1]
             assert auditions[0][1] is published.notes[1]
@@ -352,14 +345,14 @@ def test_failed_note_edit_preserves_published_result_history_and_diff(qapp, monk
     assert before is not None
     win.stack.setCurrentWidget(win.page_results)
     win.page_results.results._notes_table.selectRow(1)
-    win._edit_history.record(snapshot_state(_result(60), None, action="move"))
-    win._edit_history.record(snapshot_state(_result(62), None))
-    assert win._edit_history.undo(snapshot_state(before, None)) is not None
+    win.edits.record(snapshot_state(_result(60), None, action="move"))
+    win.edits.record(snapshot_state(_result(62), None))
+    assert win.edits.undo(snapshot_state(before, None)) is not None
     win._sync_edit_history()
     win._publish_reading_diff(before, _result(middle=65))
     diff = win.page_results.results._diff_facts
     assert diff is not None
-    history_rows = win._edit_history.entries(snapshot_state(before, None))
+    history_rows = win.edits.entries(snapshot_state(before, None))
     history_identity = [
         (id(state) if state is not None else None, action) for state, action in history_rows
     ]
@@ -378,11 +371,11 @@ def test_failed_note_edit_preserves_published_result_history_and_diff(qapp, monk
 
         assert win.result is before
         assert win.page_results.results._diff_facts is diff
-        restored_rows = win._edit_history.entries(snapshot_state(before, None))
+        restored_rows = win.edits.entries(snapshot_state(before, None))
         assert [
             (id(state) if state is not None else None, action) for state, action in restored_rows
         ] == history_identity
-        assert win._edit_history.can_undo and win._edit_history.can_redo
+        assert win.edits.can_undo and win.edits.can_redo
         assert tr("err note correction failed").split("{e}")[0] in win.error_banner.text()
     finally:
         win.close()

@@ -10,9 +10,12 @@ from v2m.core import audio_io, playback
 from v2m.core.notes import Note
 from v2m.core.playback import (
     NotePlayer,
+    PlaybackPreparer,
     PlaybackSession,
     Timeline,
     pitch_shift_signal,
+    prepare_playback,
+    prepare_voice,
     render_notes,
 )
 
@@ -68,12 +71,80 @@ def test_render_gain_scales_the_piano():
     assert len(quiet) == len(ref)
 
 
+def test_prepare_voice_is_the_single_transposition_recipe():
+    """No path may hand the session a raw voice when the export is shifted."""
+    sr = 22050
+    raw = (0.5 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)).astype(np.float32)
+    assert np.array_equal(prepare_voice(raw, 0, sr), raw)
+    shifted = prepare_voice(raw, 2, sr)
+    assert len(shifted) == len(raw)
+    assert not np.allclose(shifted, raw)
+    assert prepare_voice(None, 2, sr).size == 0
+    assert np.allclose(NotePlayer(signal=raw, transpose=2, sr=sr).signal, shifted)
+
+
+def test_prepare_playback_prepares_both_buffers_together():
+    """Both sources come from one recipe, so a stage cannot pair two takes."""
+    sr = 22050
+    notes = [Note(start=0.0, end=0.5, midi=60, confidence=0.9)]
+    raw = (0.5 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)).astype(np.float32)
+
+    prepared = prepare_playback(notes, raw, sr=sr, transpose=2, gain=0.5)
+
+    assert np.array_equal(prepared.piano, render_notes(notes, sr=sr, gain=0.5))
+    assert np.allclose(prepared.voice, prepare_voice(raw, 2, sr))
+    empty = prepare_playback([], None, sr=sr)
+    assert empty.piano.size == 0 and empty.voice.size == 0
+
+
+def test_playback_preparer_reuses_each_buffer_until_its_inputs_move():
+    """Each buffer is reused until its own inputs move."""
+    sr = 22050
+    notes = [Note(start=0.0, end=0.5, midi=60, confidence=0.9)]
+    raw = (0.5 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)).astype(np.float32)
+    preparer = PlaybackPreparer()
+
+    first = preparer.prepare(notes, raw, sr=sr, transpose=2, gain=1.0)
+    voice = first.voice
+    quiet = preparer.prepare(notes, raw, sr=sr, transpose=2, gain=0.5)
+    assert quiet.voice is voice
+    assert quiet.piano is not first.piano
+    assert np.max(np.abs(quiet.piano)) == pytest.approx(
+        0.5 * float(np.max(np.abs(first.piano))), abs=1e-4
+    )
+    assert preparer.prepare(notes, raw, sr=sr, transpose=2, gain=0.5) is quiet
+
+    shifted = preparer.prepare(notes, raw, sr=sr, transpose=-2, gain=0.5)
+    assert shifted.voice is not voice
+    assert not np.allclose(shifted.voice, voice)
+    assert shifted.piano is quiet.piano  # transposition moves the voice only
+    take_signal = raw.copy()
+    new_take = preparer.prepare(notes, take_signal, sr=sr, transpose=-2, gain=0.5)
+    assert new_take.voice is not shifted.voice
+    assert new_take.piano is shifted.piano
+
+    resampled = preparer.prepare(notes, take_signal, sr=2 * sr, transpose=-2, gain=0.5)
+    assert resampled.voice is not new_take.voice
+    assert resampled.piano is not new_take.piano
+
+    new_notes = [Note(start=0.0, end=0.5, midi=64, confidence=0.9)]
+    moved = preparer.prepare(new_notes, take_signal, sr=2 * sr, transpose=-2, gain=0.5)
+    assert moved.piano is not resampled.piano
+    assert moved.voice is resampled.voice
+
+    voiceless = preparer.prepare(new_notes, None, sr=2 * sr, transpose=-2, gain=0.5)
+    assert voiceless.voice is not moved.voice
+    assert voiceless.voice.size == 0
+    assert voiceless.piano is moved.piano
+
+
 def test_note_player_is_a_rendered_source():
     """The render engine prepares buffers; playing is the session's job.
 
     The old class also played its own signal in a thread — a second way of
     starting a sound that made the GUI arbitrate two clocks. It is a plain
-    rendered source now, handed to the PlaybackSession.
+    one-source rendered buffer now; whole-take pairs go through
+    PlaybackPreparer.
     """
     sr = 22050
     y = (0.5 * np.sin(2 * np.pi * 440 * np.arange(sr) / sr)).astype(np.float32)

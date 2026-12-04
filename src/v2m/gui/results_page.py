@@ -27,7 +27,7 @@ writes, `sync_play_buttons`, `retranslate`) are the page's whole face.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, cast
 
 import numpy as np
 from PyQt6.QtCore import QEvent, QItemSelectionModel, Qt
@@ -57,20 +57,23 @@ from PyQt6.QtWidgets import (
 from ..core.audio_io import SR
 from ..core.continuity import coherence_report
 from ..core.grid import BeatGrid
-from ..core.i18n import format_number, note_display_pair, tr, tr_key_label
+from ..core.i18n import format_number, key_fact_text, tr
 from ..core.notes import Note
 from . import widgets
+from .keyboard import PianoView
+from .panels import ResultsPanel, WaveformView
+from .qt_stubs import plot_item
+from .roll import PianoRoll
 from .staff import StaffView
 from .widgets import (
-    PianoRoll,
-    PianoView,
-    ResultsPanel,
-    WaveformView,
     action_button_style,
     link_button_style,
+    reading_diff_rows,
+    render_note_audition,
 )
 
 if TYPE_CHECKING:
+    from ..core.keys import KeyResult
     from ..core.pipeline import AnalysisResult
     from ..core.reading_diff import ReadingComparison
 
@@ -111,7 +114,6 @@ VIEWS: tuple[str, ...] = (VIEW_NOTES, VIEW_STAFF, VIEW_WAVE)
 # The underline is always drawn (transparent when idle) so switching views
 # never moves the row by a pixel.
 def _view_chip_style() -> str:
-    """Build the surface-choice style from the active palette."""
     return (
         # the tokens are read THROUGH the module: a `from .widgets import`
         # copy keeps the palette it was imported with, so a theme switch left
@@ -173,8 +175,8 @@ class ArchiveComparisonDialog(QDialog):
             roll.setMinimumHeight(220)
             roll.set_axis_labels(tr("key note col"), tr("key time col"))
             self.rolls.addWidget(roll, stretch=1)
-        self.before_roll.getPlotItem().setXLink(self.after_roll)
-        self.before_roll.getPlotItem().setYLink(self.after_roll)
+        plot_item(self.before_roll).setXLink(self.after_roll)
+        plot_item(self.before_roll).setYLink(self.after_roll)
         layout.addLayout(self.rolls, stretch=1)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
@@ -234,46 +236,17 @@ class ArchiveComparisonDialog(QDialog):
             0.5,
             max((note.end for note in (*before_notes, *after_notes)), default=0.5),
         )
-        self.before_roll.getPlotItem().setXRange(0.0, duration, padding=0)
+        plot_item(self.before_roll).setXRange(0.0, duration, padding=0)
         pitches = [note.midi for note in (*before_notes, *after_notes)]
         low_pitch = max(float(PianoRoll.MIDI_MIN), min(pitches, default=64) - 6.0)
         high_pitch = min(float(PianoRoll.MIDI_MAX), max(pitches, default=64) + 6.0)
         if high_pitch - low_pitch < 12.0:
             low_pitch = max(float(PianoRoll.MIDI_MIN), high_pitch - 12.0)
             high_pitch = min(float(PianoRoll.MIDI_MAX), low_pitch + 12.0)
-        self.before_roll.getPlotItem().setYRange(low_pitch, high_pitch, padding=0)
+        plot_item(self.before_roll).setYRange(low_pitch, high_pitch, padding=0)
         self._render_roll_titles()
 
-        rows: list[str] = []
-        for pair in comparison.pairs:
-            if pair.status == "stable":
-                continue
-            reasons = ", ".join(tr(f"diff reason {reason}") for reason in pair.reasons) or "—"
-            rows.append(
-                tr("ui diff pair row").format(
-                    i=pair.before.index + 1,
-                    before=note_display_pair(pair.before.midi),
-                    after=note_display_pair(pair.after.midi),
-                    status=tr(f"diff status {pair.status}"),
-                    reasons=reasons,
-                )
-            )
-        for note in comparison.missing:
-            rows.append(
-                tr("ui diff missing row").format(
-                    i=note.index + 1,
-                    before=note_display_pair(note.midi),
-                    status=tr("diff status missing"),
-                )
-            )
-        for note in comparison.added:
-            rows.append(
-                tr("ui diff added row").format(
-                    i=note.index + 1,
-                    after=note_display_pair(note.midi),
-                    status=tr("diff status added"),
-                )
-            )
+        rows = reading_diff_rows(comparison)
         self.details.setPlainText("\n".join(rows) if rows else tr("ui compare no changes"))
 
 
@@ -362,7 +335,9 @@ class ResultsPage(QWidget):
         self._notes: list = []
         self._has_live_result = False
         self._archive_comparison_available = False
-        self._summary_facts: tuple[int, float, float | None, str | None] | None = None
+        self._summary_facts: (
+            tuple[int, float, float | None, "KeyResult | None"] | None
+        ) = None
         self._replacement_analyzing = False
         self._replacement_pending_ui = False
         self._full_reanalysis_active = False
@@ -388,10 +363,37 @@ class ResultsPage(QWidget):
         self._build()
 
     # ------------------------------------------------------------------
-    # widgets: the reading surface on the left, the task groups on the right
+    # assembly: header, then the body's two columns, then the tab order
     # ------------------------------------------------------------------
     def _build(self) -> None:
+        """Assemble the page from named sections, in the order a take is read.
+
+        Each section adds itself to the layout it is handed, so this method
+        reads as the screen does — the header, then one body of two columns —
+        and a section can be understood without the other ten in the same
+        scope. The order of the writes is the layout's: nothing here moves a
+        widget another section already placed.
+        """
         root = QVBoxLayout(self)
+        root.addLayout(self._build_header())
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(10)
+        self.progress.setMaximumHeight(10)
+        root.addWidget(self.progress)
+
+        root.addWidget(self._build_body(), stretch=1)
+
+        self._set_tab_order()
+        self.set_view(VIEW_NOTES)
+        self._render_play_buttons()
+        self._render_guidance()
+        self._refresh_theme_styles()
+
+    def _build_header(self) -> QHBoxLayout:
+        """Way back, the frozen live roll, the comparison switch, the file name."""
         top = QHBoxLayout()
         self.btn_back = QPushButton("")
         self.btn_back.clicked.connect(self._back_home)
@@ -415,15 +417,36 @@ class ResultsPage(QWidget):
         self.label_file = QLabel("")
         self.label_file.setStyleSheet("font-weight: bold;")
         top.addWidget(self.label_file, stretch=1)
-        root.addLayout(top)
+        return top
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(10)
-        self.progress.setMaximumHeight(10)
-        root.addWidget(self.progress)
+    def _build_body(self) -> QSplitter:
+        """The two columns and the split that arranges them, wired as one."""
+        left = self._build_reading_surface()
+        right = self._build_controls()
+        # The two columns side by side while the window has the width for
+        # both, stacked when it does not: measured, their minimums sum past
+        # 1787 px, so in any narrower window the controls column was
+        # squeezed to ~300 px and hid its own Export button behind a
+        # horizontal scrollbar — at the DEFAULT 1280x780 window too.
+        #
+        # The roll side's horizontal hint (1085 px) is deliberately IGNORED:
+        # a plot widget has no natural width, and letting its hint compete
+        # with the controls is exactly what starved them. It keeps a floor
+        # (the roll, staff and keyboard must stay readable) and takes the
+        # rest; `_arrange_body` flips the orientation on resize.
+        left.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.body = QSplitter(Qt.Orientation.Horizontal)
+        self.body.setHandleWidth(widgets.SPLITTER_HANDLE_WIDTH)
+        self.body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self._refresh_theme_styles()
+        self.body.setChildrenCollapsible(False)
+        self.body.splitterMoved.connect(self._remember_body_sizes)
+        self.body.addWidget(left)
+        self.body.addWidget(right)
+        return self.body
 
+    def _build_reading_surface(self) -> QWidget:
+        """The surface switcher, the ONE reading shown, and the piano keys."""
         left = QVBoxLayout()
         # ONE reading at a time, chosen by name: stacking the three surfaces
         # cost the roll its height (49 px on a short window) and gave the
@@ -483,14 +506,40 @@ class ResultsPage(QWidget):
         self.piano_keys.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.piano_keys.setToolTip(tr("ui piano keyboard help"))
         self.piano_keys.key_clicked.connect(self._on_key_clicked)
-        self.piano_keys.installEventFilter(self)
+        cast(QWidget, self.piano_keys).installEventFilter(self)
         left.addWidget(self.piano_keys)
         self.left_host = QWidget()
         self.left_host.setLayout(left)
         self.left_host.setMinimumWidth(STACKED_LEFT_COLUMN_MIN_W)
+        return self.left_host
 
+    def _build_controls(self) -> QScrollArea:
+        """The task column: notes, then listen, adjust and export, in that order."""
         right = QVBoxLayout()
         right.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinAndMaxSize)
+        self._add_notes_column(right)
+        self._add_listen(right)
+        self._add_adjust(right)
+        self._add_export(right)
+        self._add_details(right)
+        # the leftover height belongs AFTER the column, not inside whichever
+        # card happens to be visible: without it the sections grew apart and
+        # the summary, guide and listen blocks floated in empty space
+        right.addStretch(1)
+
+        # The complete control column scrolls as one unit. The compact
+        # summary and export remain at the top of this column's scroll range.
+        right_content = QWidget()
+        right_content.setLayout(right)
+        self.right_scroll = QScrollArea()
+        self.right_scroll.setWidgetResizable(True)
+        self.right_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.right_scroll.setWidget(right_content)
+        self.right_scroll.setMinimumWidth(0)
+        return self.right_scroll
+
+    def _add_notes_column(self, right: QVBoxLayout) -> None:
+        """The notes table's panel, its one-line summary, and the guide card."""
         self.results = ResultsPanel()
         self.results._notes_table.setSelectionBehavior(
             self.results._notes_table.SelectionBehavior.SelectRows
@@ -536,7 +585,8 @@ class ResultsPage(QWidget):
         self.tools_toggle.setStyleSheet(link_button_style())
         right.addWidget(self.tools_toggle, 0, Qt.AlignmentFlag.AlignLeft)
 
-        # ---- Listen: one NAMED source per action ----
+    def _add_listen(self, right: QVBoxLayout) -> None:
+        """Listen: one NAMED source per action, then the position line."""
         # each button still starts or stops its own mode; what changes is
         # that it says WHAT it plays (three symbols made the user learn
         # three meanings before pressing anything).
@@ -584,7 +634,8 @@ class ResultsPage(QWidget):
         listen.addLayout(volume_row)
         right.addWidget(self.group_listen)
 
-        # ---- Adjust: what acts on the SELECTED notes ----
+    def _add_adjust(self, right: QVBoxLayout) -> None:
+        """Adjust: what acts on the SELECTED notes, and the edit history."""
         self.group_adjust = QGroupBox("")
         adjust = QVBoxLayout(self.group_adjust)
         self.label_edit_hint = QLabel("")
@@ -644,7 +695,8 @@ class ResultsPage(QWidget):
         adjust.addLayout(pending_buttons)
         right.addWidget(self.group_adjust)
 
-        # ---- Export: ONE primary action, and it says what it writes ----
+    def _add_export(self, right: QVBoxLayout) -> None:
+        """Export: ONE primary action that says what it writes, then its two stages."""
         self.group_export = QGroupBox("")
         export = QVBoxLayout(self.group_export)
         self.btn_export = QPushButton("")
@@ -674,6 +726,14 @@ class ResultsPage(QWidget):
         self.options_host = QWidget()
         options = QVBoxLayout(self.options_host)
         options.setContentsMargins(0, 0, 0, 0)
+        options.addWidget(self._build_export_options())
+        options.addWidget(self._build_transcription_options())
+        export.addWidget(self.options_host)
+        self.options_host.setVisible(False)
+        right.addWidget(self.group_export)
+
+    def _build_export_options(self) -> QGroupBox:
+        """The settings that only change the written FILE."""
         self.grp_export_opts = QGroupBox("")
         export_form = QGridLayout(self.grp_export_opts)
         self.chk_quantize = QCheckBox("")
@@ -684,10 +744,13 @@ class ResultsPage(QWidget):
         self.spin_transpose.setRange(-48, 48)
         self.spin_transpose.valueChanged.connect(self._transpose_changed)
         export_form.addWidget(self.spin_transpose, 1, 1)
-        options.addWidget(self.grp_export_opts)
-        # the interpretation thresholds the "re-read" button uses: they change
-        # HOW the take's evidence is read, never the evidence itself (pYIN does
-        # not rerun — the cached observation is re-interpreted in milliseconds)
+        return self.grp_export_opts
+
+    def _build_transcription_options(self) -> QGroupBox:
+        """The re-read button's thresholds: they change how the EVIDENCE is read."""
+        # they change HOW the take's evidence is read, never the evidence
+        # itself (pYIN does not rerun — the cached observation is
+        # re-interpreted in milliseconds)
         self.grp_transcription = QGroupBox("")
         transcribe = QGridLayout(self.grp_transcription)
         self._lbl_min_note = QLabel("")
@@ -705,11 +768,10 @@ class ResultsPage(QWidget):
         self.btn_full_reanalyze = QPushButton("")
         self.btn_full_reanalyze.clicked.connect(self._full_reanalyze)
         transcribe.addWidget(self.btn_full_reanalyze, 2, 0, 1, 2)
-        options.addWidget(self.grp_transcription)
-        export.addWidget(self.options_host)
-        self.options_host.setVisible(False)
-        right.addWidget(self.group_export)
+        return self.grp_transcription
 
+    def _add_details(self, right: QVBoxLayout) -> None:
+        """The notes table's disclosure, and the way to the file on disk."""
         self.details_toggle = QPushButton("")
         self.details_toggle.setCheckable(True)
         self.details_toggle.setChecked(False)
@@ -728,46 +790,14 @@ class ResultsPage(QWidget):
         self.btn_open.clicked.connect(self._open_file)
         self.btn_open.setStyleSheet(link_button_style())
         right.addWidget(self.btn_open, 0, Qt.AlignmentFlag.AlignLeft)
-        # the leftover height belongs AFTER the column, not inside whichever
-        # card happens to be visible: without it the sections grew apart and
-        # the summary, guide and listen blocks floated in empty space
-        right.addStretch(1)
 
-        # The complete control column scrolls as one unit. The compact
-        # summary and export remain at the top of this column's scroll range.
-        right_content = QWidget()
-        right_content.setLayout(right)
-        self.right_scroll = QScrollArea()
-        self.right_scroll.setWidgetResizable(True)
-        self.right_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        self.right_scroll.setWidget(right_content)
-        self.right_scroll.setMinimumWidth(0)
+    def _set_tab_order(self) -> None:
+        """Keyboard traversal in task order — the SAME order the screen reads.
 
-        # The two columns side by side while the window has the width for
-        # both, stacked when it does not: measured, their minimums sum past
-        # 1787 px, so in any narrower window the controls column was
-        # squeezed to ~300 px and hid its own Export button behind a
-        # horizontal scrollbar — at the DEFAULT 1280x780 window too.
-        #
-        # The roll side's horizontal hint (1085 px) is deliberately IGNORED:
-        # a plot widget has no natural width, and letting its hint compete
-        # with the controls is exactly what starved them. It keeps a floor
-        # (the roll, staff and keyboard must stay readable) and takes the
-        # rest; `_arrange_body` flips the orientation on resize.
-        self.left_host.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.body = QSplitter(Qt.Orientation.Horizontal)
-        self.body.setHandleWidth(widgets.SPLITTER_HANDLE_WIDTH)
-        self.body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self._refresh_theme_styles()
-        self.body.setChildrenCollapsible(False)
-        self.body.splitterMoved.connect(self._remember_body_sizes)
-        self.body.addWidget(self.left_host)
-        self.body.addWidget(self.right_scroll)
-        root.addWidget(self.body, stretch=1)
-        # Keyboard traversal in task order — the SAME order the screen
-        # reads: choose a surface, open the details, pick a note, listen,
-        # adjust, then export or re-read.
-        focus_order = (
+        Choose a surface, open the details, pick a note, listen, adjust, then
+        export or re-read.
+        """
+        self._focus_order = (
             self.btn_back,
             self.btn_live_roll,
             self.btn_compare_readings,
@@ -807,13 +837,10 @@ class ResultsPage(QWidget):
             self.btn_export,
             self.btn_open,
         )
-        self._focus_order = focus_order
-        for first, second in zip(focus_order, focus_order[1:], strict=False):
+        # each stop pairs with the NEXT one: one item shorter by construction,
+        # so a strict zip would raise on every results page
+        for first, second in zip(self._focus_order, self._focus_order[1:], strict=False):
             QWidget.setTabOrder(first, second)
-        self.set_view(VIEW_NOTES)
-        self._render_play_buttons()
-        self._render_guidance()
-        self._refresh_theme_styles()
 
     def _render_guidance(self) -> None:
         expanded = self.tools_toggle.isChecked()
@@ -987,15 +1014,14 @@ class ResultsPage(QWidget):
         if self._summary_facts is None:
             self.label_summary.setText("")
             return
-        notes, duration, bpm, key_label = self._summary_facts
+        notes, duration, bpm, key = self._summary_facts
         tempo = f"{format_number(bpm, 0)} BPM" if bpm is not None else "—"
-        key = tr_key_label(key_label) if key_label is not None else "—"
         self.label_summary.setText(
             tr("ui summary facts").format(
                 notes=notes,
                 duration=format_number(duration, 1),
                 tempo=tempo,
-                key=key,
+                key=key_fact_text(key),
             )
         )
 
@@ -1179,11 +1205,9 @@ class ResultsPage(QWidget):
         return self.spin_min_note.value()
 
     def quantize_checked(self) -> bool:
-        """Whether the MIDI export should quantize to the grid."""
         return self.chk_quantize.isChecked()
 
     def pdf_checked(self) -> bool:
-        """Whether the export engraves a PDF."""
         return self.chk_pdf.isChecked()
 
     def set_source_name(self, name: str) -> None:
@@ -1236,10 +1260,10 @@ class ResultsPage(QWidget):
         return tr("ui diff legend")
 
     def ack_export(self) -> None:
-        """The export's feedback, where the eye already is."""
         self.label_play_pos.setText(tr("ui exported ok"))
 
-    def _selected_note_indices(self) -> list[int]:
+    def selected_note_indices(self) -> list[int]:
+        """The selected note rows, in order — the window's read of the table."""
         rows = sorted({index.row() for index in self.results._notes_table.selectedIndexes()})
         return rows
 
@@ -1250,7 +1274,7 @@ class ResultsPage(QWidget):
         refilled together by `set_result`, so a stale row index is simply
         ignored rather than read against the wrong note).
         """
-        indices = self._selected_note_indices()
+        indices = self.selected_note_indices()
         chosen = [self._notes[i] for i in indices if 0 <= i < len(self._notes)]
         if not chosen:
             self.label_selection.setVisible(False)
@@ -1265,12 +1289,19 @@ class ResultsPage(QWidget):
         self.label_selection.setVisible(True)
 
     def _on_table_selection(self) -> None:
-        """The table owns the selection; the roll renders the same rows."""
-        self.piano.set_selection(self._selected_note_indices())
+        """The table owns the selection; the roll renders the same rows.
+
+        The table's current row is the cursor, so the roll can carry the
+        moving end of a range through its own arrow keys. Without it the
+        rows alone would restart from the last row on every push.
+        """
+        self.piano.set_selection(
+            self.selected_note_indices(), self.results._notes_table.currentRow()
+        )
         self._update_edit_controls()
         self._update_selection_label()
 
-    def _on_roll_selection(self, indices: list[int]) -> None:
+    def _on_roll_selection(self, indices: list[int], cursor: int | None = None) -> None:
         """A roll gesture writes the table's selection (they stay one fact).
 
         The gesture can name SEPARATED notes (Ctrl/Cmd-click toggles one bar
@@ -1279,10 +1310,17 @@ class ResultsPage(QWidget):
         `_on_table_selection` — the highlight and the edit controls refresh
         through the same path a table click takes, with no second
         bookkeeping.
+
+        The cursor travels WITH the rows (one signal), so a backward Shift
+        always leaves the table's current row on the moving end. A direct
+        call (the guide) may pass none and falls back to the last row.
         """
         table = self.results._notes_table
         model = table.model()
         selection = table.selectionModel()
+        assert model is not None and selection is not None, (
+            "a built table owns its model and its selection"
+        )
         selection.clearSelection()
         if not indices:
             return
@@ -1291,11 +1329,18 @@ class ResultsPage(QWidget):
                 model.index(row, 0),
                 QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
             )
-        # the LAST picked note is the cursor (arrow keys continue from it)
-        # without disturbing the set just built
+        # the roll's CURSOR is where the arrows continue, which a backward
+        # Shift puts at the START of the range; fall back to the last row
+        # when a direct caller named no cursor
+        if cursor is None or cursor not in indices:
+            cursor = indices[-1]
         selection.setCurrentIndex(
-            model.index(indices[-1], 0), QItemSelectionModel.SelectionFlag.NoUpdate
+            model.index(cursor, 0), QItemSelectionModel.SelectionFlag.NoUpdate
         )
+        # Selecting the rows one by one fires _on_table_selection while the
+        # table's current row is still the OLD one; push the gesture's cursor
+        # back so the roll's next arrow starts on the moving end, not there.
+        self.piano.set_selection(indices, cursor)
 
     def _update_edit_controls(self) -> None:
         self._apply_edit_controls()
@@ -1345,7 +1390,7 @@ class ResultsPage(QWidget):
             self.label_edit_hint.setText(tr("ui replacement pending"))
             return
         self._set_pending_row_visible(False)
-        indices = self._selected_note_indices()
+        indices = self.selected_note_indices()
         contiguous = bool(indices) and indices == list(range(indices[0], indices[-1] + 1))
         self.btn_replace_phrase.setEnabled(contiguous)
         self.btn_replace_phrase.setVisible(
@@ -1371,7 +1416,7 @@ class ResultsPage(QWidget):
         return self._has_live_result
 
     def _on_key_clicked(self, midi: int) -> None:
-        indices = self._selected_note_indices()
+        indices = self.selected_note_indices()
         if len(indices) == 1:
             self._correct_note(indices[0], midi)
 
@@ -1394,7 +1439,7 @@ class ResultsPage(QWidget):
             self.results._notes_table.keyPressEvent(event)
             return
         if event.key() == Qt.Key.Key_Space:
-            indices = self._selected_note_indices()
+            indices = self.selected_note_indices()
             if len(indices) == 1:
                 self._audition_note_cb(indices[0])
                 event.accept()
@@ -1413,7 +1458,7 @@ class ResultsPage(QWidget):
             return super().eventFilter(watched, event)
         kind = event.type()
         if kind == QEvent.Type.FocusIn:
-            indices = self._selected_note_indices()
+            indices = self.selected_note_indices()
             midi = (
                 self._notes[indices[0]].midi
                 if len(indices) == 1 and indices[0] < len(self._notes)
@@ -1580,7 +1625,7 @@ class ResultsPage(QWidget):
             len(res.notes),
             res.duration_s,
             res.tempo.bpm if res.tempo is not None else None,
-            res.key.best.label if res.key is not None else None,
+            res.key,
         )
         self._render_summary()
         self.set_progress(100)
@@ -1654,6 +1699,18 @@ class ResultsPage(QWidget):
         """Slider 0-100 -> render gain (70 = neutral, 0 = mute)."""
         return self.slider_volume.value() / 70.0
 
+    def show_playback_position(self, t: float, duration: float) -> None:
+        """Paint ONE playback frame: roll head, wave cursor, keys, clock.
+
+        The four views describe the same instant, so they are written
+        together; a caller that painted three of them would leave a stale
+        view behind. The window owns the clock, the page owns the widgets.
+        """
+        self.set_playhead(t)
+        self.set_wave_position(t)
+        self.set_keys_playhead(t)
+        self.set_play_pos(t, duration)
+
     def set_playhead(self, t: float, follow: bool = True) -> None:
         self.piano.set_playhead(t, follow=follow)
 
@@ -1664,7 +1721,6 @@ class ResultsPage(QWidget):
         self.piano_keys.set_playhead(t)
 
     def set_play_pos(self, t: float, duration: float) -> None:
-        """The mm:ss / mm:ss position line."""
         self.label_play_pos.setText(
             f"{int(t // 60):02d}:{int(t % 60):02d}"
             f" / {int(duration // 60):02d}:{int(duration % 60):02d}"
@@ -1683,22 +1739,10 @@ class ResultsPage(QWidget):
         self._render_guidance()
 
     def _render_note_audition(self) -> None:
-        """Render the current note-audition fact in the active language.
-
-        The stop action sits at its permanent place in the page's ONE
-        focus order; Qt skips it while hidden, so showing or hiding the
-        readout never relinks the chain.
-        """
-        current = self._note_audition
-        self.label_note_audition.setVisible(current is not None)
-        self.btn_stop_audition.setVisible(current is not None)
-        if current is not None:
-            index, midi, count = current
-            self.label_note_audition.setText(
-                tr("ui piano audition label").format(
-                    note=note_display_pair(midi), i=index + 1, n=count
-                )
-            )
+        """Render the current note-audition fact in the active language."""
+        render_note_audition(
+            self.label_note_audition, self.btn_stop_audition, self._note_audition
+        )
 
     def sync_play_buttons(self, mode: str | None) -> None:
         """The three buttons reflect the sounding mode (None = stopped)."""

@@ -36,6 +36,62 @@ class KeyCandidate:
 class KeyResult:
     best: KeyCandidate
     alternatives: list[KeyCandidate]  # up to 2 other candidates
+    # Distinct pitch classes the histogram filled: the evidence behind the
+    # call. None when a caller built the result without measuring it, which
+    # the display must not read as thin.
+    n_pitch_classes: int | None = None
+
+
+# A key call whose runner-up sits within this Pearson gap is CLOSE: the display
+# names the runner-up and the gap instead of asserting the winner alone.
+# Measured on the 114 exported reports (2026-12-03): 10 sit at or under 0.05
+# (the closest 0.010), 4 at or under 0.02 — and the contested F major/F minor
+# take sits at 0.020, so a 0.02 line would miss the case that named the
+# problem. Re-read with a 300 ms note floor, 10 of 120 takes change key; the
+# exposure makes those ties visible rather than pretending to break them.
+CLOSE_KEY_MARGIN = 0.05
+
+
+# A key call resting on fewer than this many distinct pitch classes is THIN:
+# the Krumhansl profiles are 12-value curves, so a histogram that fills only 4
+# bins says which profile fits those 4 numbers, not which key the take is in.
+# Measured 2026-12-03 on the 120 cached takes: 96 have 4 classes — 95 are the
+# A-C-D-E cell read A minor (margins 0.063-0.209), the 96th is C-E-G#-B read E
+# major — and no key label flips at a 300 ms note floor; a wide margin over
+# four bins is still not evidence of a key. No ground-truth keys exist, so the
+# display qualifies such a call as limited evidence instead of suppressing a
+# stable, plausible reading. Five is one above the measured cell: a display
+# trigger, not an accuracy claim.
+KEY_MIN_PITCH_CLASSES = 5
+
+
+def runner_up(key):
+    """The strongest alternative, or None when the reading had no rival.
+
+    `detect_key` sorts `alternatives`, but the display must not depend on
+    that: the runner-up is the best score, wherever it sits in the list.
+    """
+    alts = getattr(key, "alternatives", None) or []
+    if not alts:
+        return None
+    return max(alts, key=lambda candidate: candidate.score)
+
+
+def key_margin(key) -> float:
+    """Gap between the chosen key and its runner-up (0.0 without one)."""
+    rival = runner_up(key)
+    return 0.0 if rival is None else float(key.best.score) - float(rival.score)
+
+
+def key_is_close(key) -> bool:
+    """True when the runner-up is within `CLOSE_KEY_MARGIN` of the winner."""
+    return runner_up(key) is not None and key_margin(key) < CLOSE_KEY_MARGIN
+
+
+def key_is_thin(key) -> bool:
+    """True when the call rests on fewer than `KEY_MIN_PITCH_CLASSES` classes."""
+    n_classes = getattr(key, "n_pitch_classes", None)
+    return n_classes is not None and n_classes < KEY_MIN_PITCH_CLASSES
 
 
 def pitch_class_histogram(notes, weights: str = "duration") -> np.ndarray:
@@ -63,6 +119,7 @@ def detect_key(notes, top_k: int = 3) -> KeyResult:
         return KeyResult(
             best=KeyCandidate(tonic="C", mode="major", score=0.0),
             alternatives=[],
+            n_pitch_classes=0,
         )
 
     cands: list[KeyCandidate] = []
@@ -81,7 +138,11 @@ def detect_key(notes, top_k: int = 3) -> KeyResult:
     cands.sort(key=lambda c: c.score, reverse=True)
     best = cands[0]
     alts = cands[1:top_k]
-    return KeyResult(best=best, alternatives=alts)
+    return KeyResult(
+        best=best,
+        alternatives=alts,
+        n_pitch_classes=int(np.count_nonzero(hist)),
+    )
 
 
 def scale_pitch_classes(key: KeyCandidate) -> set[int]:

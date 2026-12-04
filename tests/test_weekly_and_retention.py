@@ -152,6 +152,78 @@ def test_retention_disabled_with_negative_budget(tmp_path):
     assert (tmp_path / "live_20260920_090000").exists()
 
 
+def test_a_missing_take_folder_is_empty_not_an_error(tmp_path, capsys):
+    """`v2m weekly` runs before the first take ever exists.
+
+    `prises_live/` appears with the first export, so a fresh install asks the
+    retention to trim a folder that is not there: `iterdir()` raised
+    FileNotFoundError and the recap died in a traceback instead of saying there
+    is no data yet. Absent is EMPTY here, never a failure.
+    """
+    from argparse import Namespace
+
+    from v2m.cli import _cmd_weekly
+
+    absent = tmp_path / "prises_live"
+    assert not absent.exists()
+    assert ret.prune_observations(absent) == 0
+    assert ret.prune_takes(absent) == []
+
+    assert _cmd_weekly(Namespace(root=str(absent), pdf=False)) == 0
+    assert capsys.readouterr().out.strip(), "the recap printed nothing at all"
+
+
+def test_the_trim_scans_the_folder_once_not_once_per_deletion(tmp_path, monkeypatch):
+    """The budget is measured from ONE pass; it used to re-walk the tree per delete."""
+    for day in ("20", "21", "22", "23"):
+        _take_dir(tmp_path, f"live_202609{day}_090000", size_kb=600)
+    scans: list = []
+    real = ret._bytes_by_take
+
+    def counted(root, take_dirs):
+        scans.append(root)
+        return real(root, take_dirs)
+
+    monkeypatch.setattr(ret, "_bytes_by_take", counted)
+    pruned = ret.prune_takes(tmp_path, max_mb=1)
+    # 2.4 MB against 1 MB: three oldest go, the newest stays
+    assert pruned == [
+        "live_20260920_090000",
+        "live_20260921_090000",
+        "live_20260922_090000",
+    ]
+    assert len(scans) == 1, "the trim measured the folder once per deletion"
+
+
+def test_the_budget_counts_the_files_outside_the_take_folders(tmp_path):
+    """The journal and stray files spend the budget; they are never trimmed for it."""
+    stem = "live_20260920_090000"
+    _take_dir(tmp_path, stem, size_kb=600)
+    stray = tmp_path / "notes.txt"
+    stray.write_bytes(b"0" * 400 * 1024)  # 600 + 400 KB: still under 1 MiB
+    assert ret.prune_takes(tmp_path, max_mb=1) == []
+    assert (tmp_path / stem).exists() and stray.exists()
+
+    stray.write_bytes(b"0" * 500 * 1024)  # 1 100 KB: the take pays, the stray stays
+    assert ret.prune_takes(tmp_path, max_mb=1) == [stem]
+    assert not (tmp_path / stem).exists() and stray.exists()
+
+
+def test_a_root_that_is_a_file_is_refused_not_read_as_empty(tmp_path, capsys):
+    """A typo (`v2m weekly chant.wav`) reached the engraver with a FILE as its folder."""
+    from argparse import Namespace
+
+    from v2m.cli import _cmd_weekly
+
+    where = tmp_path / "chant.wav"
+    where.write_bytes(b"RIFF")
+    assert _cmd_weekly(Namespace(root=str(where), pdf=True)) == 1
+    out = capsys.readouterr()
+    assert out.out == "", "the refused root printed a recap anyway"
+    assert "chant.wav" in out.err and "dossier" in out.err.lower()
+    assert where.read_bytes() == b"RIFF"
+
+
 def test_v2m_weekly_runs_both_retention_sweeps(tmp_path, monkeypatch, capsys):
     """The recap folder is the moment to trim: `v2m weekly` runs the
     orphan-cache sweep AND the take-folder budget, and announces the
@@ -276,6 +348,24 @@ def test_engrave_weekly_without_a_tool_raises_the_missing_kind(tmp_path, monkeyp
         engrave_weekly_pdf(data, tmp_path / "recap")
     # the intermediate never survived the failure
     assert not (tmp_path / "recap.weekly.musicxml").exists()
+
+
+def test_engrave_weekly_missing_tool_is_not_reprobed(tmp_path, monkeypatch):
+    """`export_pdf` names the absence; the weekly adapter maps it once."""
+    from v2m.core import pdf_export
+    from v2m.core.weekly_pdf import WeeklyPdfToolMissing, engrave_weekly_pdf
+
+    def must_not_probe():
+        raise AssertionError("the weekly adapter probed the environment again")
+
+    def missing(_xml, _pdf):
+        raise pdf_export.PdfToolMissing("no tool")
+
+    monkeypatch.setattr(pdf_export, "find_notation_tool", must_not_probe)
+    monkeypatch.setattr(pdf_export, "export_pdf", missing)
+    data = {"takes": 0, "health": [], "windows": [], "days": [], "regression": None}
+    with pytest.raises(WeeklyPdfToolMissing):
+        engrave_weekly_pdf(data, tmp_path / "recap")
 
 
 def test_engrave_weekly_runs_the_same_tool_as_the_score(tmp_path, monkeypatch):

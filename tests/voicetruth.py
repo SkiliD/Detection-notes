@@ -22,25 +22,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from v2m.core.truth import SungNote
+
 SR = 22_050
-
-
-@dataclass(frozen=True)
-class SungNote:
-    """A note actually sung (the reference).
-
-    `amp`: the note's RELATIVE amplitude in the take (1.0 by default) —
-    it is what manufactures the accents the attack strength must read.
-    """
-
-    midi: int
-    start_s: float
-    dur_s: float
-    amp: float = 1.0
-
-    @property
-    def hz(self) -> float:
-        return 440.0 * 2.0 ** ((self.midi - 69) / 12.0)
 
 
 # --------------------------------------------------------------------------- #

@@ -1,4 +1,4 @@
-"""Shared lifecycle and public signal contracts for GUI analysis workers."""
+"""Shared lifecycle, signals and priority for the GUI background workers."""
 
 from __future__ import annotations
 
@@ -8,17 +8,10 @@ import threading
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-import pytest
 from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QApplication
 
 from v2m.core.pipeline import LIVE_CONF, AnalyzeOptions
-from v2m.gui import analysis_workers as workers
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
+from v2m.gui import workers
 
 
 class ProbeWorker(workers.BackgroundAnalysisThread):
@@ -169,3 +162,77 @@ def test_full_reanalysis_copies_signal_and_forwards_progress(monkeypatch):
     }
     assert progress == [(0.75, "reading")]
     assert completed == [expected]
+
+
+# --- background priority (was test_priority.py) ----------------------------
+
+def _in_thread(fn) -> list:
+    """Run fn in a fresh thread, return [result] or [exception]."""
+    out: list = []
+
+    def run() -> None:
+        try:
+            out.append(fn())
+        except Exception as e:  # surfaced to the test, never swallowed
+            out.append(e)
+
+    t = threading.Thread(target=run)
+    t.start()
+    t.join(5.0)
+    return out
+
+
+def test_a_lowering_platform_reports_true_once_then_noop(monkeypatch):
+    # a platform that ACCEPTS the call: the first answer is True, the
+    # second call in the same thread is a no-op (False) — the once-per-
+    # thread contract, deterministically
+    monkeypatch.setattr(workers.sys, "platform", "win32")
+
+    class FakeWindll:
+        class kernel32:
+            @staticmethod
+            def GetCurrentThread():
+                return 1
+
+            @staticmethod
+            def SetThreadPriority(handle, prio):
+                return True
+
+    import ctypes
+
+    monkeypatch.setattr(ctypes, "windll", FakeWindll(), raising=False)
+    first, second = [], []
+
+    def worker():
+        first.append(workers.lower_background_priority())
+        second.append(workers.lower_background_priority())
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join(5.0)
+    assert first == [True], f"the first call must report the lowering: {first}"
+    assert second == [False], "a second call in the same thread must be a no-op"
+
+
+def test_a_new_thread_is_lowered_again():
+    # the flag is thread-LOCAL: every worker pays its own call
+    results = _in_thread(workers.lower_background_priority)
+    results2 = _in_thread(workers.lower_background_priority)
+    assert len(results) == 1 and not isinstance(results[0], Exception)
+    assert len(results2) == 1 and not isinstance(results2[0], Exception)
+
+
+def test_a_raising_platform_degrades_to_the_status_quo(monkeypatch):
+    # best-effort by contract: a priority API that raises leaves the thread
+    # at the default priority, the function returns False, NO exception
+    monkeypatch.setattr(workers._local, "done", False, raising=False)
+    monkeypatch.setattr(workers.sys, "platform", "win32")
+
+    def boom(*_a, **_k):
+        raise OSError("refused")
+
+    import ctypes
+
+    monkeypatch.setattr(ctypes, "windll", None, raising=False)  # attribute walk raises
+    out = _in_thread(workers.lower_background_priority)
+    assert out == [False], f"expected a silent False, got {out}"

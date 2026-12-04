@@ -32,14 +32,15 @@ Below, `python` and `pytest` mean that environment (on Windows without activatio
 v2m gui
 ```
 
-- **Sing** records a take, which stays on the results page until you export it. Corrections, note moves and deletions are one undoable transaction, and a failed one leaves the reading and the history untouched.
+- **Sing** records a take, which stays on the results page until you export it. Corrections, note moves and deletions are one undoable transaction, and a failed one leaves the reading and the history untouched. The results page names the runner-up key and the gap when the detected key is under 0.05 from it, and does the same for a chord call, so a close call is shown rather than asserted; a key read from fewer than 5 distinct pitch classes is marked as limited evidence (the engraved score and the exported report keep the key). A long key line wraps in the summary, the details panel and the status bar instead of being cut.
 - **Review** offers one next action: listen to the passages the coherence check flagged, in order, then export. A doubt is never an automatic correction, and **Skip to export** keeps every step optional.
 - **Views**: Notes (the piano roll, where a take is corrected), Score and Waveform, one at a time. **Show details** adds the staff, the diagnostics and the export options, and starts collapsed.
 - **Replace**: select a range, re-sing it, then keep or cancel the replacement; the take before it is kept.
 - **Intonation**: the share of notes sung in tune, a named tendency, and leans by register (low / mid / high) and by half (start / end) — always from the measured cents. A detected key renames a note without rewriting its measurement.
-- **Export** opens Save As (MIDI, MusicXML, PDF, JSON, notes CSV) and remembers the last folder; a missing PDF tool skips only the PDF. Live takes also keep their full audit archive in `prises_live/`.
-- **Note finder**: sing a note or click a piano key to identify it. The answer card holds the name, the tuning needle and the mic's reception; confirmed notes stay as playable chips.
-- **Appearance**: Dark or Light, saved in `~/.v2m_theme`. Both palettes keep every word legible, including the ones the app paints itself.
+- **Export** opens Save As (MIDI, MusicXML, PDF, JSON, notes CSV) and remembers the last folder; a missing PDF tool skips only the PDF. The JSON chord block keeps its `alternatives` labels and adds their `alternative_scores` in the same order, so a close chord's gap can be recomputed from the export; the per-window chord entries also carry their `score` (a merged progression span stays label-only, since it has no single candidate score). Live takes also keep their full audit archive in `prises_live/`.
+- **Note finder**: sing a note or click a piano key to identify it. The answer card holds the name, the tuning needle and the mic's reception; confirmed notes stay as playable chips, and the history heading is centered on the card and its empty state.
+- **Appearance**: Dark or Light, saved in `~/.v2m_theme`. Both palettes keep every word legible, including the ones the app paints itself. The selector keeps its natural width, so its chevron stays on the field.
+- **Home**: the settings strip keeps the reading column's left edge and widens past it only when a one-row strip fits the page; otherwise it folds into a column instead of overlapping. The microphone field sits a full 24 px below it, with a copper border that clears 3:1 against the page and the field in both palettes.
 - **Language and controls**: the window keeps the web page's craft floors. French numbers read the French way (`1,0 s`, not `1.0 s`) because one formatter writes every decimal, the roll's second marks included; every control measures at least 24 px in both directions; and each focusable control draws the same 2 px copper ring (3:1 against the surface behind it) when the keyboard reaches it.
 
 ### Keyboard shortcuts
@@ -108,7 +109,7 @@ Every number the page shows — the clock's tenths, the Hz line, the table's sec
 
 A page whose system asks for reduced motion silences every transition — the buttons, the links and the level meter's smoothing included — and `web/test/craft-floor.test.mjs` reads both the block and the rules it names, then emulates the reader's setting in Chrome and requires the computed transitions of `button`, `.link` and `.meter-fill` to be `0s` in both palettes, while `tests/test_web_build.py` re-derives every animating family from the sheet and requires it inside the block, so neither a renamed selector nor a new transition can leave a control moving.
 
-Headings balance their lines and running prose wraps `pretty`, and an inactive control — button, text link or the balance slider's thumb — keeps its word (or its shape) on a quiet field instead of fading the whole control away.
+Headings balance their lines; running prose and the shortcut hints wrap `pretty`; an inactive control — button, text link or the balance slider's thumb — keeps its word (or its shape) on a quiet field instead of fading the whole control away.
 
 The recording you choose is read by the browser's own decoder: a file goes through the same chain as a take sung into the microphone, and an unreadable file names itself instead of blaming the device.
 
@@ -121,27 +122,31 @@ v2m analyze chant.wav --quantize
 v2m analyze chant.wav --pdf
 v2m live
 v2m serve
+v2m weekly
 v2m --lang en analyze chant.wav
 ```
 
 `analyze` accepts `--min-conf`, `--min-note`, `--transpose`, `--quantize`, `--pdf` and `-o`/`--output`. It writes MIDI, MusicXML, JSON and CSV; `--pdf` also writes a PDF when MuseScore or LilyPond is installed — a missing tool skips only the PDF, while a conversion failure exits with code 2. `--lang fr` and `--lang en` select the interface language.
 
-`serve` is the optional loopback companion the page can call, because a browser cannot run pYIN: `v2m serve` binds `127.0.0.1` only and answers `GET /health`, `POST /analyze` (the `.json` export's payload, no file written), `POST /render` (the MusicXML the desktop would engrave, as text) and `POST /compare` (an exported `notes.json` with its audio, answered with how the two readings pair). `--port` picks the port (8765); `--allow-origin` (repeatable) names a page origin allowed to call it — localhost pages and non-browser clients always are, a published page must be named.
+`serve` is the optional loopback companion: a browser cannot run pYIN, so a script or another tool on this machine posts to it. `v2m serve` binds `127.0.0.1` only and answers `GET /health`, `POST /analyze` (the `.json` export's payload, no file written), `POST /render` (the MusicXML the desktop would engrave, as text) and `POST /compare` (an exported `notes.json` with its audio, answered with how the two readings pair). `--port` picks the port (8765); `--allow-origin` (repeatable) names a page origin allowed to call it — localhost pages and non-browser clients always are, a published page must be named. The web page ships no companion client yet: nothing under `web/` calls these routes, so `serve` is an integration surface for scripts and other tools, not a feature of the page.
+
+`weekly` reads the takes already in `prises_live/` (or in the folder given as its argument) and prints the recap drawn from the evidence it finds: the multi-week live/final health, the practice windows, the day subtotals and the chart's regression rings — it measures nothing new. It is also where the folder is trimmed: orphan observation caches go first, then whole take folders beyond the retention budget, oldest first, and the journal keeps every pruned take's audit. `--pdf` engraves that same text as a PDF through MuseScore or LilyPond, the score tools the export already uses — the recap travels as a score whose lyrics carry the text, so one tool engraves both: a missing tool skips only the PDF (exit 0), a failed conversion exits 2. A folder that does not exist yet prints that there is no data yet instead of failing; a path that names a file instead of a folder is refused, not read as an empty recap.
 
 ## Diagnostics
 
 Optional tools, run from the project root in the activated environment. Each explains itself when called with no arguments; the flags below are the ones that change what it measures.
 
-- `scripts/score_accuracy.py`: read a transcription. `--truth` compares known notes, `--json` writes a report, `--output` selects the artifact folder, `--no-attacks` omits attack evidence, `--compare` checks repeatability, `--golden` checks a saved reference, `--diagnose` lists the thresholds the take exercised.
+- `scripts/score_accuracy.py`: read a transcription. `--truth` compares a `<take>.truth.json` from `prises_verite/` (audio, `checked_by`, midi/start/end), `--json` writes a report, `--output` selects the artifact folder, `--no-attacks` omits attack evidence, `--compare` checks repeatability, `--golden` checks a saved reference, `--diagnose` lists the thresholds the take exercised.
 - `scripts/profile_analysis.py`: time the analysis. `--repeat` sets the runs, `--profile` adds a function profile, `--top` limits that table, `--json` and `--output` write the measurements, `--no-warmup` keeps the first-run cost.
 - `scripts/confirm_s_sweep.py`: sweep the live confirmation threshold — `--values`, `--seeds`, `--amps`.
 - `scripts/liveseg_sweep.py`: sweep live segmentation — `--holds`, `--reartics`.
-- `scripts/guide_capture.py`: record and annotate a checked take; `--audit` checks an existing one, `--annotate` writes a machine draft that an ear check must confirm.
-- `scripts/reinterpret.py`: re-read saved evidence without decoding audio or running pYIN — `--save`, `--observation`, `--semitones`, `--min-conf`, `--min-note`, `--sweep`, `--sweep-note`, `--against`, `-o`/`--output`.
+- `scripts/guide_capture.py`: record and annotate a checked take; `--audit` checks an existing one (including the corpus's 4–12-note phrase rule), `--annotate` writes a machine draft that an ear check must confirm.
+- `scripts/reinterpret.py`: re-read saved evidence without decoding audio or running pYIN — `--save`, `--observation`, `--semitones`, `--min-conf`, `--min-note`, `--sweep`, `--sweep-note`, `--against`, `-o`/`--output`; the reading diff compares against the report beside the take (`<take>.json`), whatever folder the script is run from.
 - `scripts/coherence_summary.py`: summarise take audits by session; `--lang` selects French or English labels and numbers (`1.25` / `1,25`).
 - `scripts/replay_takes.py`: replay takes at real time and save the live/final comparison — `--out`, `--take`, `--root`, and `--changed` for takes measured by an older engine.
-- `scripts/engine_drift_watch.py`: refresh outdated comparisons — `--root`, `--report`, `--json`; exits 1 when a reading changed.
+- `scripts/engine_drift_watch.py`: refresh outdated comparisons — `--root`, `--report`; exits 1 when a reading changed.
 - `scripts/compare_takes.py`: compare two takes of one phrase; `--json` writes the comparison.
+- `scripts/key_signature_corpus.py`: re-measure the key figures quoted in the export notes. `--corpus` selects the take folder, `--reference` overrides the three reference takes read beside the corpus (no value adds none).
 - `scripts/make_demo.py` generates the gitignored `demo.wav` the GUI smoke test needs.
 - `scripts/import_bench.py` reproduces the WSL import measurement: it copies the current venv's packages to the Windows drive and reports the median warm import time from ext4 and /mnt/c.
 - `scripts/lots.py`: rebuild one lot's index from `scripts/lots.toml` and prove its tests on a frozen export of HEAD — one commit's worth of files, staged and verified away from the working tree, so "which files belong together" and "that set is green on its own" stop being hand-run commands. It exits 1 when a lot is red; the options it takes are listed in its own docstring.

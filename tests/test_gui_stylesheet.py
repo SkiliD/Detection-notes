@@ -31,13 +31,6 @@ from v2m.gui import widgets
 from v2m.gui.widgets import ACCENT, STYLESHEET
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture
 def qt_messages():
     """Capture Qt's native messages while the fixture is active."""
@@ -231,6 +224,8 @@ def test_piano_keys_are_ivory_and_ebony_in_both_themes(qapp):
     """
     from PyQt6.QtGui import QColor
 
+    from v2m.gui.keyboard import PianoView
+
     original = widgets.current_theme()
     try:
         for theme in ("dark", "light"):
@@ -240,7 +235,7 @@ def test_piano_keys_are_ivory_and_ebony_in_both_themes(qapp):
             # ivory against ebony, in BOTH palettes (the inverted light theme
             # read 30 against 220)
             assert white - black > 120, theme
-            view = widgets.PianoView()
+            view = PianoView()
             view.resize(300, 90)
             assert not view.grab().isNull()
     finally:
@@ -258,7 +253,8 @@ def test_invalid_theme_does_not_replace_active_palette():
 
 def test_selection_has_an_outline_independent_of_its_fill(qapp):
     from v2m.core.notes import Note
-    from v2m.gui.widgets import TEXT, PianoRoll
+    from v2m.gui.roll import PianoRoll
+    from v2m.gui.widgets import TEXT
 
     roll = PianoRoll(selectable=True)
     roll.set_notes([Note(0, 1, 60, 0.9), Note(1, 2, 62, 0.9)])
@@ -272,7 +268,8 @@ def test_selection_has_an_outline_independent_of_its_fill(qapp):
 
 def test_live_tuning_has_words_and_clears_on_silence(qapp):
     from v2m.core.i18n import tr
-    from v2m.gui.widgets import LiveIndicator, tuning_advice
+    from v2m.gui.meters import LiveIndicator
+    from v2m.gui.widgets import tuning_advice
 
     indicator = LiveIndicator()
     indicator.update_note(60, 261.6)

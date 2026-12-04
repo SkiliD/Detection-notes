@@ -319,7 +319,7 @@ class LiveNoteSegmenter:
         misses because the dip straddled two capture blocks.
         """
         self.last_frame_t = t
-        ev = ""
+        event = ""
         if attack:
             self.attacks.append(t)
             del self.attacks[:-MAX_ATTACKS]
@@ -377,8 +377,8 @@ class LiveNoteSegmenter:
                     # pitch — no pitch change, sub-threshold level dip — was
                     # absorbed into one endless note (aa-aa-aa case).
                     self._close_note(self.last_voiced_t)
-                    ev = "off"
-            return ev
+                    event = "off"
+            return event
 
         self.last_hz = hz
         raw_midi = float(hz_to_midi(hz))
@@ -402,7 +402,7 @@ class LiveNoteSegmenter:
             # shows the plateau while the glide has already left it.
             if self._voiced_break:
                 if self._split_same_pitch(t, raw_midi, strength):
-                    ev = "off"
+                    event = "off"
                 else:
                     # The split refused: the attack landed ON the burst's own
                     # garbage frame (measured: the consonant's harmonic, midi
@@ -420,7 +420,7 @@ class LiveNoteSegmenter:
                     self._staged_strength = strength
             else:
                 self._close_note(t)
-                ev = "off"
+                event = "off"
         elif self._staged_attack is not None and self.state == "ACTIVE":
             # the attack staged on the mute frame(s) before this one is
             # fulfilled: the previous note ends there and the re-attacked
@@ -432,7 +432,7 @@ class LiveNoteSegmenter:
             self._staged_strength = 0.0
             self._close_note(staged)
             self._start_pending(staged, m, staged, staged_strength)
-            ev = "off"
+            event = "off"
         if self._staged_attack is not None and self.state == "IDLE":
             # a same-pitch split's repetition, refilled after the burst cut
             # its pending window: the staged attack still dates the note the
@@ -480,7 +480,7 @@ class LiveNoteSegmenter:
                 # burst is noise: 1-3 NaN/garbage frames, then the same
                 # plateau — see SPLIT_FRAMES)
                 if self._voiced_break and self._split_same_pitch(t, raw_midi, 0.0):
-                    ev = "off"
+                    event = "off"
                 else:
                     self.note_midis.append(m)
                     if quality == quality:  # not NaN: the evidence exists
@@ -495,7 +495,7 @@ class LiveNoteSegmenter:
                         self._break_cut_t = None
             else:
                 self._close_note(t)
-                ev = "off"
+                event = "off"
                 self._start_pending(t, m)
                 self._voiced_break = False
                 self._break_cut_t = None
@@ -535,9 +535,9 @@ class LiveNoteSegmenter:
                 # re-articulation returns to the pitch the note started on,
                 # a hand-over's return is the NEXT note's pitch.
                 self.note_pitch = float(np.median([mm for _, mm in window]))
-                ev = "on"
+                event = "on"
         self.last_voiced_t = t
-        return ev
+        return event
 
     # ------------------------------------------------------------------
     def _split_same_pitch(self, t: float, raw: float, strength: float = 0.0) -> bool:
@@ -615,24 +615,13 @@ class LiveNoteSegmenter:
     def _extend_pending(
         self, t: float, m: float, attack_t: float | None = None, strength: float = 0.0
     ) -> None:
-        # Only frames inside the CURRENT confirm window are kept (the trim in
-        # the body also drops frames older than confirm_s): a pending that
-        # started on a late-dated onset is still full of the PREVIOUS note's
-        # plateau frames (measured: the hand-over attack closed the note 20 ms
-        # before its pitch left the band, so 3 frames of the old plateau
-        # entered the window) and the spread test read the whole window as
-        # held from t0 — confirming a start BEFORE the new pitch even began.
-        # This trim makes `_hold_window`'s span test honest: the window must
-        # fill with frames sung since the onset.
-        keep = [
-            i
-            for i, tt in enumerate(self.pending_times)
-            if t - tt <= MEMORY_S and tt >= t - self.confirm_s
-        ]
-        self.pending_midis = [self.pending_midis[i] for i in keep]
-        self.pending_times = [self.pending_times[i] for i in keep]
-        self.pending_midis.append(m)
+        # The two lists are ONE window: written together by every path and
+        # zipped strictly by `_hold_window`. `_trim_pending` is the only
+        # writer of the trim and carries the length guard, so a one-sided
+        # write is REFUSED here rather than healed by truncation.
+        self._trim_pending(t)
         self.pending_times.append(t)
+        self.pending_midis.append(m)
         if attack_t is not None and self.pending_attack is None:
             self.pending_attack = attack_t
             self.pending_strength = strength
@@ -645,14 +634,38 @@ class LiveNoteSegmenter:
             # the real consonant's strength arrived one frame too late
             # (measured: note 3 of a full-consonant ta-ta read 0.0).
             self.pending_strength = strength
+
+    def _trim_pending(self, t: float) -> None:
+        """Keep the frames this window still owns, both lists by one index set.
+
+        The two lists are ONE window (see `_extend_pending`), and the guard
+        lives HERE because this is the rebuild: a one-sided write would
+        otherwise be healed by truncation — the keep is computed on the
+        times' indices, so it would silently drop the tail of the longer
+        list and hand the confirmation test a window cut to the shorter one,
+        which still clears the three-frame floor.
+
+        Only frames inside the CURRENT confirm window are kept. A pending
+        that started on a late-dated onset is still full of the PREVIOUS
+        note's plateau frames — measured: the hand-over attack closed the
+        note 20 ms before its pitch left the band, so 3 frames of the old
+        plateau entered the window and the spread test read the whole
+        window as held from t0, confirming a start BEFORE the new pitch
+        began. This trim is what makes `_hold_window`'s span test honest:
+        the window fills with frames sung since the onset.
+        """
+        if len(self.pending_times) != len(self.pending_midis):
+            raise ValueError(
+                f"pending window desynced: {len(self.pending_times)} times, "
+                f"{len(self.pending_midis)} midis"
+            )
         keep = [
             i
             for i, tt in enumerate(self.pending_times)
             if t - tt <= MEMORY_S and tt >= t - self.confirm_s
         ]
-        if len(keep) < len(self.pending_times):
-            self.pending_midis = [self.pending_midis[i] for i in keep]
-            self.pending_times = [self.pending_times[i] for i in keep]
+        self.pending_times = [self.pending_times[i] for i in keep]
+        self.pending_midis = [self.pending_midis[i] for i in keep]
 
     def _hold_window(self, t: float) -> list[tuple[float, float]] | None:
         """The last `confirm_s` of frames when the pitch held there, else None.
@@ -669,9 +682,12 @@ class LiveNoteSegmenter:
         are not cleaned — two frames of a ladder can sit within `HOLD_ST` by
         accident.
         """
+        # the two lists are written in lockstep (push, keep, reset), so a
+        # strict zip turns a future desync into a raise instead of dropping
+        # the tail of the longer one
         window = [
             (tt, mm)
-            for tt, mm in zip(self.pending_times, self.pending_midis, strict=False)
+            for tt, mm in zip(self.pending_times, self.pending_midis, strict=True)
             if t - tt <= self.confirm_s
         ]
         if len(window) < 3:

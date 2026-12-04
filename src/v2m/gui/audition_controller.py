@@ -13,9 +13,11 @@ The controller is Qt-free and page-free on purpose: no timer, no widget,
 no take or result reference crosses this seam — callers pass prepared
 clip buffers and an opaque identity, and the injected playback adapter
 (the production adapter is `core.playback.PlaybackSession`) stays the
-only thing that touches audio. The window keeps its 33 ms observer and
-reads `PlaybackSession.playing`; when the adapter reports idle, the
-window calls `note_clip_completed()` and applies the returned facts.
+only thing that touches audio. The window keeps its 33 ms observer
+and asks for the whole tick (`observe()`): a playing take carries only its
+position, an idle one carries the transition and the decision to keep
+watching as ONE fact, because the transition may START the drag's second
+clip.
 """
 
 from __future__ import annotations
@@ -61,16 +63,49 @@ class AuditionTransition:
     active_kind: str | None
 
 
+@dataclass(frozen=True)
+class AuditionTick:
+    """What one observed stop leaves: the transition, and whether to watch.
+
+    `keep_observing` is derived HERE, from the transition the controller
+    just produced, because that transition may have started a second clip.
+    A caller that re-read the adapter afterwards would race the clip it
+    just started (a sounding sequence would look stopped).
+    """
+
+    keep_observing: bool
+    transition: AuditionTransition
+
+
+@dataclass(frozen=True)
+class PlaybackTick:
+    """What the window's 33 ms observer paints or applies for ONE tick.
+
+    A playing take only moves the playhead: `position` is set, there is no
+    transition to apply. When the adapter has gone idle, `position` is None
+    and the audition facts travel together: the transition to apply and
+    whether the timer keeps watching. Asking for the whole tick keeps the
+    playing/stopped branch out of the window — the adapter's own state is
+    read in ONE place, and the branch is assertable without an event loop.
+    """
+
+    position: float | None
+    duration: float
+    transition: AuditionTransition | None
+    keep_observing: bool
+
+
 class AuditionController:
     """Owns the single active short audition and its sequence, Qt-free.
 
     The playback adapter's surface is exactly what the controller needs:
     `set_sources(piano=...)` to stage a clip, `play(mode) -> bool` to
-    start it (False = failed to start), `stop()` to silence. Completion
-    is OBSERVED by the window's timer (the adapter reports not-playing)
-    and REPORTED here through `note_clip_completed()`; the controller
-    advances a sequence exactly once per observed completion and clears
-    its state on the final one.
+    start it (False = failed to start), `stop()` to silence, and the
+    clock it reports (`playing`, `position()`, `duration`). Completion is
+    OBSERVED by the window's timer, which asks for the whole tick through
+    `observe()`; the controller reads the adapter there, advances a
+    sequence exactly once per observed completion and clears its state on
+    the final one.
     """
 
     def __init__(self, playback) -> None:
@@ -128,12 +163,6 @@ class AuditionController:
             active=self._identity,
             active_kind=self._kind,
         )
-        return AuditionTransition(
-            previous=previous,
-            previous_kind=previous_kind,
-            active=self._identity,
-            active_kind=self._kind,
-        )
 
     def note_clip_completed(self) -> AuditionTransition:
         """One observed clip completion: advance a sequence, or end.
@@ -156,6 +185,43 @@ class AuditionController:
                     active_kind=self._kind,
                 )
         return self._end_spent(self._identity, self._kind)
+
+    def observe(self) -> PlaybackTick:
+        """One observer tick: the playhead to paint, or the stop to judge.
+
+        The adapter is already held here, so the tick's whole reading lives
+        here too: a playing take only moves the playhead, an idle one means
+        the clip ended. The transition and the keep-observing decision come
+        from `observe_stopped()`, because the transition may have STARTED
+        the drag's second clip.
+        """
+        if self._playback.playing:
+            return PlaybackTick(
+                position=self._playback.position(),
+                duration=self._playback.duration,
+                transition=None,
+                keep_observing=False,
+            )
+        tick = self.observe_stopped()
+        return PlaybackTick(
+            position=None,
+            duration=self._playback.duration,
+            transition=tick.transition,
+            keep_observing=tick.keep_observing,
+        )
+
+    def observe_stopped(self) -> AuditionTick:
+        """One observed stop: the transition AND the observer decision.
+
+        The transition can START the drag's second clip through the adapter,
+        so the answer travels with it: the caller never re-reads the adapter
+        to decide whether its 33 ms timer should keep running.
+        """
+        transition = self.note_clip_completed()
+        return AuditionTick(
+            keep_observing=transition.active is not None,
+            transition=transition,
+        )
 
     def cancel(self) -> AuditionTransition:
         """Explicit stop/navigation/new take: silence, state cleared."""

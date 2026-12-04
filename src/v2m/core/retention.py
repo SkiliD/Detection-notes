@@ -10,6 +10,8 @@ rewrites nothing the trend depends on.
 
 from __future__ import annotations
 
+import os
+import shutil
 from pathlib import Path
 
 from .takes import EVIDENCE_SUFFIX, parse_take_name
@@ -22,8 +24,40 @@ from .takes import EVIDENCE_SUFFIX, parse_take_name
 RETENTION_MAX_MB = 800
 
 
-def _dir_size_bytes(path: Path) -> int:
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+def _bytes_by_take(root: Path, take_dirs: list[Path]) -> tuple[int, dict[str, int]]:
+    """One pass under `root`: bytes OUTSIDE the take folders, and bytes per take.
+
+    One `scandir` walk with one `stat` per entry (`rglob` + `is_file` + `stat`
+    cost two). The trim used to re-measure the whole root after EVERY deletion
+    — O(k·N) directory scans for k removed takes — and threw the sizes she had
+    just walked away. Unreadable entries count as unknown, never as failure.
+    """
+    names = {d.name for d in take_dirs}
+    sizes: dict[str, int] = dict.fromkeys(names, 0)
+    other = 0
+    pending = [root]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as scanned:
+                batch = list(scanned)
+        except OSError:
+            continue  # read-only media: the bytes are unknown, the tool never fails
+        for entry in batch:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                size = entry.stat(follow_symlinks=False).st_size
+                top = Path(entry.path).relative_to(root).parts[0]
+            except OSError:
+                continue
+            if top in names:
+                sizes[top] += size
+            else:
+                other += size
+    return other, sizes
 
 
 def prune_observations(root: Path) -> int:
@@ -62,23 +96,31 @@ def prune_takes(root: Path, max_mb: int = RETENTION_MAX_MB) -> list[str]:
     """
     if max_mb is None or max_mb < 0:
         return []
+    # A fresh install has no take folder yet — `prises_live/` appears with the
+    # first export, and `v2m weekly` asks here before that: `iterdir()` on a
+    # missing folder raised FileNotFoundError, so the first recap a user runs
+    # died in a traceback instead of reporting that there is no data yet.
+    if not root.is_dir():
+        return []
     pruned: list[str] = []
     take_dirs = sorted(
         (d for d in root.iterdir() if d.is_dir() and parse_take_name(d.name)),
         key=lambda d: d.name,
     )
     budget = max_mb * 1024 * 1024
-    i = 0  # oldest first (the timestamp name sorts chronologically)
-    while _dir_size_bytes(root) > budget and i < len(take_dirs):
-        victim = take_dirs[i]
+    other, sizes = _bytes_by_take(root, take_dirs)
+    total = other + sum(sizes.values())
+    for victim in take_dirs:  # oldest first (the timestamp name sorts chronologically)
+        if total <= budget:
+            break
         try:
-            import shutil
-
             shutil.rmtree(victim)
-            pruned.append(victim.name)
         except OSError:
-            pass
-        i += 1
+            # locked or unreadable: its bytes stay counted and the next oldest
+            # is tried — a trim never costs the take that triggered it
+            continue
+        total -= sizes[victim.name]
+        pruned.append(victim.name)
     if pruned:
         # whole folders were removed: rmtree already took their caches —
         # the sweep only catches orphans a HAND deletion left behind

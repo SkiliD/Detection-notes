@@ -1,7 +1,5 @@
 """Tests estimate_bpm_live: approximate BPM while recording."""
 
-import numpy as np
-
 from v2m.core.notes import Note
 from v2m.core.tempo import estimate_bpm_live
 

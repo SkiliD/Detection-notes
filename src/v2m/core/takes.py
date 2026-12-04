@@ -7,11 +7,12 @@ of re-encoding it. The directory layout lives here too: one folder for every
 live export, one sub-folder per take.
 
 This module also owns the artifact CONTRACT: which files a take owns
-(`ARTIFACTS`), how each path is spelled (`stem_path`, `sidecar_path`,
-`evidence_path`), and how the live/final audit sidecar is read
-(`read_sidecar`). Every consumer that needs a take artifact path — the GUI announcer, replay
-script, drift watch, coherence reader and reinterpret tool — asks here. A
-single path contract keeps the sidecar and its take stem consistent.
+(`ARTIFACTS`), how each path is spelled (`stem_path`, `report_path`,
+`sidecar_path`, `evidence_path`), and how the live/final audit sidecar and the
+exported report are read (`read_sidecar`, `read_report`). Every consumer that
+needs a take artifact path — the GUI announcer, replay script, drift watch,
+coherence reader and reinterpret tool — asks here. A single path contract keeps
+the sidecar and its take stem consistent.
 
 This module is a LEAF on purpose (stdlib only). The readers of a take's
 name — the GUI, the CLI live session, `report` and the offline tools —
@@ -104,9 +105,50 @@ def live_export_dir(stem: str | Path) -> Path:
     return LIVE_TAKES_DIR / Path(stem).name
 
 
+def export_stem_prefix(source: str, chosen: str | Path) -> Path:
+    """The artifact prefix for one export: a take's folder or a file's stem.
+
+    A live take names its folder ONCE — the controller mints it at the first
+    export and every later re-export reuses it — so `chosen` is the
+    controller's stem for a live source and the source path for a file.
+    `source` itself must stay "live": the signal cache and the voice button
+    test for that exact value.
+    """
+    src = Path(chosen)
+    stem = src.with_suffix("") if src.suffix else src
+    if source == "live":
+        stem = live_export_dir(stem) / stem.name
+    return stem
+
+
 def stem_path(stem: str | Path, suffix: str) -> Path:
     """A take's `<stem><suffix>` artifact path (one spelling for every writer)."""
     return Path(f"{stem}{suffix}")
+
+
+def report_path(stem: str | Path) -> Path:
+    """The take's exported report, from the artifacts' common prefix.
+
+    `<stem>.json`: the artifact the export writes and every reader opens —
+    the coherence trend's block, the WAV-vs-JSON cross-check, the phrase
+    comparison, a reinterpretation's diff. The caller's prefix answers as
+    given (folder included), so the report sits where its take does.
+    """
+    return stem_path(stem, ".json")
+
+
+def read_report(path: str | Path) -> dict | None:
+    """A take's exported report FILE (see `report_path`), or None.
+
+    The ONE reader of a report (the twin of `read_sidecar`): a missing,
+    corrupt or non-dict file means "this take is unreadable", not an
+    exception — every comparison goes on without it.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def take_dir_stem(take_dir: Path) -> str | None:

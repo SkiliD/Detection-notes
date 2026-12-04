@@ -22,6 +22,7 @@ from v2m.core.compare import (
     LIVE_DATING_LEAD_S,
     breakdown,
     classify,
+    explain,
     invalidate,
     match,
     match_window,
@@ -126,7 +127,7 @@ def test_a_merge_shows_as_its_moved_parts():
 
 def test_absorbed_counts_final_notes_without_a_live_counterpart():
     """A glissando the offline reads as one extra note: the breakdown
-    publishes it (the live honestly confirms its plateau)."""
+    publishes it (the live view confirms its plateau)."""
     live = [FakeNote(0.0, 0.5, 60)]
     final = [FakeNote(0.0, 0.5, 60), FakeNote(0.7, 1.2, 67)]
     b = breakdown(live, final, FakeGrid())
@@ -222,3 +223,59 @@ def test_write_sidecar_is_best_effort():
     assert write_sidecar("/nonexistent-dir-xyz/take", {}) is None
     # an unwritable folder: the artifacts are already on disk either way
     assert write_sidecar("/nonexistent-dir-xyz/take", {"live": 1}) is None
+
+
+# --- the block as sentences (was test_explain.py) --------------------------
+
+def _block(**overrides) -> dict:
+    base = {
+        "live": 37,
+        "final": 31,
+        "contours": 18,
+        "off1": 11,
+        "moved": 6,
+        "absorbed": 1,
+        "rate": 0.486,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_an_empty_or_missing_block_explains_nothing():
+    assert explain({}) == []
+    assert explain({"live": 0, "final": 0}) == []
+
+
+def test_empty_final_is_explicitly_not_comparable():
+    lines = explain(_block(final=0, contours=0, off1=0, moved=0, absorbed=0, rate=0.0))
+    assert any("non comparable" in line for line in lines)
+    assert all("%" not in line for line in lines)
+
+
+def test_empty_live_is_not_an_agreement_verdict():
+    lines = explain(_block(live=0, final=3, rate=0.0))
+    assert any("non comparable" in line for line in lines)
+    assert all("%" not in line for line in lines)
+
+
+def test_one_sentence_per_present_cause_only():
+    lines = explain(_block())
+    assert len(lines) == 5  # head + off1 + moved + absorbed + more
+    assert "37" in lines[0] and "31" in lines[0]
+    assert "11" in lines[1]
+    assert "6" in lines[2]
+    assert "1" in lines[3]
+    # the more line carries the rate in percent
+    assert "49" in lines[4]  # 48.6 -> 49
+
+
+def test_an_absent_cause_never_gets_a_sentence():
+    lines = explain(_block(off1=0, moved=0, absorbed=0, contours=0, rate=0.0))
+    # head alone: the gap decomposes to nothing, the explainer stays honest
+    assert len(lines) == 1
+
+
+def test_the_off1_family_reads_as_a_rounding_not_a_mistake():
+    line = explain(_block(moved=0, absorbed=0))[1]
+    # the sentence names the recadre/rounding nature (fr or en per language)
+    assert ("arrondi" in line) or ("rounding" in line)

@@ -55,6 +55,8 @@ MANIFEST = REPO / "scripts" / "lots.toml"
 # finds it.
 PYTEST = shutil.which("pytest") or str(Path(sys.executable).with_name("pytest"))
 PYTEST_ARGS = ("-q", "-n", "0", "-rs")
+# A hung test is a red test, not a hung script: the subprocess gets a timeout.
+TEST_TIMEOUT_S = 900
 
 
 class LotError(ValueError):
@@ -156,26 +158,32 @@ def node_tally(output: str) -> str:
 def run_test(test: str, export: Path) -> tuple[bool, float, str]:
     """Run one test file in the export; report (green, seconds, its own tally)."""
     started = time.monotonic()
-    if test.endswith(".mjs"):
-        done = subprocess.run(
-            ["node", "--test", test],
-            cwd=export,
-            env=environment(export),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    else:
-        done = subprocess.run(
-            [PYTEST, test, *PYTEST_ARGS],
-            cwd=export,
-            env=environment(export),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+    try:
+        if test.endswith(".mjs"):
+            done = subprocess.run(
+                ["node", "--test", test],
+                cwd=export,
+                env=environment(export),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=TEST_TIMEOUT_S,
+            )
+        else:
+            done = subprocess.run(
+                [PYTEST, test, *PYTEST_ARGS],
+                cwd=export,
+                env=environment(export),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=TEST_TIMEOUT_S,
+            )
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - started
+        return False, elapsed, f"timeout after {TEST_TIMEOUT_S} s"
     elapsed = time.monotonic() - started
     output = f"{done.stdout}\n{done.stderr}"
     tally = node_tally(output) if test.endswith(".mjs") else last_line(output)

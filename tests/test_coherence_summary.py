@@ -110,7 +110,7 @@ def test_the_exported_coherence_csv_round_trips_through_the_aggregator(
     assert takes[0].checked == block["checked"]
     read = takes[0].suspects
     assert len(read) == len(block["suspects"])
-    for got, want in zip(read, block["suspects"], strict=False):
+    for got, want in zip(read, block["suspects"], strict=True):
         assert got["midi"] == want["midi"]
         assert got["inner_range_st"] == pytest.approx(want["inner_range_st"], abs=0.01)
         assert got["secondary_plateau_s"] == pytest.approx(want["secondary_plateau_s"], abs=0.01)

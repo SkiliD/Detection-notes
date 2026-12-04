@@ -16,7 +16,6 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import pytest
 
 # the same synthetic singer AND the same pumping helper as the live-GUI
 # harness: this test walks one step further (the exported pair), it does
@@ -24,18 +23,12 @@ import pytest
 from tests.test_live_gui import FakeMic, _pump_until
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def test_recorded_take_passes_verify_and_coherence(
     qapp, monkeypatch, tmp_path
 ):
     import sounddevice as sd
 
+    from v2m.core import takes
     from v2m.core.verify import verify_take
     from v2m.gui import main_window as mw
 
@@ -51,7 +44,7 @@ def test_recorded_take_passes_verify_and_coherence(
     from v2m.core import take_export as te
 
     monkeypatch.setattr(te, "export_result", fake_export)
-    monkeypatch.setattr(mw, "live_export_dir", lambda stem: tmp_path / Path(stem).name)
+    monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path)
 
     win = mw.MainWindow()
     try:
@@ -60,7 +53,10 @@ def test_recorded_take_passes_verify_and_coherence(
         # pump until the take has captured ~1.8 s (the FakeMic sings ~1.9 s)
         captured = _pump_until(
             qapp,
-            lambda: win.live_thread is not None and win.live_thread.elapsed() >= 1.8,
+            lambda: (
+                win.live_session.thread is not None
+                and win.live_session.thread.elapsed() >= 1.8
+            ),
             timeout=60,
         )
         assert captured, "le micro factice n'a rien livré"
@@ -68,12 +64,12 @@ def test_recorded_take_passes_verify_and_coherence(
         # the closed take's live notes survived the capture reference: the
         # diff mark compares what the singer WATCHED (they arrive queued,
         # after on_stop_live dropped the thread)
-        assert win._closed_live_notes, "les notes live n'ont pas survécu à l'arrêt"
+        assert win.live.closed_notes, "les notes live n'ont pas survécu à l'arrêt"
         # analysis stays in the results page until the user explicitly exports
         analyzed = _pump_until(qapp, lambda: win.result is not None, timeout=60)
         assert analyzed, "l'analyse finale n'est pas arrivée"
         assert "stem" not in written, "la prise a été exportée sans action explicite"
-        win._export_results()
+        win.export_results()
         assert "stem" in written, "l'export explicite n'a pas écrit la prise"
 
         stem = Path(written["stem"])

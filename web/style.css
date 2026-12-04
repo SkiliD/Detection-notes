@@ -1,9 +1,10 @@
 /* A take, set like a printed page: a night band for the title, cream paper for
    the reading, copper only where something is acted on.
 
-   The shell is FLAT — hairlines between sections, square corners, no card, no
-   shadow, no glow. A page about a voice is a sheet of paper; a stack of rounded
-   panels with soft lifts is what makes a tool look assembled rather than drawn.
+   The shell is FLAT — hairlines between sections, corners capped at 2 px, no
+   card, no shadow, no glow. A page about a voice is a sheet of paper; a stack
+   of rounded panels with soft lifts is what makes a tool look assembled rather
+   than drawn.
    Depth comes from one lit top edge on a control — the same bevel the desktop
    uses — and from the frame around the roll, which is the only surface that is
    an instrument.
@@ -70,7 +71,7 @@
   --plate-hover: #8f5626;
   --plate-ink: #fff8ec;
   --meter-track: #ece0c8;
-  --slider-from: #d9c7a6;
+  --slider-track: #dfcfae;
   --zebra: rgba(176, 107, 52, 0.035);
   --zebra-hover: rgba(176, 107, 52, 0.075);
   --playing-tint: rgba(176, 107, 52, 0.14);
@@ -138,7 +139,7 @@
   --plate-hover: #96582a;
   --plate-ink: #fff8ec;
   --meter-track: #243040;
-  --slider-from: #2b3646;
+  --slider-track: #1d2735;
   --zebra: rgba(217, 167, 108, 0.06);
   --zebra-hover: rgba(217, 167, 108, 0.11);
   --playing-tint: rgba(217, 167, 108, 0.14);
@@ -159,8 +160,6 @@
   --roll-outline: #0b111c;
   --roll-playhead: #e9c99b;
   --roll-playhead-glow: rgba(233, 201, 155, 0.45);
-  --serif: Georgia, "Iowan Old Style", "Times New Roman", serif;
-  --sans: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   color-scheme: dark;
 }
 
@@ -237,7 +236,7 @@ h1 {
 }
 
 /* The two pills — appearance and language — share one corner, so neither can
-   drift onto the title. Square, like everything else. */
+   drift onto the title. A 2 px corner, like every button. */
 .tools {
   position: absolute;
   top: 3px;
@@ -490,7 +489,8 @@ canvas.seekable {
   color: var(--copper);
 }
 
-/* The shortcut hints: a margin note beside the roll, never a legend block. */
+/* The shortcut hints: a margin note beside the roll, never a legend block.
+   `pretty` asks the browser to avoid ending the note on one word. */
 .hints {
   display: grid;
   gap: 2px;
@@ -499,6 +499,7 @@ canvas.seekable {
   border-left: 2px solid var(--hint-rule);
   color: var(--muted);
   font-size: 12.5px;
+  text-wrap: pretty;
 }
 
 .hints p {
@@ -550,23 +551,23 @@ canvas.seekable {
 .balance-row input[type="range"]::-webkit-slider-runnable-track {
   appearance: none;
   height: 6px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--slider-from), var(--copper));
-  box-shadow: inset 0 1px 2px rgba(72, 50, 24, 0.2);
+  border-radius: 2px;
+  background: var(--slider-track);
+  box-shadow: inset 0 0 0 1px var(--control-edge);
 }
 
 .balance-row input[type="range"]::-moz-range-track {
   height: 6px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--slider-from), var(--copper));
-  box-shadow: inset 0 1px 2px rgba(72, 50, 24, 0.2);
+  border-radius: 2px;
+  background: var(--slider-track);
+  box-shadow: inset 0 0 0 1px var(--control-edge);
 }
 
-/* The knob is solid copper on a tan-to-copper track, with a paper ring: the
-   thumb itself clears 3:1 against the light end of the track (3.25) and the
-   ring clears it against the copper end, so the slider stays identifiable
-   wherever it sits (WCAG 1.4.11 — a pale knob on a pale track reads as one
-   continuous bar). */
+/* The knob is solid copper on a flat tan track framed by a 1 px control-edge
+   line, with a paper ring: the thumb clears 3:1 against the track (3.14 light,
+   3.13 dark) and the ring clears 3:1 against the knob (4.28 light, 3.68 dark),
+   so the slider stays identifiable wherever it sits (WCAG 1.4.11 — a pale knob
+   on a pale track reads as one continuous bar). */
 .balance-row input[type="range"]::-webkit-slider-thumb {
   appearance: none;
   width: 18px;

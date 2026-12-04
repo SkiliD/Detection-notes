@@ -21,21 +21,6 @@ import {
 } from "./constants.js";
 import { rfftPower } from "./fft.js";
 
-// The tuning of this tracker is declared once, in the generated
-// `constants.js` (read from onsets.py); re-exported here for its readers.
-export {
-  DEEP_DIP_RATIO,
-  DEEP_DIP_WINDOW_S,
-  DIP_RATIO,
-  FLATNESS_TRIGGER,
-  MIN_GAP_S,
-  STREAM_ALPHA,
-  STREAM_ALPHA_DOWN,
-  STREAM_FLOOR,
-  STREAM_LEVEL,
-  SUBWINDOW_DIP,
-};
-
 // Page-local sizes: buffer lengths of this port, with no Python twin.
 export const MAX_RECENT = 256;
 export const SUBWINDOWS = 8;
@@ -56,8 +41,6 @@ export class AttackTracker {
     this.alphaDown = alphaDown;
     this.hfRatio = hfRatio;
     this.strength = 0;
-    this.peakRatio = 0;
-    this.maxSilentRatio = 0;
     this.recent = [];
     this.baselineRms = 0;
     this.floorRmsSeen = 0;
@@ -150,9 +133,6 @@ export class AttackTracker {
       this.lastT = t;
       this.recent.push(t);
       if (this.recent.length > MAX_RECENT) this.recent.splice(0, this.recent.length - MAX_RECENT);
-      const ratio = rms / Math.max(this.floorRmsSeen, 1e-9);
-      this.peakRatio = Math.max(this.peakRatio, ratio);
-      this.maxSilentRatio = Math.max(this.maxSilentRatio, ratio);
       // The accent is the level against the recent PEAK, not the re-armed
       // floor: every gap empties that floor, so a floor reference read every
       // mid-take attack as "risen from silence" (onsets.py measured it).
@@ -170,19 +150,5 @@ export class AttackTracker {
       this.baselineRms += this.alpha * (rms - this.baselineRms);
     }
     return attack;
-  }
-
-  reset() {
-    this.baselineRms = 0;
-    this.floorRmsSeen = 0;
-    this.peakRatio = 0;
-    this.maxSilentRatio = 0;
-    this.strength = 0;
-    this.hfFloor = this.hfRatio;
-    this.peakRms = 0;
-    this.recent = [];
-    this.lastT = -1e9;
-    this.primed = false;
-    this.lastDeepT = -1e9;
   }
 }

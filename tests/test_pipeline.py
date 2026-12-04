@@ -38,6 +38,32 @@ def test_analyze_signal_full():
     assert res.duration_s > 2.0
 
 
+def test_analysis_result_keeps_the_unsnapped_note_copy(monkeypatch):
+    """`raw_notes` is frozen before facts_from_notes mutates the labels.
+
+    The key snap and figure labeling run inside `facts_from_notes`; a result
+    that only carried the post-snap list would erase the segmentation the
+    truth score compares against. The copy is deliberately made before that
+    seam, so a later mutation of `notes` cannot rewrite the evidence.
+    """
+    from v2m.core import pipeline
+    from v2m.core.reading_facts import ReadingFacts
+
+    def mutate_labels(notes, *args, **kwargs):
+        notes[0].midi += 1
+        return ReadingFacts()
+
+    monkeypatch.setattr(pipeline, "facts_from_notes", mutate_labels)
+
+    res = pipeline.analyze_signal(_melody(), SR, source="synthetic")
+
+    assert res.raw_notes is not None
+    assert res.raw_notes is not res.notes
+    assert res.raw_notes[0] is not res.notes[0]
+    assert res.raw_notes[0].midi == 57
+    assert res.notes[0].midi == 58
+
+
 def test_export_uses_the_analysis_grid_without_changing_the_artifacts(tmp_path):
     """The exporter must honor the metric frame produced by the pipeline."""
     res = analyze_signal(_melody(), SR, source="synthetic")
@@ -48,7 +74,8 @@ def test_export_uses_the_analysis_grid_without_changing_the_artifacts(tmp_path):
     res.grid = type(res.grid)(res.grid.bpm, res.grid.meter)
     export_result(res, rebuilt)
     for suffix in (".json", ".mid", ".musicxml"):
-        assert (carried.with_suffix(suffix)).read_bytes() == (rebuilt.with_suffix(suffix)).read_bytes()
+        carried_bytes = carried.with_suffix(suffix).read_bytes()
+        assert carried_bytes == rebuilt.with_suffix(suffix).read_bytes()
 
 
 def test_export_result_one_interface(tmp_path):

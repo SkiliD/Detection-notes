@@ -47,7 +47,7 @@ def test_the_page_can_export_the_whole_take_as_one_archive():
     assert '"click", exportBundle' in app, "the bundle button is not wired"
     # A control that never enables is a dead button; the audio is required, so a
     # take with notes but no kept signal cannot offer an archive.
-    assert '$("bundle").disabled = notes.length === 0 || takeChunks.length === 0;' in app, (
+    assert '$("bundle").disabled = notes.length === 0 || !take.hasSignal;' in app, (
         "the bundle button is enabled without a take to put in it"
     )
 
@@ -121,7 +121,7 @@ def test_the_archive_compresses_when_the_browser_can_and_stores_when_it_cannot()
 def test_a_take_is_held_once_after_its_archive():
     """The export's concatenation is released, so the take is ONE copy.
 
-    `takeVoice()` builds a full copy of the blocks for a mix playback and for
+    `take.samples()` builds a full copy of the blocks for a mix playback and for
     the archive. Keeping it after an export made the page hold the take twice
     for the rest of the session (measured: +141 MB for a 69 MB signal, where a
     single copy was +72). The archive has copied what it packs, so the view goes
@@ -130,9 +130,9 @@ def test_a_take_is_held_once_after_its_archive():
     app = (WEB / "app.js").read_text(encoding="utf-8")
     body = app[app.index("async function exportBundle(") :]
     body = body[: body.index("\nasync function ")]
-    assert "takeVoice()" in body, "the archive no longer keeps the take's signal"
+    assert "take.samples()" in body, "the archive no longer keeps the take's signal"
     assert "finally {" in body, "the release is not on the exit path"
-    assert "takeVoiceCache = null;" in body[body.index("finally {") :], (
+    assert "take.releaseSamples();" in body[body.index("finally {") :], (
         "the archive's concatenation survives the export: the page holds the take twice"
     )
     # ... and the budget that MEASURES it still exists, still opt-in, still
@@ -218,9 +218,9 @@ def test_the_page_reads_a_sung_phrase_as_the_desktop_live_chain_does():
     # block size — the exporter as `PARITY_BLOCK`, the page as `FILE_BLOCK`. A
     # golden written at one size against a page reading another would compare
     # two FEEDS instead of two implementations of the same chain.
-    page = (WEB / "app.js").read_text(encoding="utf-8")
+    page = (WEB / "take.js").read_text(encoding="utf-8")
     declared = re.search(r"^const FILE_BLOCK = (\d+);$", page, re.M)
-    assert declared, "web/app.js no longer declares its file block"
+    assert declared, "web/take.js no longer declares its file block"
     assert int(declared.group(1)) == PARITY_BLOCK, (
         "the page reads a file in another block than the golden was written from"
     )

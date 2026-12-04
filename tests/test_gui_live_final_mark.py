@@ -13,20 +13,12 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import numpy as np
 from typing import Any, cast
 
-import pytest
+import numpy as np
 
 from v2m.core.liveseg import LiveNote
 from v2m.core.notes import Note
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 class _Seg:
@@ -51,10 +43,10 @@ def test_the_comparison_accents_only_the_moved_notes(qapp):
     win = mw.MainWindow()
     try:
         live = [LiveNote(0.0, 0.5, 69), LiveNote(0.6, 1.1, 71)]
-        win.live_thread = cast(Any, _Thread(live))
-        win._closed_live_notes = []
+        win.live_session.thread = cast(Any, _Thread(live))
+        win.live.closed_notes = []
         win.result = _res()
-        win._mark_live_final_diff()
+        win.live_session.mark_live_final_diff()
         roll = win.page_live.piano_live
         # the final reading is drawn WHOLE beside the captured one (2 bars),
         # and only the moved note (final 72 vs live 71) carries the accent
@@ -62,7 +54,7 @@ def test_the_comparison_accents_only_the_moved_notes(qapp):
         assert roll._compare_items[0].opts["pen"].style() == Qt.PenStyle.NoPen
         assert roll._compare_items[1].opts["pen"].style() == Qt.PenStyle.SolidLine
     finally:
-        win.live_thread = None
+        win.live_session.thread = None
         win.result = None
         win.close()
 

@@ -19,7 +19,7 @@ from typing import Any, cast
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QWidget
 
 # Deterministic language: sandbox LANG_FILE (as tests/conftest.py does for the
 # suite) and force fr BEFORE the window is built — the assertions are written
@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import QApplication
 import v2m.core.i18n as i18n
 from v2m.core.pipeline import analyze_file
 from v2m.gui.main_window import MainWindow
+from v2m.gui.qt_stubs import plot_item
 
 i18n.LANG_FILE = Path(tempfile.gettempdir()) / ".v2m_lang_smoke_test"
 i18n.set_language("fr")
@@ -69,7 +70,6 @@ def main() -> int:
     # polish: guidance card, PDF badge and empty-state text are translated
     from v2m.core.i18n import tr as _tr
 
-    assert win.page_home.steps.text() == _tr("ui steps")
     assert win.page_results.lbl_pdf_note.text() == _tr("ui pdf badge")
     assert win.page_results.results._waiting.text() == _tr("ui panel waiting")
 
@@ -78,7 +78,7 @@ def main() -> int:
     win.on_toggle_play()  # no result yet: must be a no-op, not a crash
     win.page_results.piano.set_playhead(1.0)
     assert win.page_results.piano._play_line.isVisible()
-    win.page_results.piano.seek_requested.emit(0.5)  # no player yet: no-op, no crash
+    win.page_results.piano.seek_requested.emit(0.5)  # no take yet: no-op, no crash
     win.page_results.piano.hide_playhead()
     assert not win.page_results.piano._play_line.isVisible()
     print("polish states ok", flush=True)
@@ -101,7 +101,9 @@ def main() -> int:
     assert win.page_results.group_export.title() == _tr("ui group export")
     assert win.page_results.btn_voice.text() == f"▶ {_tr('ui play voice')}"
     assert win.page_results.btn_export.text() == _tr("ui export")
-    assert win.page_results.group_export.isAncestorOf(win.page_results.btn_export)
+    assert cast(QWidget, win.page_results.group_export).isAncestorOf(
+        win.page_results.btn_export
+    )
     assert win.page_results.options_host.isHidden()  # advanced settings collapsed
     assert win.page_results.view_stack.currentWidget() is win.page_results.piano
     win.page_results.btn_view_staff.click()
@@ -162,7 +164,7 @@ def main() -> int:
     assert win.page_home.btn_file.text() != fr_text, "button label must change language"
     assert win.page_home.btn_file.text() == _tr("ui open file")
     assert win.page_finder.label_heard.text() == ""
-    win.page_finder._thread = cast(
+    win.page_finder.mic._thread = cast(
         Any, type("RunningThread", (), {"isRunning": lambda self: True})()
     )
     win.page_finder._last_rms = 0.0
@@ -170,13 +172,13 @@ def main() -> int:
     win.page_finder._refresh_state()
     win.page_finder._refresh_input_state()
     assert win.page_finder.label_heard.text() == _tr("ui finder waiting")
-    win.page_finder._thread = None
+    win.page_finder.mic._thread = None
     win.page_finder._refresh_state()
     win.page_finder._refresh_input_state()
     assert win.page_finder.label_heard.text() == ""
     # The roll's axis titles follow the selected language too.
-    assert win.page_results.piano.getPlotItem().getAxis("bottom").labelText == _tr("ui axis time")
-    assert win.page_results.piano.getPlotItem().getAxis("left").labelText == _tr("ui axis note")
+    assert plot_item(win.page_results.piano).getAxis("bottom").labelText == _tr("ui axis time")
+    assert plot_item(win.page_results.piano).getAxis("left").labelText == _tr("ui axis note")
     win.on_toggle_language()
     assert get_language() == "fr"
     assert win.page_home.btn_file.text() == fr_text

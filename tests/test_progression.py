@@ -37,7 +37,7 @@ def test_c_major_followed_by_f_and_g():
     assert "F" in labels
     assert "G" in labels
     # spans are measure-aligned and non-overlapping
-    for (m0a, m1a, _), (m0b, m1b, _) in zip(prog, prog[1:]):
+    for (_m0a, m1a, _), (m0b, _m1b, _) in zip(prog, prog[1:], strict=False):
         assert m1a == m0b
 
 

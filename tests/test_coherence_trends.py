@@ -28,13 +28,6 @@ from v2m.core import coherence as coh
 from v2m.core.i18n import set_language
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture(autouse=True)
 def _restore_language():
     """Tests that force a language give it back at the end: the suite's

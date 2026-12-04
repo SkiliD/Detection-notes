@@ -33,29 +33,7 @@ import {
   STAGE_MAX_S,
   WEAK_RATIO,
 } from "./constants.js";
-import { HOP_MS, MIN_PITCH_QUALITY, WINDOW_MS, YinBlock } from "./yin.js";
-
-// The port's values live in the generated `constants.js` — one declaration
-// read from liveseg.py and music.py, so a widening or a renamed note spelling
-// cannot survive on one side. Re-exported here because this module is where
-// their readers already look.
-export {
-  A4_HZ,
-  BREAKOUT_ST,
-  CLEAN_FRAMES,
-  HOLD_RAW_FRAMES,
-  HOLD_ST,
-  LIVE_DOUBT_PERIODICITY,
-  MEMORY_S,
-  MIN_GAP_HOLD_S,
-  NOTE_NAMES,
-  PIANO_MAX_MIDI,
-  PIANO_MIN_MIDI,
-  REARTIC_ST,
-  SPLIT_FRAMES,
-  STAGE_MAX_S,
-  WEAK_RATIO,
-};
+import { HOP_MS, WINDOW_MS, YinBlock } from "./yin.js";
 
 // Page-local sizes: they describe this port's buffers, not a decision
 // threshold, so they have no Python twin to follow.
@@ -442,11 +420,6 @@ export class LiveNoteSegmenter {
     const midi = pyRound(this.notePitch);
     if (!onPiano(midi)) return null;
     return { midi, hz: this.lastHz };
-  }
-
-  recentMidi() {
-    if (!this.recentMidis.length) return null;
-    return median(this.recentMidis.slice(-CLEAN_FRAMES));
   }
 
   /** Force-close the current note and merge fragments (see liveseg.flush). */

@@ -25,32 +25,38 @@ from ..core.grid import BeatGrid
 from ..core.i18n import tr, tr_figure, tr_key_label
 from ..core.music import sane_bpm
 from ..core.notation import STAFF_LINES, StaffLayout, layout_staff
+from .qt_stubs import widget_parent
 
-# The staff shares the plot's active application theme.
-BG = QColor("#111827")
-INK = QColor("#F4EFE6")  # noteheads, stems, barlines
-STAFF_INK = QColor("#B9C2CF")  # staff lines, clef, ledger lines
-SOFT_INK = QColor("#B9C2CF")  # header text, measure numbers
-REST_INK = QColor("#DCD6CA")  # rests: readable, but dimmer than notes
-BREATH_INK = QColor("#D9A76C")  # the heard-breath "B" annotation
-PREVIEW_INK = QColor("#F0C486")  # the note being sung (piano roll amber)
-CURSOR_INK = QColor("#D9A76C")
+# The staff shares the plot's active application theme: every ink that has a
+# palette token reads it through `widgets.theme_colors` in `set_theme`, so the
+# staff can never drift from the QSS. Only the two staff-only inks keep their
+# own values below. The import is deferred because `widgets` imports this
+# module while applying the theme.
+BG = INK = STAFF_INK = SOFT_INK = REST_INK = BREATH_INK = PREVIEW_INK = CURSOR_INK = QColor()
+
+# Rests sit dimmer than notes; the sung note is an amber glyph on paper too
+# (#9B6410 read 4.41:1 there, under the 4.5:1 the page holds every mark to).
+_REST_INK = {"dark": "#DCD6CA", "light": "#544B40"}
+_PREVIEW_INK = {"dark": "#F0C486", "light": "#96600C"}
 
 
 def set_theme(name: str) -> None:
     """Update the shared staff inks when the application theme changes."""
     global BG, INK, STAFF_INK, SOFT_INK, REST_INK, BREATH_INK, PREVIEW_INK, CURSOR_INK
-    light = name == "light"
-    BG = QColor("#F5F1E8" if light else "#111827")
-    INK = QColor("#241E17" if light else "#F4EFE6")
-    STAFF_INK = QColor("#544B40" if light else "#C9C2B3")
-    SOFT_INK = QColor("#544B40" if light else "#C9C2B3")
-    REST_INK = QColor("#544B40" if light else "#DCD6CA")
-    BREATH_INK = QColor("#8A5A24" if light else "#D9A76C")
-    # The sung note is a glyph on paper too: #9B6410 read 4.41:1 there, under
-    # the 4.5:1 the page holds every mark to.
-    PREVIEW_INK = QColor("#96600C" if light else "#F0C486")
-    CURSOR_INK = QColor("#8A5A24" if light else "#D9A76C")
+    from . import widgets
+
+    colors = widgets.theme_colors(name)
+    BG = QColor(colors["bg_app"])
+    INK = QColor(colors["text"])  # noteheads, stems, barlines
+    STAFF_INK = QColor(colors["text_dim"])  # staff lines, clef, ledger lines
+    SOFT_INK = QColor(colors["text_dim"])  # header text, measure numbers
+    REST_INK = QColor(_REST_INK[name])
+    BREATH_INK = QColor(colors["accent"])  # the heard-breath "B" annotation
+    PREVIEW_INK = QColor(_PREVIEW_INK[name])  # the note being sung (roll amber)
+    CURSOR_INK = QColor(colors["accent"])
+
+
+set_theme("dark")
 
 
 S = 9.0  # staff line spacing, px
@@ -69,8 +75,8 @@ HEADER_H = 26.0
 class StaffView(QWidget):
     """Monophonic treble staff. `live=True` scrolls instead of paginating."""
 
-    def __init__(self, parent=None, *, live: bool = False):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None, *, live: bool = False):
+        super().__init__(widget_parent(parent))
         self._live = live
         self._notes: list = []
         self._rests: list = []
@@ -201,7 +207,7 @@ class StaffView(QWidget):
         p.scale(self._k, self._k)  # everything below works in staff units
         if not layout.notes:
             p.setPen(SOFT_INK)
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, _EMPTY)
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "—")
             p.end()
             return
 
@@ -359,9 +365,6 @@ class StaffView(QWidget):
         p.drawLine(QPointF(x, staff_top - 1.3 * S), QPointF(x, staff_top + 5.3 * S))
 
 
-_EMPTY = "—"
-
-
 # ----------------------------------------------------------------------
 # Primitives
 # ----------------------------------------------------------------------
@@ -491,7 +494,10 @@ def _paint_note(p: QPainter, x: float, y: float, staff_top: float, note) -> None
     p.rotate(-20.0)
     w = (1.45 if written.type_ == "whole" else 1.18) * S
     p.setPen(QPen(color, max(1.2, S * 0.17)))
-    p.setBrush(Qt.BrushStyle.NoBrush if hollow else color)
+    if hollow:
+        p.setBrush(Qt.BrushStyle.NoBrush)
+    else:
+        p.setBrush(color)
     p.drawEllipse(QRectF(-w / 2.0, -0.48 * S, w, 0.96 * S))
     p.restore()
 

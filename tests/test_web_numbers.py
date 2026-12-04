@@ -70,7 +70,7 @@ MACHINE_NUMBERS = (
     ),
     (
         "app.js",
-        "Math.min(position, playheadDuration).toFixed(1)",
+        "Math.min(position, take.duration).toFixed(1)",
         "aria-valuenow: assistive tech parses a number, not prose",
     ),
     (
@@ -80,7 +80,7 @@ MACHINE_NUMBERS = (
     ),
     (
         "app.js",
-        '"aria-valuenow", (playhead ?? 0).toFixed(1)',
+        '"aria-valuenow", (take.playhead ?? 0).toFixed(1)',
         "aria-valuenow of the seek surface: a machine position",
     ),
     (

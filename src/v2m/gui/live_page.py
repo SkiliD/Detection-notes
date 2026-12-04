@@ -22,8 +22,8 @@ What lives here (was the window's live cluster):
 The state (buffers, clock, silence watch) lives on the take's
 `LiveRenderState` — swapped WHOLESALE by `on_start_live`, so a stale
 value from the previous take is structurally impossible. The page reads
-it through one injected getter; the window keeps the `win._live_*`
-faces over the same state.
+it through one injected getter; the window publishes the same state as
+`win.live`, and the cloud's plot item is the page's own.
 
 The mic is faked in tests at the `sounddevice.InputStream` level; the
 thread is injected as a zero-arg factory and the page never imports the
@@ -35,7 +35,6 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Callable
 
-import numpy as np
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -51,26 +50,25 @@ from PyQt6.QtWidgets import (
 
 from ..core.accuracy import AccuracyHistory
 from ..core.i18n import format_number, note_display_pair, tr
-from ..core.intonation_live import LiveIntonation
+from ..core.intonation import LiveIntonation
 from ..core.liveseg import LiveNote
 from ..core.music import on_piano
 from . import widgets
 from .clicks import ClickPlayer
 from .display_stabilizer import DisplayStabilizer
-from .finder_page import LevelMeter, level_bar_style
+from .keyboard import PianoView
+from .live_take_facts import LowLevelWatch, SilenceWatch, live_frame
+from .meters import AccuracyPlot, LevelMeter, LiveIndicator
+from .roll import PianoRoll
 from .staff import StaffView
 from .widgets import (
-    ACCENT,
-    HINT_CARD_STYLE,
     MISMATCH_COLOR,
-    AccuracyPlot,
-    LiveIndicator,
-    PianoRoll,
-    PianoView,
     action_button_style,
     cents_deviation,
     intonation_lines,
     page_scroll,
+    render_driver_effects,
+    render_note_audition,
     tuning_color,
 )
 
@@ -84,25 +82,8 @@ def clock(t: float) -> str:
 if TYPE_CHECKING:
     from PyQt6.QtWidgets import QMainWindow
 
-    from .main_window import LiveRenderState, LiveThread
-
-# silence longer than this during a capture is told to the singer (the
-# "am I being heard?" check): a phrase gap of a take's own character
-# sits well under it (~0.36 s on chant.wav, up to the 2 s rest case in
-# the truth corpus) — past 2 s the mic is mute, slipped or facing away
-LIVE_SILENCE_WARN_S = 2.0
-
-# a weak mic is named BEFORE the take starts: nothing above the gate yet
-# (the singer is settling) and the page says so after 3 s — with an
-# action, not a judgment. Measured: a level 3-7x under the usual one
-# degraded the PITCH labels, not the note count — a level the singer
-# must know about before wasting a take. More patient
-# than the during-take watch (3 s vs 2 s): settling before singing is
-# normal, silence DURING a take is not. One watch per phase: once one
-# block clears the gate the take has started and `watch_silence` owns
-# the rest; the state swaps wholesale with the take, so the next take
-# re-arms it.
-LIVE_LOW_LEVEL_WARN_S = 3.0
+    from .live_capture import LiveThread
+    from .live_take_facts import LiveRenderState
 
 
 class LivePage(QWidget):
@@ -112,7 +93,7 @@ class LivePage(QWidget):
         self,
         window: "QMainWindow",
         state_getter: Callable[[], "LiveRenderState"],
-        thread_getter: Callable[[], "LiveThread"],
+        thread_getter: Callable[[], "LiveThread | None"],
         on_stop: Callable[[], None],
         toggle_metronome: Callable[[bool], None],
         metronome_bpm_changed: Callable[[int], None],
@@ -151,6 +132,9 @@ class LivePage(QWidget):
         self._note_audition: tuple[int, int, int] | None = None
         self._comparison_notes: tuple[list, set[int]] | None = None
         self._comparison_visible = True
+        # the pitch cloud is DRAWN here: the item belongs to the page, the
+        # frames belong to the take's state (`push_pitch`)
+        self._pitch_curve = None
         # the accuracy history is the PAGE's domain state (it is the only
         # writer, note by note) — the window consumes it for the archive
         self.accuracy = AccuracyHistory()
@@ -176,11 +160,33 @@ class LivePage(QWidget):
     # widgets (moved from pages.build_live_page, unchanged layout)
     # ------------------------------------------------------------------
     def _build(self) -> None:
-        # the page's whole content sits in ONE vertical scroll surface: the
-        # roll and the staff still grow with the window, and a SHORT window
-        # scrolls to the settings and the piano instead of clipping them
+        """Assemble the page from named sections, in the order a take is read.
+
+        The page's whole content sits in ONE vertical scroll surface: the
+        roll and the staff still grow with the window, and a SHORT window
+        scrolls to the settings and the piano instead of clipping them. A
+        section owns one block of the screen: the ones that place widgets in
+        the page column receive it, and the disclosure's own widgets are
+        created first and placed by `_build_details`.
+        """
         content = QWidget()
         root = QVBoxLayout(content)
+        self._build_top_bar(root)
+        self._build_hint()
+        self._build_controls()
+        self._build_monitor(root)
+        self._build_feedback()
+        self._build_details(root)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll_area = page_scroll(content)
+        outer.addWidget(self.scroll_area)
+
+        self._apply_focus_order()
+
+    def _build_top_bar(self, root: QVBoxLayout) -> None:
+        """The stop/review actions, the status line and the capture facts."""
         top = QHBoxLayout()
         self.btn_stop_live = QPushButton("")
         self.btn_stop_live.setStyleSheet(action_button_style(primary=True))
@@ -221,14 +227,23 @@ class LivePage(QWidget):
         root.addWidget(self.label_driver_effects)
         root.addWidget(self.label_expected)
 
+    def _build_hint(self) -> None:
+        """The disclosure's hint card (read by retranslate on every switch)."""
         self.label_hint = QLabel("")
-        self.label_hint.setStyleSheet(HINT_CARD_STYLE)
+        # the tokens are read THROUGH the module: a `from .widgets import`
+        # copy keeps the palette it was imported with, so a saved light theme
+        # opened with this card still painted in the dark sheet (#0D1218)
+        self.label_hint.setStyleSheet(widgets.HINT_CARD_STYLE)
         self.label_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.label_hint.setWordWrap(True)  # one sentence per line, never a width floor
 
-        # The singer's primary view stays short: the current note, mic
-        # level, confirmed-note count and stop action remain visible. The
-        # score, tuning history and optional controls live in one disclosure.
+    def _build_controls(self) -> None:
+        """The take's optional controls and the disclosure toggle.
+
+        The singer's primary view stays short: the current note, mic level,
+        confirmed-note count and stop action remain visible. The score,
+        tuning history and optional controls live in one disclosure.
+        """
         self.box_controls = QGroupBox("")
         controls = QVBoxLayout(self.box_controls)
         metro = QHBoxLayout()
@@ -243,7 +258,7 @@ class LivePage(QWidget):
         self.label_bpm = QLabel("")
         metro.addWidget(self.label_bpm)
         self.label_beat = QLabel("")
-        self.label_beat.setStyleSheet(f"color: {ACCENT}; font-weight: bold;")
+        self.label_beat.setStyleSheet(f"color: {widgets.ACCENT}; font-weight: bold;")
         metro.addWidget(self.label_beat, stretch=1)
         metro.addStretch(1)
         controls.addLayout(metro)
@@ -262,10 +277,12 @@ class LivePage(QWidget):
         self.details_toggle.setCheckable(True)
         self.details_toggle.toggled.connect(self._set_details_expanded)
 
-        # The singing view: the note and mic verdict, then the roll that
-        # draws the take as it is sung. The roll is the scene, not a detail
-        # to unfold — a singer watching the melody build must not open a
-        # disclosure first.
+    def _build_monitor(self, root: QVBoxLayout) -> None:
+        """The singing view: the note and mic verdict, then the roll.
+
+        The roll is the scene, not a detail to unfold — a singer watching the
+        melody build must not open a disclosure first.
+        """
         self.box_monitor = QGroupBox("")
         mid = QHBoxLayout(self.box_monitor)
         self.live_indicator = LiveIndicator()
@@ -287,12 +304,18 @@ class LivePage(QWidget):
         # slices the take's audio at that note (the roll never holds it)
         self.piano_live.audition_requested.connect(self._audition_note_cb)
         self.live_indicator.set_theme()
-        self.live_indicator.label_note_count.setStyleSheet(f"font-size: 16pt; color: {ACCENT};")
+        # the page's smaller counter plate (the widget's own is 30 pt):
+        # `refresh_theme` reapplies it, or a switch would grow the count
+        self.live_indicator.label_note_count.setStyleSheet(
+            f"font-size: 16pt; color: {widgets.ACCENT};"
+        )
         self.live_indicator.label_input_state.setWordWrap(True)
         self.live_indicator.label_rms.setVisible(False)
         root.addWidget(self.box_monitor)
         root.addWidget(self.piano_live, stretch=1)
 
+    def _build_feedback(self) -> None:
+        """The two tuning views, the staff and the mirror keys the disclosure places."""
         # Both tuning views share a card: the latest notes and the whole-take
         # trend answer different questions, but belong to the same feedback.
         self.box_feedback = QGroupBox("")
@@ -309,6 +332,8 @@ class LivePage(QWidget):
         self.piano_live_keys = PianoView()
         self.clicks = ClickPlayer()
 
+    def _build_details(self, root: QVBoxLayout) -> None:
+        """The disclosure that packs the hint, controls, feedback and staff."""
         self.details_panel = QWidget()
         details = QVBoxLayout(self.details_panel)
         details.setContentsMargins(0, 0, 0, 0)
@@ -324,15 +349,12 @@ class LivePage(QWidget):
         root.addWidget(self.details_toggle)
         root.addWidget(self.details_panel, stretch=1)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        self.scroll = page_scroll(content)
-        outer.addWidget(self.scroll)
+    def _apply_focus_order(self) -> None:
+        """Keyboard traversal in task order: take, roll, settings, captured notes.
 
-        # Keyboard traversal in task order: control the take, watch the roll
-        # it builds, then the secondary settings and the captured notes. The
-        # mirror keyboard (`piano_live_keys`) is deliberately NOT a Tab stop:
-        # it only draws what is sounding and has no action of its own.
+        The mirror keyboard (`piano_live_keys`) is deliberately NOT a Tab
+        stop: it only draws what is sounding and has no action of its own.
+        """
         focus_order = (
             self.btn_stop_live,
             self.btn_review_back,
@@ -344,6 +366,8 @@ class LivePage(QWidget):
             self.btn_live_audition_stop,
         )
         self._focus_order = focus_order
+        # the chain pairs each stop with the NEXT one: one item shorter by
+        # construction, so a strict zip would raise on every page
         for first, second in zip(focus_order, focus_order[1:], strict=False):
             QWidget.setTabOrder(first, second)
 
@@ -357,6 +381,10 @@ class LivePage(QWidget):
         self.label_beat.setStyleSheet(f"color: {widgets.ACCENT}; font-weight: bold;")
         self.label_hint.setStyleSheet(widgets.HINT_CARD_STYLE)
         self.live_indicator.set_theme()
+        # the widget restores its own 30 pt counter; the page's plate is local
+        self.live_indicator.label_note_count.setStyleSheet(
+            f"font-size: 16pt; color: {widgets.ACCENT};"
+        )
         self.piano_live.setBackground(widgets.BG_APP)
         self.piano_live.set_notes(self.piano_live._last_notes, force=True)
         self.piano_live.set_live_preview(getattr(self.piano_live, "_live_preview", None))
@@ -364,10 +392,7 @@ class LivePage(QWidget):
         self.piano_live_keys.update()
         self.staff_live.update()
         self.accuracy_plot.update()
-        self.level_meter.setStyleSheet(level_bar_style())
-        self.level_meter._fill.setStyleSheet(
-            f"background: {widgets.NOTE_TEXT_COLOR}; border-radius: 3px;"
-        )
+        self.level_meter.refresh_theme()
 
     def retranslate(self) -> None:
         """The page's user-facing strings (the window's retranslate calls it)."""
@@ -441,22 +466,10 @@ class LivePage(QWidget):
         self._render_note_audition()
 
     def _render_note_audition(self) -> None:
-        """Render the current live-audition fact in the active language.
-
-        The stop action sits at its permanent place in the page's ONE
-        focus order; Qt skips it while hidden, so showing or hiding the
-        readout never relinks the chain.
-        """
-        current = self._note_audition
-        self.label_live_audition.setVisible(current is not None)
-        self.btn_live_audition_stop.setVisible(current is not None)
-        if current is not None:
-            index, midi, count = current
-            self.label_live_audition.setText(
-                tr("ui piano audition label").format(
-                    note=note_display_pair(midi), i=index + 1, n=count
-                )
-            )
+        """Render the current live-audition fact in the active language."""
+        render_note_audition(
+            self.label_live_audition, self.btn_live_audition_stop, self._note_audition
+        )
 
     # ------------------------------------------------------------------
     # lifecycle the window drives
@@ -478,10 +491,7 @@ class LivePage(QWidget):
         self._render_driver_effects()
 
     def _render_driver_effects(self) -> None:
-        self.label_driver_effects.setText(
-            tr("ui input device effects") if self._driver_effects else ""
-        )
-        self.label_driver_effects.setVisible(self._driver_effects)
+        render_driver_effects(self.label_driver_effects, self._driver_effects)
 
     def start_timer(self) -> None:
         self._timer.start()
@@ -494,7 +504,6 @@ class LivePage(QWidget):
         return self._timer.isActive()
 
     def set_replacement_mode(self, active: bool) -> None:
-        """Show the replacement-specific prompt and finish action."""
         self._replacement_mode = active
         self.retranslate()
 
@@ -509,7 +518,6 @@ class LivePage(QWidget):
         self._render_comparison()
 
     def _render_comparison(self) -> None:
-        """Render the cached final reading if it is enabled and available."""
         if self._comparison_visible and self._comparison_notes is not None:
             notes, moved = self._comparison_notes
             self.piano_live.set_comparison_notes(notes, moved=moved)
@@ -545,12 +553,19 @@ class LivePage(QWidget):
     # ------------------------------------------------------------------
     def begin_take_render(self, *, notation: bool) -> None:
         """A starting take: the roll locked pick-less, in notation mode,
-        the staff cleared — the window keeps the derived curve handle."""
+        the staff cleared, and a fresh pitch cloud this page draws."""
         self.details_toggle.setChecked(False)
         self.piano_live.set_selectable(False)  # a running take is never picked
         self.piano_live.begin_live()
         self.piano_live.set_notation_mode(notation)
         self.staff_live.clear()
+        # a new take starts from an empty cloud: drop the previous item, then
+        # create this take's (the page is its only owner)
+        if self._pitch_curve is not None:
+            self.piano_live.removeItem(self._pitch_curve)
+        self._pitch_curve = self.piano_live.plot(
+            [], [], pen=None, symbol="o", symbolSize=3, symbolBrush=(120, 200, 255, 180)
+        )
 
     def end_take_render(self) -> None:
         """The take is over: closed notes stay frozen, now pickable."""
@@ -592,11 +607,11 @@ class LivePage(QWidget):
         return self.spin_bpm.value()
 
     def record_audio_checked(self) -> bool:
-        """Whether the take should write its WAV (read at STOP, never live)."""
+        """Whether the take should write its WAV (read at START, never live)."""
         return self.chk_record_audio.isChecked()
 
     def begin_take(self) -> None:
-        """A new take: drop the previous pitch cloud and its curve."""
+        """A new take: drop the previous pitch cloud."""
         live = self._state()
         live.pitch_t = []
         live.pitch_m = []
@@ -604,7 +619,7 @@ class LivePage(QWidget):
         self._comparison_notes = None
         self._comparison_visible = True
         self.piano_live.clear_comparison()
-        self._set_input_state("ui mic waiting")
+        self.set_input_state("ui mic waiting")
         self.accuracy.reset()
         self.intonation.reset()
         self.refresh_intonation()
@@ -614,29 +629,25 @@ class LivePage(QWidget):
     # the 50 ms render tick (single owner of the live rendering)
     # ------------------------------------------------------------------
     def on_tick(self) -> None:
-        """Live follow (~20 fps): render the take, scroll, move the cursor."""
+        """Live follow (~20 fps): render the tick's facts, scroll, move the cursor."""
         thr = self._thread()
         if thr is None or thr.segmenter is None:
             return
         live = self._state()
+        frame = live_frame(thr.segmenter, live, thr.elapsed())
         piano_live = self.piano_live
-        staff_live = self.staff_live
-        t = live.t or thr.elapsed()
-        notes = thr.segmenter.notes
-        preview = thr.segmenter.active_note(t)
-        piano_live.set_notes(notes)
-        piano_live.set_live_preview(preview)
-        midis = [n.midi for n in notes[-64:]]
-        if preview is not None:
-            midis.append(preview.midi)
-        piano_live.set_live_pitch_range(midis)
-        piano_live.set_live_cursor(t)
-        staff_live.set_live(notes, preview, grid=live.grid)
-        self._refresh_expected(t)
+        piano_live.set_notes(frame.notes)
+        piano_live.set_live_preview(frame.preview)
+        piano_live.set_live_pitch_range(frame.midis)
+        piano_live.set_live_cursor(frame.t)
+        self.staff_live.set_live(frame.notes, frame.preview, grid=live.grid)
+        self._refresh_expected(frame.t)
         # the big counter answers "is it following me?" at a glance
-        self.live_indicator.set_note_count(len(notes))
+        self.live_indicator.set_note_count(frame.count)
         self.label_status.setText(
-            tr("ui live progress").format(t=clock(t), notes=len(notes), meter=live.grid.meter.label)
+            tr("ui live progress").format(
+                t=clock(frame.t), notes=frame.count, meter=live.grid.meter.label
+            )
         )
 
     def _refresh_expected(self, t: float) -> None:
@@ -657,27 +668,27 @@ class LivePage(QWidget):
         self.live_indicator.update_rms(rms)
         self.level_meter.set_level(rms)
         state = self._state()
-        if state.heard_once:
+        if state.low_watch.heard_once:
             if rms > self._gate_rms():
-                self._set_input_state("ui mic received")
-            elif state.silence_since is not None:
-                silent_for = t - state.silence_since
-                if silent_for >= LIVE_SILENCE_WARN_S:
-                    self._set_input_state("ui mic silence", s=int(silent_for))
+                self.set_input_state("ui mic received")
+            elif state.silence_watch.since is not None:
+                silent_for = t - state.silence_watch.since
+                if silent_for >= SilenceWatch.THRESHOLD_S:
+                    self.set_input_state("ui mic silence", s=int(silent_for))
             self.watch_silence(t, rms)  # the take has started: phrase gaps
         else:
             if rms > self._gate_rms():
-                self._set_input_state("ui mic received")
+                self.set_input_state("ui mic received")
             else:
-                low_since = state.low_since
+                low_since = state.low_watch.since
                 silent_for = t - low_since if low_since is not None else 0.0
-                if silent_for >= LIVE_LOW_LEVEL_WARN_S:
-                    self._set_input_state("ui mic low level", s=int(silent_for))
+                if silent_for >= LowLevelWatch.THRESHOLD_S:
+                    self.set_input_state("ui mic low level", s=int(silent_for))
                 else:
-                    self._set_input_state("ui mic waiting")
+                    self.set_input_state("ui mic waiting")
             self.watch_low_level(t, rms)  # pre-take: name a weak mic early
 
-    def _set_input_state(self, key: str, **values: object) -> None:
+    def set_input_state(self, key: str, **values: object) -> None:
         self._input_state_key = key
         self._input_state_values = values
         self.live_indicator.set_input_state(key, **values)
@@ -685,52 +696,28 @@ class LivePage(QWidget):
     def watch_low_level(self, t: float, rms: float) -> None:
         """Name a mute or weak mic BEFORE the take starts (3 s under the gate).
 
-        The take STARTS at its first block above the silence gate — before
-        that the singer is settling, and the during-take watch must not
-        speak (its wording judges a take that has not begun). Past 3 s of
-        nothing above the gate since the page opened, the status bar names
-        the mic so it can be checked BEFORE singing. The level meter
-        already shows the level per block; this is the escalation that
-        reads itself. A voiced block disarms it for the whole take (the
-        state swaps per take, so the next take re-arms it).
+        The threshold and the `heard_once` latch belong to `LowLevelWatch`
+        (Qt-free, tested without a page); this method only names the message.
+        A voiced block disarms the watch for the whole take, and the state
+        swap re-arms it for the next one.
         """
-        live = self._state()
-        if rms > self._gate_rms():
-            live.heard_once = True
-            live.low_since = None
+        notice = self._state().low_watch.observe(t, rms, self._gate_rms())
+        if notice is None:
             return
-        if live.low_since is None:
-            live.low_since = t
-            return
-        silent_for = t - live.low_since
-        if silent_for < LIVE_LOW_LEVEL_WARN_S:
-            return
-        self._silence_message(
-            tr("ui live low mic").format(s=int(silent_for)),
-        )
+        self._silence_message(tr("ui live low mic").format(s=notice.seconds))
 
     def watch_silence(self, t: float, rms: float) -> None:
         """Warn the singer when the capture hears NOTHING for over 2 s.
 
-        A voiced block resets the clock silently. Past the threshold the
-        status bar says WHEN the sound stopped and for HOW LONG — checked
-        at block rate (~46 ms), so the message stops growing with the
-        next block and the take itself is never touched (an advisory,
-        not a fault). State lives on LiveRenderState: one swap per take.
+        The threshold and the clock belong to `SilenceWatch` (Qt-free, tested
+        without a page): a voiced block resets it silently, and past the
+        threshold the status bar says WHEN the sound stopped and for HOW
+        LONG. An advisory, never a fault on the take.
         """
-        live = self._state()
-        if rms > self._gate_rms():
-            live.silence_since = None
+        notice = self._state().silence_watch.observe(t, rms, self._gate_rms())
+        if notice is None:
             return
-        if live.silence_since is None:
-            live.silence_since = t
-            return
-        silent_for = t - live.silence_since
-        if silent_for < LIVE_SILENCE_WARN_S:
-            return
-        self._silence_message(
-            tr("ui live silence").format(s=int(silent_for)),
-        )
+        self._silence_message(tr("ui live silence").format(s=notice.seconds))
 
     def on_note(self, cur) -> None:
         """Render the recognition state published by the live engine."""
@@ -827,20 +814,15 @@ class LivePage(QWidget):
         self.label_intonation.setText(" · ".join(intonation_lines(self.intonation.summary())))
 
     def on_pitch(self, t: float, hz: float) -> None:
-        """The pitch cloud: buffers + the scrolling window's trim."""
+        """The pitch cloud: the state keeps the frames, the page paints them."""
         live = self._state()
-        if hz == hz and hz > 0:  # NaN check
-            live.pitch_t.append(t)
-            live.pitch_m.append(69 + 12 * np.log2(hz / 440.0))
-            # keep the pitch cloud inside the scrolling window
-            while live.pitch_t and t - live.pitch_t[0] > self.piano_live.LIVE_SPAN:
-                live.pitch_t.pop(0)
-                live.pitch_m.pop(0)
-            if live.curve is not None:
-                live.curve.setData(live.pitch_t, live.pitch_m)
+        if not live.push_pitch(t, hz, self.piano_live.LIVE_SPAN):
+            return
+        if self._pitch_curve is not None:
+            self._pitch_curve.setData(live.pitch_t, live.pitch_m)
 
     def on_failed(self, msg: str) -> None:
         self._timer.stop()
-        self._set_input_state("ui mic waiting")
+        self.set_input_state("ui mic waiting")
         self.label_status.setText(tr("ui mic preparing"))
         self._error_message(msg)  # the window's persistent error surface

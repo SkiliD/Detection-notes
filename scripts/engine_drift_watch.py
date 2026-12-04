@@ -23,7 +23,6 @@ output).
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -31,8 +30,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from v2m.core.replay import engine_fingerprint, replay_take  # noqa: E402
-from v2m.core.takes import read_sidecar as read_sidecar  # noqa: E402
 from v2m.core.takes import LIVE_TAKES_DIR  # noqa: E402
+from v2m.core.takes import read_sidecar as read_sidecar  # noqa: E402
 
 # A metric "moved" past this delta — the report's DRIFT verdict per take.
 # The ±1-semitone rounding family dominates the contour count; a one-note

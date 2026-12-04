@@ -1,6 +1,7 @@
 """Contract tests for the loopback companion (`v2m serve`).
 
-The contract is what the page codes against, so it is exercised over a REAL
+The contract is what a CLIENT codes against — a script today, since the shipped
+page has no companion client — so it is exercised over a REAL
 loopback socket on port 0 rather than by calling the handler's methods: the
 status codes, the CORS headers and the preflight are part of the promise, and a
 unit call would never prove them.
@@ -25,7 +26,9 @@ import base64
 import http.client
 import io
 import json
+import re
 import threading
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -36,6 +39,10 @@ from v2m import __version__, cli
 from v2m.core import companion
 
 PAGE_ORIGIN = "https://page.example"
+REPO = Path(__file__).resolve().parents[1]
+# What `v2m serve` answers; a shipped page naming one is the client the READMEs,
+# ADR 0042 and `companion.py`'s docstring all say does not exist.
+COMPANION_ROUTES = ("/health", "/analyze", "/render", "/compare")
 
 
 def _phrase_wav() -> bytes:
@@ -65,7 +72,12 @@ def wav_bytes() -> bytes:
 def server():
     """A real server on an OS-chosen port, torn down with the test."""
     running = companion.make_server(0, (PAGE_ORIGIN,))
-    thread = threading.Thread(target=running.serve_forever, daemon=True)
+    # `shutdown()` waits for one poll of the loop: the default 0.5 s made every
+    # test's teardown cost that much, so the whole file spent ~22 s of the suite
+    # budget stopping servers it had just answered with.
+    thread = threading.Thread(
+        target=running.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
     try:
         yield running
@@ -145,12 +157,40 @@ def test_a_client_with_no_origin_is_served(server):
     assert _call(server, "GET", "/health")[0] == 200
 
 
+def test_a_foreign_host_header_is_refused_even_with_a_loopback_origin(server):
+    """DNS-rebinding defense in depth: the Origin check can be claimed, Host cannot."""
+    status, _headers, body = _call(
+        server,
+        "GET",
+        "/health",
+        headers={"Host": "evil.example", "Origin": "http://localhost:8768"},
+    )
+    assert status == 403
+    assert body == {"error": "host"}
+    status, _headers, body = _call(
+        server, "POST", "/health", headers={"Host": "evil.example"}
+    )
+    assert status == 403
+    assert body == {"error": "host"}
+
+
+def test_a_loopback_host_header_is_served(server):
+    status, _headers, _body = _call(server, "GET", "/health", headers={"Host": "localhost:9999"})
+    assert status == 200
+    status, _headers, _body = _call(
+        server, "GET", "/health", headers={"Host": "[::1]:9999"}
+    )
+    assert status == 200
+
+
 def test_preflight_answers_the_methods_the_companion_has(server):
     status, headers, _body = _call(server, "OPTIONS", "/analyze", headers={"Origin": PAGE_ORIGIN})
     assert status == 204
     assert "POST" in headers["Access-Control-Allow-Methods"]
     assert "Content-Type" in headers["Access-Control-Allow-Headers"]
     assert headers["Access-Control-Allow-Origin"] == PAGE_ORIGIN
+    # the preflight is an answer too: a browser must not sniff its empty body
+    assert headers["X-Content-Type-Options"] == "nosniff"
 
 
 # --- /analyze: the export's schema, and nothing on disk ---------------------
@@ -504,3 +544,117 @@ def test_the_cli_exposes_the_companion_with_its_port_and_origins():
     default = cli.build_parser().parse_args(["serve"])
     assert default.port == companion.DEFAULT_PORT
     assert default.allow_origin == []
+
+
+# --- what a response must not leak, and what a failure must leave behind ------
+
+
+def test_a_response_carries_no_server_version_and_refuses_sniffing(server):
+    """`/health` already answers the version; a header must not, and JSON is never sniffed."""
+    status, headers, _ = _call(server, "GET", "/health")
+    assert status == 200
+    assert headers["Server"] == "v2m", f"the header names a build: {headers['Server']}"
+    assert __version__ not in headers["Server"]
+    assert headers["X-Content-Type-Options"] == "nosniff"
+
+    # an error answer is still a JSON answer: same two headers, no version
+    status, headers, _ = _call(server, "GET", "/nope")
+    assert status == 404
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert __version__ not in headers["Server"]
+
+
+# Per route: the worker it calls and the media type that gets the body past
+# the transport checks. The worker is replaced, so the body is never parsed.
+INTERNAL_FAILURES = (
+    ("/analyze", "analyze_upload", "audio/wav"),
+    ("/render", "render_upload", "application/json"),
+    ("/compare", "compare_export", "application/json"),
+)
+
+
+@pytest.mark.parametrize(("route", "worker", "media"), INTERNAL_FAILURES)
+def test_an_internal_failure_leaves_one_line_naming_the_route(
+    server, monkeypatch, capfd, route, worker, media
+):
+    """Every route answers `internal` AND leaves exactly one diagnosable line.
+
+    The body stays a code (the page translates, the desktop would translate its
+    own); the stderr line is what a bug report can quote. One line, naming the
+    route that failed: a line under another route's name sends the reader to
+    the wrong control.
+    """
+
+    def boom(_payload):
+        raise RuntimeError("engine exploded")
+
+    monkeypatch.setattr(companion, worker, boom)
+    status, _headers, answer = _call(
+        server,
+        "POST",
+        route,
+        body=b"{}",
+        headers={"Content-Type": media, "Origin": PAGE_ORIGIN},
+    )
+    assert status == 500
+    assert answer == {"error": "internal"}
+    logged = [
+        line for line in capfd.readouterr().err.splitlines() if line.startswith("v2m serve:")
+    ]
+    assert logged == [f"v2m serve: {route} failed: RuntimeError: engine exploded"]
+
+
+# --- the page ships no client: the promise both READMEs make ------------------
+
+
+def _page_files() -> list[Path]:
+    """Every file under `web/`: the page, its Node harness and its fixtures."""
+    return sorted(path for path in (REPO / "web").rglob("*") if path.is_file())
+
+
+# A client names a route inside a STRING: `"/health"`, `` `${base}/analyze` ``,
+# `"http://127.0.0.1:8765/render"`. Prose (`stop/render/start`) and identifiers
+# (`renderNotes`) never sit in a quoted URL, so they are not clients.
+_ROUTE_IN_STRING = re.compile(
+    r"""["'`][^"'`\n]*/(health|analyze|render|compare)(?![A-Za-z0-9_-])"""
+)
+
+
+def _companion_routes_named(text: str) -> list[str]:
+    """The companion routes a file names inside a string literal (`/health`…)."""
+    return sorted({f"/{route}" for route in _ROUTE_IN_STRING.findall(text)})
+
+
+def test_no_file_under_web_names_a_companion_route():
+    """A page that posts to `v2m serve` is the client neither README promises.
+
+    The prose (both READMEs, ADR 0042, `companion.py`'s docstring) cannot stop a
+    `fetch("/analyze")` from landing in `web/app.js`, so every file under `web/`
+    is read here instead: `v2m serve` stays a surface for scripts.
+    """
+    files = _page_files()
+    assert len(files) >= 10, f"the net read no page source: {files}"
+    offenders = []
+    for path in files:
+        routes = _companion_routes_named(path.read_text(encoding="utf-8"))
+        if routes:
+            offenders.append(f"{path.relative_to(REPO)}: {', '.join(routes)}")
+    assert not offenders, (
+        f"web/ names companion routes: {offenders} — `v2m serve` is a script "
+        "surface, not a page feature (README, ADR 0042)"
+    )
+
+
+def test_the_no_client_net_refuses_a_page_that_calls_the_companion():
+    """The detector's own bite: a quoted URL counts, a word or prose does not."""
+    text = (
+        "const base = `http://127.0.0.1:${port}`;\n"
+        "await fetch(`${base}/analyze?fast=1`);\n"
+        "fetch('/health');\n"
+        "fetch(`http://localhost:8765/render`);\n"
+        "fetch(`http://localhost:8765/compare`)"
+    )
+    assert _companion_routes_named(text) == sorted(COMPANION_ROUTES)
+    assert _companion_routes_named(
+        "renderNotes(); compareNotes(); // second stop/render/start\n"
+    ) == []

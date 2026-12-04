@@ -86,7 +86,5 @@ export function autocorrelation(x) {
   // and symmetric here, so the real part scaled by 1/N is the correlation
   const out = new Float64Array(width);
   for (let tau = 0; tau < width; tau++) out[tau] = re[tau] / size;
-  // re is already the inverse-transform real part times `size`, because the
-  // second forward pass conjugates the phase: divide once, above.
   return out;
 }

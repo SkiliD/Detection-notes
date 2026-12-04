@@ -26,10 +26,6 @@ import {
 } from "./constants.js";
 import { fft } from "./fft.js";
 
-// The damper and the brightness curve are the desktop piano's own numbers
-// (playback.py), declared once in the generated `constants.js`.
-export { BRIGHT_EXPO, DARK_EXPO, HELD_MIN_S, PEDAL_TAIL_FACTOR, PEDAL_TAIL_MAX_S };
-
 const PARTIALS = 6;
 const ROOM_S = 0.12;
 const ROOM_DECAY_S = 0.035;

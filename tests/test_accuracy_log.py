@@ -9,7 +9,7 @@ from v2m.core.accuracy import load_log, record_take
 
 
 class _Hist:
-    """Duck-typed stand-in for gui AccuracyHistory."""
+    """Duck-typed stand-in for the core AccuracyHistory."""
 
     def __init__(self, means):
         self.means = means
@@ -28,7 +28,7 @@ def test_record_take_appends_and_rounds(tmp_path: Path):
         "midi": 60, "name": "C4", "name_fr": "Do4", "cents": 12.3,
     }
     # the second take lands AFTER the first (progress across sessions)
-    entry2 = record_take(_Hist({62: 5.0}), duration_s=1.0, path=p)
+    record_take(_Hist({62: 5.0}), duration_s=1.0, path=p)
     log = load_log(p)
     assert len(log) == 2
     assert log[1]["mean_cents"] == 5.0

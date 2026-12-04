@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 
 from tests import export_contract_checks as checks
-from v2m.core import audio_io
+from v2m.core import audio_io, takes
 from v2m.core import take_export as te
 from v2m.core.grid import BeatGrid
 from v2m.core.i18n import tr
@@ -39,16 +39,9 @@ from v2m.core.tempo import TempoResult
 @pytest.fixture(autouse=True)
 def _sandbox_export_directory(monkeypatch, tmp_path):
     """Keep GUI tests from reading or writing the user's export preference."""
-    from v2m.gui import main_window as mw
+    from v2m.gui import export_destination as ed
 
-    monkeypatch.setattr(mw, "EXPORT_DIRECTORY_FILE", tmp_path / "export-directory")
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ed, "EXPORT_DIRECTORY_FILE", tmp_path / "export-directory")
 
 
 def _result(source: str = "live", *, with_block: bool = False) -> AnalysisResult:
@@ -71,9 +64,8 @@ def _result(source: str = "live", *, with_block: bool = False) -> AnalysisResult
 
 def _isolate_window(win, monkeypatch, tmp_path) -> None:
     """Redirect the take folder and silence the post-export side effects."""
-    from v2m.gui import main_window as mw
 
-    monkeypatch.setattr(mw, "live_export_dir", lambda stem: tmp_path / Path(stem).name)
+    monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path)
     monkeypatch.setattr("v2m.core.retention.prune_takes", lambda _root: [])
     monkeypatch.setattr(win, "_refresh_exported_coherence", lambda: None)
     monkeypatch.setattr(win, "_pump_replay_queue", lambda: None)
@@ -85,6 +77,13 @@ def _announced(win) -> list[str]:
     prefix = tr("ui status exported").split("{files}")[0]
     assert message.startswith(prefix), message
     return [name.strip() for name in message[len(prefix):].split(",") if name.strip()]
+
+
+def _filter_label(suffix: str) -> str:
+    """The dialog's label for one suffix, built by the policy itself."""
+    from v2m.gui.export_destination import formats
+
+    return next(label for label, candidate in formats() if candidate == suffix)
 
 
 def _take_stem(tmp_path) -> Path:
@@ -106,10 +105,10 @@ def test_the_window_announces_exactly_the_files_on_disk(qapp, monkeypatch, tmp_p
     try:
         _isolate_window(win, monkeypatch, tmp_path)
         win.result = _result("live", with_block=True)
-        win._live_signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
-        win._live_record_audio = True
+        win.live.signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
+        win.live.record_audio = True
 
-        win._export_results()
+        win.export_results()
 
         checks.assert_announcement_matches_disk(_announced(win), _take_stem(tmp_path))
         assert win.error_banner.isHidden(), win.error_banner.text()
@@ -129,13 +128,13 @@ def test_the_save_as_button_writes_only_the_chosen_file(qapp, monkeypatch, tmp_p
         win.result = _result("source/chant.wav")
         monkeypatch.setattr(win, "_refresh_exported_coherence", lambda: None)
         monkeypatch.setattr(win, "_pump_replay_queue", lambda: None)
-        monkeypatch.setattr(
-            mw, "live_export_dir", lambda _stem: tmp_path / "unused-live-archive"
-        )
+        monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path / "unused-live-archive")
         monkeypatch.setattr(
             QFileDialog,
             "getSaveFileName",
-            staticmethod(lambda *_args, **_kwargs: (str(destination), "JSON report (*.json)")),
+            staticmethod(
+                lambda *_args, **_kwargs: (str(destination), _filter_label(".json"))
+            ),
         )
 
         win.on_export_again()
@@ -163,11 +162,9 @@ def test_live_save_as_keeps_its_archive_and_copies_the_selected_file(
     archive_dir = tmp_path / "archive"
     try:
         win.result = _result("live", with_block=True)
-        win._live_signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
-        win._live_record_audio = False
-        monkeypatch.setattr(
-            mw, "live_export_dir", lambda stem: archive_dir / Path(stem).name
-        )
+        win.live.signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
+        win.live.record_audio = False
+        monkeypatch.setattr(takes, "LIVE_TAKES_DIR", archive_dir)
         monkeypatch.setattr(win, "_refresh_exported_coherence", lambda: None)
         monkeypatch.setattr(win, "_pump_replay_queue", lambda: None)
         monkeypatch.setattr(
@@ -175,7 +172,7 @@ def test_live_save_as_keeps_its_archive_and_copies_the_selected_file(
             "getSaveFileName",
             staticmethod(
                 lambda *_args, **_kwargs: (
-                    str(destination), "MusicXML (*.musicxml)"
+                    str(destination), _filter_label(".musicxml")
                 )
             ),
         )
@@ -198,6 +195,7 @@ def test_save_as_remembers_the_last_folder_across_windows(qapp, monkeypatch, tmp
     """The dialog reopens at the selected folder and cancellation preserves it."""
     from PyQt6.QtWidgets import QFileDialog
 
+    from v2m.gui import export_destination as ed
     from v2m.gui import main_window as mw
 
     settings_path = tmp_path / "export-directory"
@@ -212,7 +210,7 @@ def test_save_as_remembers_the_last_folder_across_windows(qapp, monkeypatch, tmp
             return str(destination), "JSON report (*.json)"
         return "", ""
 
-    monkeypatch.setattr(mw, "EXPORT_DIRECTORY_FILE", settings_path)
+    monkeypatch.setattr(ed, "EXPORT_DIRECTORY_FILE", settings_path)
     monkeypatch.setattr(
         QFileDialog, "getSaveFileName", staticmethod(choose_once)
     )
@@ -220,7 +218,7 @@ def test_save_as_remembers_the_last_folder_across_windows(qapp, monkeypatch, tmp
     first_window = mw.MainWindow()
     try:
         picked = first_window._choose_export_destination(_result("source/chant.wav"))
-        assert picked == (destination, ".json")
+        assert picked == ed.ExportChoice(destination, ".json")
         assert settings_path.read_text(encoding="utf-8") == str(destination_dir)
     finally:
         first_window.close()
@@ -236,6 +234,15 @@ def test_save_as_remembers_the_last_folder_across_windows(qapp, monkeypatch, tmp
         second_window.close()
 
 
+def test_the_window_keeps_no_export_destination_policy():
+    """The policy has ONE owner: the window asks and renders, it never keeps
+    its own formats, preference I/O or suffix rule."""
+    from v2m.gui import main_window as mw
+
+    for name in ("_export_filters", "_last_export_directory", "_remember_export_directory"):
+        assert name not in vars(mw.MainWindow), name
+
+
 def test_the_window_does_not_export_when_save_as_is_cancelled(qapp, monkeypatch):
     """Cancel closes the dialog without writing or changing the result."""
     from PyQt6.QtWidgets import QFileDialog
@@ -249,7 +256,7 @@ def test_the_window_does_not_export_when_save_as_is_cancelled(qapp, monkeypatch)
         monkeypatch.setattr(
             QFileDialog, "getSaveFileName", staticmethod(lambda *_args, **_kwargs: ("", ""))
         )
-        monkeypatch.setattr(win, "_export_results", lambda *_args: pytest.fail("exported"))
+        monkeypatch.setattr(win, "export_results", lambda *_args: pytest.fail("exported"))
 
         win.on_export_again()
 
@@ -271,11 +278,11 @@ def test_the_window_writes_the_wav_before_the_artifacts_and_the_pdf(
     try:
         _isolate_window(win, monkeypatch, tmp_path)
         win.result = _result("live")
-        win._live_signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
-        win._live_record_audio = True
+        win.live.signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
+        win.live.record_audio = True
         win.page_results.chk_pdf.setChecked(True)
 
-        win._export_results()
+        win.export_results()
 
         assert order == ["wav", "artifacts", "pdf"]
         checks.assert_announcement_matches_disk(_announced(win), _take_stem(tmp_path))
@@ -297,11 +304,11 @@ def test_the_window_never_announces_a_failed_pdf(qapp, monkeypatch, tmp_path):
     try:
         _isolate_window(win, monkeypatch, tmp_path)
         win.result = _result("live")
-        win._live_signal = np.ones(audio_io.SR, dtype=np.float32)
-        win._live_record_audio = False
+        win.live.signal = np.ones(audio_io.SR, dtype=np.float32)
+        win.live.record_audio = False
         win.page_results.chk_pdf.setChecked(True)
 
-        win._export_results()
+        win.export_results()
 
         stem = _take_stem(tmp_path)
         announced = _announced(win)

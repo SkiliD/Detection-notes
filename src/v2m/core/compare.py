@@ -21,7 +21,7 @@ shared matching policy, its counts and the same breakdown block:
   `read_block` parses a persisted one into a `Breakdown` (the ONE tolerant
   parse), `invalidate` drops a stale block, `write_sidecar` archives it —
   construction, reading, invalidation and the file name have one place.
-  `explain` stays the i18n phrasing on top of `read_block`, and the wire
+  `explain` is the i18n phrasing built ON `read_block` and lives here too, and the wire
   shape is FROZEN: sidecars and reports of past takes keep reading.
 
 The match window is the take's grid sixteenth OR the live segmenter's
@@ -41,6 +41,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from .i18n import tr
 
 if TYPE_CHECKING:
     from v2m.core.liveseg import LiveNote
@@ -345,3 +347,46 @@ def write_sidecar(stem, block: dict) -> str | None:
         return str(path)
     except OSError:
         return None
+
+
+# --- the block as sentences (was core/explain.py) -------------------------
+
+EXPLAIN_NONE = "explain none"
+EXPLAIN_HEAD = "explain head"
+EXPLAIN_OFF1 = "explain off1"
+EXPLAIN_MOVED = "explain moved"
+EXPLAIN_ABSORBED = "explain absorbed"
+EXPLAIN_MORE = "explain more"
+
+
+def explain(block: dict) -> list[str]:
+    """The explanation lines for one `live_vs_final` block (empty = silence).
+
+    One sentence per cause, only when the cause exists in the block, each
+    ending with its number — the singer reads WHY the final picture moved,
+    not a judgment: the ±1 family is a rounding, not a mistake.
+    """
+    parsed = read_block(block)
+    if parsed is None or (not parsed.live and not parsed.final):
+        return []
+    lines = [tr(EXPLAIN_HEAD).format(live=parsed.live, final=parsed.final or 0)]
+    if parsed.final == 0:
+        lines.append(tr("explain empty final"))
+        return lines
+    if parsed.live == 0:
+        lines.append(tr("explain empty live"))
+        return lines
+    off1 = parsed.off1 or 0
+    moved = parsed.moved or 0
+    absorbed = parsed.absorbed or 0
+    if off1:
+        lines.append(tr(EXPLAIN_OFF1).format(n=off1))
+    if moved:
+        lines.append(tr(EXPLAIN_MOVED).format(n=moved))
+    if absorbed:
+        lines.append(tr(EXPLAIN_ABSORBED).format(n=absorbed))
+    contours = parsed.contours or 0
+    rate = parsed.rate
+    if len(lines) > 2 and contours and rate is not None:
+        lines.append(tr(EXPLAIN_MORE).format(n=contours, rate=rate * 100))
+    return lines

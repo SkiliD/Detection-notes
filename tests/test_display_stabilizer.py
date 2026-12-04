@@ -8,8 +8,6 @@ Segmentation is untouched (the corpus holds the cases exact).
 
 from __future__ import annotations
 
-import pytest
-
 from v2m.gui.display_stabilizer import DisplayStabilizer
 
 
@@ -37,7 +35,7 @@ def test_a_vibrato_riding_the_seam_keeps_one_name():
     # one name dominates: the window's centre decides, the excursion
     # never drags the display with it
     names = [st.feed(t, m) for t, m in _vibrato_around(64.5)]
-    switches = sum(1 for a, b in zip(names, names[1:]) if a != b)
+    switches = sum(1 for a, b in zip(names, names[1:], strict=False) if a != b)
     assert switches <= 1, f"flickering: {names}"
 
 

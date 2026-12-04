@@ -50,7 +50,12 @@ class FinderSession:
     display: int | None = None
     last_reading: float | None = None  # tick time of the last segmenter reading
 
-    def feed(self, cur_midi: int | None, confirmed_midi: int | None, t: float | None = None) -> int | None:
+    def feed(
+        self,
+        cur_midi: int | None,
+        confirmed_midi: int | None,
+        t: float | None = None,
+    ) -> int | None:
         """One tick: decide the display, keep the confirmed history."""
         # the big name answers from the IMMEDIATE reading (a confirming
         # note counts — hiding it read as "the mic is ignored")

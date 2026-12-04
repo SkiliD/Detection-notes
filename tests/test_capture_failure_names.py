@@ -22,13 +22,6 @@ from v2m.core import capture_failure
 from v2m.core.i18n import tr
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 class RefusingStream:
     """An opener that refuses the way PortAudio's do, and counts the attempts.
 
@@ -98,8 +91,8 @@ def test_a_capture_that_never_opens_shows_the_pages_sentence(qapp):
     win = MainWindow()
     stream = RefusingStream("Error opening InputStream: Device unavailable [PaErrorCode -9985]")
     thread = LiveThread(stream_factory=stream)
-    win.live_thread = thread
-    thread.failed.connect(lambda error, signal: win._live_thread_failed(error, signal))
+    win.live_session.thread = thread
+    thread.failed.connect(lambda error, signal: win.live_session.fail(error, signal))
     thread.run()  # inline: the refusal happens inside start()
 
     assert thread.failure_key == capture_failure.BUSY
@@ -114,7 +107,7 @@ def test_a_failure_after_the_stream_opened_keeps_its_own_text(qapp):
     from v2m.gui.main_window import MainWindow
 
     win = MainWindow()
-    win.live_thread = None  # no thread key: nothing says the microphone failed
-    win._live_thread_failed("capture too short to analyze (0.412 s)")
+    win.live_session.thread = None  # no thread key: nothing says the microphone failed
+    win.live_session.fail("capture too short to analyze (0.412 s)")
 
     assert win.error_banner.text().endswith("capture too short to analyze (0.412 s)")

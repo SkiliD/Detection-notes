@@ -1,9 +1,9 @@
 // The page's one job: feed the ported live chain with real audio and show
 // what it heard. The microphone and a dropped file go through the SAME
-// `LivePitchStream`, so a file is analysed exactly like a take — the web
+// live chain (`WebTake`), so a file is analysed exactly like a take — the web
 // page has no offline pipeline to fall back on (librosa/pYIN stay desktop).
 
-import { LivePitchStream, midiToName } from "./segmenter.js";
+import { midiToName } from "./segmenter.js";
 import { buildBundle } from "./bundle.js";
 import { writeMidi } from "./midi.js";
 import { BALANCE_DEFAULT, balanceGains, normalizeVoice, peakOf } from "./mix.js";
@@ -19,17 +19,14 @@ import {
 } from "./prefs.js";
 import { renderNotes } from "./piano.js";
 import { centsVerdict, formatCents } from "./cents.js";
-// audio_io.GATE_RMS, through the generated constants: below it a block is
-// silence for the level meter AND for the pitch.
-import { GATE_RMS } from "./constants.js";
 import { DEMO_SR, demoLoopsAfterSeek, demoRepeats, demoTake } from "./demo.js";
 import { summarizeIntonation } from "./intonation.js";
-import { noteIndexAt, playheadX, playingRowScroll, timeAtX } from "./playhead.js";
+import { playheadX, playingRowScroll, timeAtX } from "./playhead.js";
 import { formatClock, formatHz, formatNumber, intonationNumbers } from "./readout.js";
 import { spaceTogglesPlayback } from "./shortcuts.js";
+import { WebTake } from "./take.js";
 
 const BLOCK = 1024; // capture tap block (~21 ms at 48 kHz)
-const FILE_BLOCK = 2048;
 const VIEW_SECONDS = 10; // the live roll shows the last ten seconds
 
 const $ = (id) => document.getElementById(id);
@@ -79,9 +76,6 @@ registerProcessor("block-tap", BlockTap);
 
 let strings = { fr: {}, en: {} };
 let lang = "fr";
-let stream = null;
-let processed = 0;
-let lastT = 0;
 let context = null;
 let node = null;
 let media = null;
@@ -99,24 +93,10 @@ let voiceGainNode = null;
 let pianoGainNode = null;
 let limiter = null;
 let peaks = { voice: 0, piano: 0 };
-// The take's OWN signal, kept for the voice + piano comparison: the notes
-// say what should sound, only the recording says what the singer produced.
-let takeChunks = [];
-let takeLength = 0;
-let takeVoiceCache = null;
-// Where the take came from (microphone, dropped file, demo): the bundle records
-// it, because a comparison across takes starts by knowing what was compared.
-let takeSource = "microphone";
-// The playhead runs on the AUDIO clock, not the wall clock: the sound starts
-// when the context says it does, and a rAF-driven bar must sit on the note
-// being heard.
-let playhead = null;
-let playheadStartedAt = 0;
-let playheadDuration = 0;
-let playingIndex = -1; // the ONE answer both views read while it sounds
-let lastMode = "piano"; // the roll resumes the mode the singer last chose
+// The take's signal, analysis stream and playback facts have ONE owner:
+// `take` (web/take.js). This page keeps the DOM and the audio graph.
+const take = new WebTake();
 let balance = BALANCE_DEFAULT; // 0 = piano alone, 1 = voice alone
-let looping = false; // the demo repeats until its button (or any stop) ends it
 let theme = "light"; // "light" | "dark": the sheet the page is painted on
 let rollPalette = null; // the canvas colours, read from the sheet once per theme
 
@@ -149,6 +129,7 @@ function applyLanguage() {
   $("theme").textContent = t(THEME_LABELS[theme]);
   $("theme").title = t("theme_aria");
   document.documentElement.lang = lang;
+  document.title = t("page_title");
   rowsSignature = "";
   updateListenLabels();
   draw();
@@ -173,38 +154,6 @@ function toggleTheme() {
   }
 }
 
-function resetTake(rate, source = "microphone") {
-  stopListening();
-  takeSource = source;
-  stream = new LivePitchStream(rate, { gateRms: GATE_RMS });
-  processed = 0;
-  lastT = 0;
-  takeChunks = [];
-  takeLength = 0;
-  takeVoiceCache = null;
-  rowsSignature = "";
-  draw();
-}
-
-function rememberVoice(block) {
-  takeChunks.push(block);
-  takeLength += block.length;
-  takeVoiceCache = null;
-}
-
-function takeVoice() {
-  if (!takeChunks.length) return null;
-  if (!takeVoiceCache) {
-    takeVoiceCache = new Float32Array(takeLength);
-    let offset = 0;
-    for (const chunk of takeChunks) {
-      takeVoiceCache.set(chunk, offset);
-      offset += chunk.length;
-    }
-  }
-  return takeVoiceCache;
-}
-
 /**
  * The live readout, written only when a value CHANGES.
  *
@@ -222,13 +171,10 @@ function setReadout(name, hz) {
 }
 
 function onBlock(block) {
-  if (!stream) return;
-  lastT = (processed + block.length) / stream.sr;
-  const { level } = stream.feed(block, lastT);
-  processed += block.length;
-  rememberVoice(block);
+  if (!take.hasStream) return;
+  const { level } = take.capture(block);
   $("level").style.width = `${Math.min(100, (level / 0.08) * 100)}%`;
-  const reading = stream.seg.confirmed() ?? stream.seg.current();
+  const reading = take.reading();
   // An empty slot, not a dash: the readout is where a NOTE goes, and a 52 px
   // em dash reads as a stray rule on the page.
   setReadout(reading ? midiToName(reading.midi) : "", formatHz(reading?.hz, lang));
@@ -250,15 +196,15 @@ function draw() {
 }
 
 function viewRange() {
-  const notes = stream ? stream.seg.notes : [];
+  const notes = take.notes;
   const live = node !== null;
   if (live) {
-    const now = Math.max(VIEW_SECONDS, lastT);
+    const now = Math.max(VIEW_SECONDS, take.seconds);
     return [now - VIEW_SECONDS, now];
   }
-  const end = notes.length ? notes[notes.length - 1].end : lastT;
+  const end = notes.length ? notes[notes.length - 1].end : take.seconds;
   // the tail past the last note's end must stay visible while it sounds
-  const reach = playhead !== null ? Math.max(end, playhead) : end;
+  const reach = take.playhead !== null ? Math.max(end, take.playhead) : end;
   return [0, Math.max(4, reach + 0.5)];
 }
 
@@ -329,8 +275,8 @@ function drawRoll() {
   const colors = rollColors();
   painter.lineWidth = 1;
 
-  const notes = stream ? stream.seg.notes : [];
-  const active = stream ? stream.seg.activeNote(lastT) : null;
+  const notes = take.notes;
+  const active = take.activeNote(take.seconds);
   const [t0, t1] = viewRange();
   const span = Math.max(0.5, t1 - t0);
 
@@ -419,11 +365,11 @@ function drawRoll() {
     }
   };
   notes.forEach((n, index) => {
-    if (n.end >= t0 && n.start <= t1) bar(n, false, index === playingIndex);
+    if (n.end >= t0 && n.start <= t1) bar(n, false, index === take.playingIndex);
   });
   if (active) bar(active, true, false);
-  if (playhead !== null && playhead >= t0 && playhead <= t1) {
-    const px = playheadX(playhead, t0, t1, width);
+  if (take.playhead !== null && take.playhead >= t0 && take.playhead <= t1) {
+    const px = playheadX(take.playhead, t0, t1, width);
     painter.save();
     painter.shadowColor = colors.glow;
     painter.shadowBlur = 8;
@@ -447,14 +393,13 @@ function drawRoll() {
 
 function tickPlayhead() {
   if (listening === null || playbackContext === null) return;
-  playhead = Math.min(playheadDuration, playbackContext.currentTime - playheadStartedAt);
-  const notes = stream ? stream.seg.notes : [];
-  const index = noteIndexAt(notes, playhead);
+  const { seconds, index } = take.advance(playbackContext.currentTime);
+  const notes = take.notes;
   setReadout(index >= 0 ? midiToName(notes[index].midi) : "", "");
-  updateClock(playhead);
+  updateClock(seconds);
   setPlayingIndex(index);
   drawRoll();
-  if (playhead < playheadDuration) requestAnimationFrame(tickPlayhead);
+  if (seconds < take.duration) requestAnimationFrame(tickPlayhead);
 }
 
 /**
@@ -466,8 +411,8 @@ function tickPlayhead() {
  * reader is watching and would also reset the table's own sideways scroll.
  */
 function setPlayingIndex(index) {
-  if (index === playingIndex) return;
-  playingIndex = index;
+  if (index === take.playingIndex) return;
+  take.setPlayingIndex(index);
   paintPlayingRow();
   if (index < 0) return;
   const row = $("rows").querySelector(`tr[data-index="${index}"]`);
@@ -487,11 +432,9 @@ function setPlayingIndex(index) {
 
 function paintPlayingRow() {
   for (const row of $("rows").children) {
-    row.classList.toggle("playing", Number(row.dataset.index) === playingIndex);
+    row.classList.toggle("playing", Number(row.dataset.index) === take.playingIndex);
   }
 }
-
-const VERDICT_KEYS = { ok: "verdict_ok", near: "verdict_near", off: "verdict_off" };
 
 /** `{key}` substitution for the few sentences that carry numbers. */
 function fill(template, values) {
@@ -568,7 +511,7 @@ function renderLeanLine(id, labelKey, groups) {
 }
 
 function drawRows() {
-  const notes = stream ? stream.seg.notes : [];
+  const notes = take.notes;
   const signature = `${notes.length}:${notes.length ? notes[notes.length - 1].end.toFixed(3) : ""}:${lang}`;
   if (signature === rowsSignature) return;
   rowsSignature = signature;
@@ -602,7 +545,7 @@ function drawRows() {
         // The colour is the verdict; the word in the tooltip is the redundant
         // cue, so the scale is never carried by colour alone.
         cell.className = `cents-${verdict}`;
-        cell.title = t(VERDICT_KEYS[verdict]);
+        cell.title = t({ ok: "verdict_ok", near: "verdict_near", off: "verdict_off" }[verdict]);
       }
       row.append(cell);
     });
@@ -622,13 +565,13 @@ function drawRows() {
   $("notes-table").hidden = notes.length === 0;
   const capturing = node !== null;
   $("export").disabled = notes.length === 0;
-  $("bundle").disabled = notes.length === 0 || takeChunks.length === 0;
+  $("bundle").disabled = notes.length === 0 || !take.hasSignal;
   $("listen").disabled = notes.length === 0 || capturing;
-  $("voice").disabled = notes.length === 0 || capturing || takeChunks.length === 0;
-  $("balance").disabled = takeChunks.length === 0;
+  $("voice").disabled = notes.length === 0 || capturing || !take.hasSignal;
+  $("balance").disabled = !take.hasSignal;
   // A reset with no take would move a slider that does nothing: the two
   // controls share the "there is a voice to balance" condition.
-  $("balance-reset").disabled = takeChunks.length === 0;
+  $("balance-reset").disabled = !take.hasSignal;
   $("demo").disabled = capturing;
   $("guide-demo").disabled = capturing;
 }
@@ -773,7 +716,9 @@ async function startCapture() {
         channelCount: 1,
       },
     });
-    resetTake(context.sampleRate);
+    take.start(context.sampleRate);
+    rowsSignature = "";
+    draw();
     stage = "audio engine"; // wiring the open stream is the graph again
     const source = context.createMediaStreamSource(media);
     node = new AudioWorkletNode(context, "block-tap", {
@@ -806,7 +751,7 @@ async function stopCapture(failed = false) {
     await context.close();
     context = null;
   }
-  if (stream) stream.seg.flush(lastT);
+  take.flush();
   $("record").disabled = false;
   $("stop").disabled = true;
   if (!failed) setStatus("stopped");
@@ -815,34 +760,22 @@ async function stopCapture(failed = false) {
 }
 
 /**
- * The take's samples through the live chain, in the same blocks a capture
- * arrives in — one path for a dropped file and for the demo signal, so a file
- * is read exactly like a take and the demo like a file.
- */
-function feedTake(samples, rate) {
-  for (let offset = 0; offset < samples.length; offset += FILE_BLOCK) {
-    const block = samples.subarray(offset, Math.min(samples.length, offset + FILE_BLOCK));
-    lastT = (offset + block.length) / rate;
-    stream.feed(block, lastT);
-  }
-  stream.seg.flush(lastT);
-}
-
-/**
  * The sample take, so the listening path can be tried with no microphone at
- * all. The samples go through `feedTake` like any dropped file: the notes and
+ * all. The samples go through `take.load` like any dropped file: the notes and
  * their cents are the real chain's answer, never a written-out table.
  */
-async function loadDemo() {
+async function beginAnalysis() {
   stopListening();
   setStatus("analyzing");
   $("record").disabled = true;
   $("stop").disabled = true;
   await new Promise((resolve) => setTimeout(resolve, 0)); // let the status paint
-  const samples = demoTake();
-  resetTake(DEMO_SR, "demo");
-  rememberVoice(samples);
-  feedTake(samples, DEMO_SR);
+}
+
+async function loadDemo() {
+  await beginAnalysis();
+  take.load(demoTake(), DEMO_SR, "demo");
+  rowsSignature = "";
   setStatus("demo_ready");
   $("record").disabled = false;
   draw();
@@ -853,15 +786,15 @@ async function loadDemo() {
  * and again, until it is pressed once more. No microphone, no second button.
  */
 async function toggleDemo() {
-  if (looping) {
+  if (take.looping) {
     stopListening();
     setStatus("demo_stopped");
     return;
   }
   await loadDemo();
-  const notes = stream ? stream.seg.notes : [];
+  const notes = take.notes;
   if (!notes.length) return;
-  looping = true;
+  take.looping = true;
   updateDemoLabel();
   // Voice + piano: the loop exists to judge the balance by ear.
   startListening("mix");
@@ -879,7 +812,7 @@ async function toggleDemo() {
  */
 async function hearExample() {
   document.querySelector("details.guide").open = false;
-  if (looping) return; // already sounding: closing the sheet is the whole gesture
+  if (take.looping) return; // already sounding: closing the sheet is the whole gesture
   await toggleDemo();
 }
 
@@ -907,20 +840,13 @@ function listenForPrint() {
 }
 
 async function analyzeFile(file) {
-  stopListening();
-  setStatus("analyzing");
-  $("record").disabled = true;
-  $("stop").disabled = true;
-  await new Promise((resolve) => setTimeout(resolve, 0)); // let the status paint
+  await beginAnalysis();
   try {
     const decoder = new AudioContext();
     const buffer = await decoder.decodeAudioData(await file.arrayBuffer());
     await decoder.close();
-    resetTake(buffer.sampleRate, "file");
-    const samples = buffer.getChannelData(0);
-    // Own copy: the decoded buffer is disposable, this one is the take.
-    rememberVoice(new Float32Array(samples));
-    feedTake(samples, buffer.sampleRate);
+    take.load(buffer.getChannelData(0), buffer.sampleRate, "file");
+    rowsSignature = "";
     setStatus("ready");
   } catch {
     setStatus("error_file");
@@ -964,7 +890,7 @@ function applyBalance(smoothing = 0.02) {
 
 function updateClock(position) {
   $("clock-pos").textContent = formatClock(position, lang);
-  $("clock-total").textContent = formatClock(playheadDuration, lang);
+  $("clock-total").textContent = formatClock(take.duration, lang);
   $("clock").hidden = false;
   // The roll is a seek slider while a take exists: the second on the clock is
   // the value a screen reader reads when an arrow moves it.
@@ -972,13 +898,13 @@ function updateClock(position) {
   if (roll.hasAttribute("role")) {
     // `aria-valuenow` is a MACHINE number: assistive tech parses a dot value,
     // never the page's separator. `aria-valuetext` carries the readable one.
-    roll.setAttribute("aria-valuenow", Math.min(position, playheadDuration).toFixed(1));
+    roll.setAttribute("aria-valuenow", Math.min(position, take.duration).toFixed(1));
     roll.setAttribute("aria-valuetext", formatClock(position, lang));
   }
 }
 
 function updateDemoLabel() {
-  $("demo").textContent = t(looping ? "demo_stop" : "demo");
+  $("demo").textContent = t(take.looping ? "demo_stop" : "demo");
 }
 
 function updateListenLabels() {
@@ -989,7 +915,7 @@ function updateListenLabels() {
 function stopListening() {
   // Any stop ends the demo loop: the loop is a playback decision, and no
   // caller of a stop expects sound to come back a second later.
-  looping = false;
+  take.looping = false;
   for (const source of [player, voicePlayer]) {
     if (!source) continue;
     source.onended = null;
@@ -1009,34 +935,38 @@ function stopListening() {
     playbackContext = null;
   }
   listening = null;
-  playhead = null;
-  $("clock").hidden = true;
   setPlayingIndex(-1);
+  take.clearPlayback();
+  // The mix listen built a concatenated view of the blocks. The buffers
+  // already hold what they play, so keeping this view would hold the take
+  // twice until the next export; a later listen rebuilds it on demand.
+  take.releaseSamples();
+  $("clock").hidden = true;
   updateListenLabels();
   updateDemoLabel();
 }
 
 async function startListening(mode, offset = 0) {
-  const notes = stream ? stream.seg.notes : [];
-  const voice = mode === "mix" ? takeVoice() : null;
+  const notes = take.notes;
+  const voice = mode === "mix" ? take.samples() : null;
   if (!notes.length || listening || (mode === "mix" && !voice)) return;
   listening = mode;
-  lastMode = mode;
+  take.mode = mode;
   remember(MODE_KEY, mode);
   updateListenLabels();
   setStatus("preparing");
   // Let the status paint: rendering a long take is one synchronous pass
   // (six partials per note), which would otherwise freeze a silent page.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    // A stop during the paint must not start a take the singer already ended.
-    if (listening !== mode) return;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // A stop during the paint must not start a take the singer already ended.
+  if (listening !== mode) return;
   // The step a throw came from: set BEFORE the call it names, so the line
   // reports what was running rather than the last thing that succeeded.
   let stage = "render";
   try {
     // The piano is rendered at the RECORDING's rate when both are played:
     // resampling one side would shift its timing against the other.
-    const sr = voice ? stream.sr : 44100;
+    const sr = voice ? take.sr : 44100;
     const piano = renderNotes(notes, { sr });
     const normalized = voice ? normalizeVoice(voice) : null;
     const voiceSamples = normalized ? normalized.samples : null;
@@ -1091,12 +1021,12 @@ async function startListening(mode, offset = 0) {
     const longest = voiceSamples && voiceSamples.length > piano.length ? voicePlayer : player;
     longest.onended = () => {
       if (!listening) return; // an explicit stop already cleaned up
-      const again = demoRepeats({ looping, mode, notes });
+      const again = demoRepeats({ looping: take.looping, mode, notes });
       stopListening();
       if (again) {
         // Start the same take from its first second: a loop the singer has to
         // restart by hand is not a loop.
-        looping = true;
+        take.looping = true;
         updateDemoLabel();
         startListening("mix", 0);
         return;
@@ -1106,14 +1036,14 @@ async function startListening(mode, offset = 0) {
     stage = "start";
     player.start(0, startAt);
     if (voicePlayer) voicePlayer.start(0, startAt);
-    playheadDuration = duration;
-    // The take's duration is the slider's range: publish it once here, so a
-    // take whose tail runs past its last note still caps the value.
+    // The take's duration is the slider's range, and the clock is offset by
+    // the seek: one call publishes both facts.
+    take.beginPlayback({
+      duration,
+      startAt,
+      startedAt: playbackContext.currentTime - startAt,
+    });
     updateSeekSurface();
-    // the clock is offset by the seek, so `playhead` stays true for the
-    // whole playback instead of jumping to the start
-    playheadStartedAt = playbackContext.currentTime - startAt;
-    playhead = startAt;
     updateClock(startAt);
     requestAnimationFrame(tickPlayhead);
     setStatus("playing");
@@ -1135,7 +1065,7 @@ async function startListening(mode, offset = 0) {
  * elsewhere (a reset with no take is disabled, not merely useless).
  */
 function updateSeekSurface() {
-  const notes = stream ? stream.seg.notes : [];
+  const notes = take.notes;
   const canvas = $("roll");
   if (!notes.length) {
     for (const name of [
@@ -1150,18 +1080,18 @@ function updateSeekSurface() {
     }
     return;
   }
-  const end = playheadDuration || notes[notes.length - 1].end;
+  const end = take.duration || notes[notes.length - 1].end;
   canvas.setAttribute("tabindex", "0");
   canvas.setAttribute("role", "slider");
   canvas.setAttribute("aria-valuemin", "0");
   canvas.setAttribute("aria-valuemax", end.toFixed(1));
-  canvas.setAttribute("aria-valuenow", (playhead ?? 0).toFixed(1));
-  canvas.setAttribute("aria-valuetext", formatClock(playhead ?? 0, lang));
+  canvas.setAttribute("aria-valuenow", (take.playhead ?? 0).toFixed(1));
+  canvas.setAttribute("aria-valuetext", formatClock(take.playhead ?? 0, lang));
 }
 
 /** A click in the roll hears the take from that second (see timeAtX). */
 function seekFromRoll(event) {
-  if (!stream || !stream.seg.notes.length || node !== null) return;
+  if (!take.hasStream || !take.notes.length || node !== null) return;
   const rect = $("roll").getBoundingClientRect();
   const [t0, t1] = viewRange();
   void seekTo(timeAtX(event.clientX - rect.left, t0, t1, rect.width));
@@ -1177,19 +1107,19 @@ function seekFromRoll(event) {
  */
 async function seekTo(seconds) {
   if (seeking) return;
-  if (!stream || !stream.seg.notes.length || node !== null) return;
+  if (!take.hasStream || !take.notes.length || node !== null) return;
   seeking = true;
   try {
     const [t0, t1] = viewRange();
     const target = Math.max(0, Math.min(seconds, t1));
-    const mode = resumeMode({ stored: lastMode, hasVoice: takeChunks.length > 0 });
+    const mode = resumeMode({ stored: take.mode, hasVoice: take.hasSignal });
     // A seek repositions the demo loop instead of ending it, so the passage can
     // be re-heard while the balance is adjusted by ear.
-    const keepLooping = looping;
+    const keepLooping = take.looping;
     if (listening) stopListening();
     await startListening(mode, target);
     if (demoLoopsAfterSeek({ looping: keepLooping, playing: Boolean(listening) })) {
-      looping = true;
+      take.looping = true;
       updateDemoLabel();
     }
     if (listening) {
@@ -1200,11 +1130,10 @@ async function seekTo(seconds) {
   }
 }
 
-/** Home, End and the two arrows: one second per press, the unit the hint names. */
 function keySeek(event) {
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const [t0, t1] = viewRange();
-  const here = playhead ?? t0;
+  const here = take.playhead ?? t0;
   const target =
     event.key === "ArrowLeft"
       ? here - 1
@@ -1252,7 +1181,7 @@ function download(bytes, name, type) {
 const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
 
 function exportMidi() {
-  const notes = stream ? stream.seg.notes : [];
+  const notes = take.notes;
   if (!notes.length) return;
   download(writeMidi(notes), `prise-web-${stamp()}.mid`, "audio/midi");
 }
@@ -1266,8 +1195,8 @@ function exportMidi() {
  * notice they can read without knowing the format.
  */
 async function exportBundle() {
-  const notes = stream ? stream.seg.notes : [];
-  const samples = takeVoice();
+  const notes = take.notes;
+  const samples = take.samples();
   if (!notes.length || !samples) return;
   const readme = [
     t("bundle_readme_intro"),
@@ -1282,11 +1211,11 @@ async function exportBundle() {
     const bundle = await buildBundle({
       notes,
       samples,
-      sr: stream.sr,
+      sr: take.sr,
       midi: writeMidi(notes),
       readme: `${readme}\n`,
       readmeName: lang === "fr" ? "LISEZ-MOI.txt" : "README.txt",
-      source: takeSource,
+      source: take.source,
       language: lang,
       stamp: stamp(),
     });
@@ -1298,7 +1227,7 @@ async function exportBundle() {
     // concatenation would leave the page holding the take TWICE for the rest
     // of the session — the blocks ARE the take, this was only a view of them,
     // and a second listen or export rebuilds it when it is asked for.
-    takeVoiceCache = null;
+    take.releaseSamples();
   }
 }
 
@@ -1314,7 +1243,7 @@ async function init() {
   // in the language and the balance the singer left it in.
   try {
     lang = readStoredChoice(localStorage.getItem(LANG_KEY), ["fr", "en"]) ?? lang;
-    lastMode = readStoredChoice(localStorage.getItem(MODE_KEY), ["piano", "mix"]) ?? lastMode;
+    take.mode = readStoredChoice(localStorage.getItem(MODE_KEY), ["piano", "mix"]) ?? take.mode;
     const storedBalance = readStoredBalance(localStorage.getItem(BALANCE_KEY));
     if (storedBalance !== null) balance = storedBalance;
   } catch {
@@ -1360,7 +1289,7 @@ async function init() {
     // A capture owns the page: its own buttons are disabled, and starting a
     // playback over a live take is not a gesture the singer asked for.
     if (node !== null) return;
-    if (!stream || !stream.seg.notes.length) return;
+    if (!take.hasStream || !take.notes.length) return;
     const target = event.target;
     if (
       !spaceTogglesPlayback({
@@ -1376,7 +1305,7 @@ async function init() {
       return;
     }
     event.preventDefault(); // the page must not scroll under the take
-    toggleListening(resumeMode({ stored: lastMode, hasVoice: takeChunks.length > 0 }));
+    toggleListening(resumeMode({ stored: take.mode, hasVoice: take.hasSignal }));
   });
   $("file").addEventListener("change", (event) => {
     const file = event.target.files?.[0];

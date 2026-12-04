@@ -68,7 +68,9 @@ def estimate_bpm_live(notes, min_notes: int = 4) -> float | None:
     if len(notes) < min_notes:
         return None
     starts = [n.start for n in notes]
-    gaps = [b - a for a, b in zip(starts, starts[1:]) if b - a > 0.1]
+    # consecutive onsets: a lag-1 pairing, one item shorter by construction,
+    # so a strict zip would raise on every take with notes
+    gaps = [b - a for a, b in zip(starts, starts[1:], strict=False) if b - a > 0.1]
     if not gaps:
         return None
     bpm = 60.0 / float(np.median(gaps))

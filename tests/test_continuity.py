@@ -138,6 +138,26 @@ def test_longest_plateau_after_several_holes_uses_original_clock():
 # --------------------------------------------------------------------------- #
 
 
+def test_a_corrupt_report_is_refused_never_read_as_a_matching_take(tmp_path):
+    """A report that exists but cannot be read fails the check.
+
+    Reporting agreement over a file the reader refused would be a verdict
+    over evidence nobody opened.
+    """
+    import soundfile as sf
+
+    from v2m.core.verify import verify_take
+
+    sr = 22_050
+    sf.write(str(tmp_path / "prise.wav"), np.zeros(sr // 2, dtype=np.float32), sr)
+    (tmp_path / "prise.json").write_text("{not json", encoding="utf-8")
+
+    ok, lines = verify_take(str(tmp_path / "prise"))
+
+    assert ok is False
+    assert any("illisible" in line for line in lines)
+
+
 def test_take_verification_wav_matches_json(tmp_path):
     """`verify_take` validates a take's pair and refuses a mismatch."""
     import soundfile as sf

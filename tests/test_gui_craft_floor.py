@@ -43,13 +43,6 @@ FLOOR = 24
 
 
 @pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
-@pytest.fixture(scope="module")
 def app_sheet(qapp):
     """The one application sheet every floor below is measured through.
 
@@ -108,13 +101,49 @@ CONTROL_TYPES = (
 )
 
 
+def _live_widgets(widgets) -> tuple[list, list]:
+    """The widgets whose C++ object still exists, and those whose does not.
+
+    `findChildren` reports the children the page has NOW, but a Python wrapper
+    can outlive the object it names (a deferred `deleteLater` the next
+    `processEvents` has already run). Comparing a NULL/dead wrapper is safe, so
+    a traversal skips them rather than reading deleted memory — but it also
+    COUNTS them: every page measured here is freshly built, so a dead child
+    means the page lost a control, and a walk that dropped it silently would
+    measure a shorter page than the one on screen.
+    """
+    from PyQt6 import sip
+
+    live: list = []
+    dead: list = []
+    for widget in widgets:
+        (dead if sip.isdeleted(widget) else live).append(widget)
+    return live, dead
+
+
+def _children(page) -> list:
+    """The live children of a just-built page; a dead one FAILS the measure."""
+    from PyQt6.QtWidgets import QWidget
+
+    children = page.findChildren(QWidget)
+    live, dead = _live_widgets(children)
+    if dead:
+        named = ", ".join(
+            f"{type(child).__name__} (child #{children.index(child)})" for child in dead
+        )
+        raise AssertionError(
+            "the page carries a widget whose C++ object is already deleted: "
+            f"{named} — the measures below would silently skip it"
+        )
+    return live
+
+
 def _visible_controls(page) -> list[tuple[str, int, int]]:
     """Every visible, focusable control of the current page, by class and box."""
     from PyQt6.QtCore import Qt
-    from PyQt6.QtWidgets import QWidget
 
     found: list[tuple[str, int, int]] = []
-    for child in page.findChildren(QWidget):
+    for child in _children(page):
         if type(child).__name__ not in CONTROL_TYPES:
             continue
         if child.isHidden() or not child.isVisible():
@@ -123,6 +152,32 @@ def _visible_controls(page) -> list[tuple[str, int, int]]:
             continue
         found.append((type(child).__name__, child.width(), child.height()))
     return found
+
+
+def test_a_dead_child_fails_the_measure_instead_of_shrinking_it(qapp):
+    """A wrapper whose C++ object is gone is NAMED, never silently skipped."""
+    from PyQt6 import sip
+    from PyQt6.QtWidgets import QPushButton, QWidget
+
+    class _StalePage:
+        """A page whose child list still holds a wrapper PyQt has deleted."""
+
+        def __init__(self, child_list):
+            self.child_list = child_list
+
+        def findChildren(self, _widget_type):  # noqa: N802 - Qt's own name
+            return self.child_list
+
+    holder = QWidget()
+    alive = QPushButton(holder)
+    gone = QPushButton(holder)
+    sip.delete(gone)
+
+    live, dead = _live_widgets([alive, gone])
+    assert live == [alive], "the live child must survive the filter"
+    assert dead == [gone], "the dead wrapper must be reported, not dropped"
+    with pytest.raises(AssertionError, match="already deleted"):
+        _children(_StalePage([alive, gone]))
 
 
 def test_every_visible_control_clears_the_twenty_four_pixel_floor(window, qapp):
@@ -382,8 +437,6 @@ def test_focus_never_reflows_the_results_page(app_sheet):
     scrollbar's state re-read after each stop — because that is where a focus
     state stops being local.
     """
-    from PyQt6.QtWidgets import QWidget
-
     from v2m.core.notes import Note
     from v2m.core.pipeline import AnalysisResult
     from v2m.gui import main_window as mw
@@ -399,7 +452,7 @@ def test_focus_never_reflows_the_results_page(app_sheet):
             pitch=None,
         )
         local.result = result
-        local._show_result(result)
+        local.show_result(result)
         local.stack.setCurrentWidget(local.page_results)
         local.resize(1280, 620)
         local.page_results.details_toggle.setChecked(True)
@@ -419,13 +472,13 @@ def test_focus_never_reflows_the_results_page(app_sheet):
         def surroundings() -> tuple[tuple[str, int, bool], ...]:
             return tuple(
                 (type(child).__name__, child.width(), child.isVisible())
-                for child in page.findChildren(QWidget)
+                for child in _children(page)
             )
 
         baseline = surroundings()
         walked = 0
         drifted: list[str] = []
-        for control in page.findChildren(QWidget):
+        for control in _children(page):
             if (
                 type(control).__name__ not in FOCUS_CONTROL_FAMILIES
                 or not control.isVisible()
@@ -457,20 +510,12 @@ def test_focus_never_reflows_the_results_page(app_sheet):
 def test_a_widget_level_sheet_still_draws_the_ring(window):
     """A widget that paints ITSELF repeats the ring, because its sheet wins.
 
-    The appearance selector names its own colours and border in a widget-level
+    Both home-page combos name their own colours and border in a widget-level
     sheet, which shadows the application's `QComboBox:focus` rule for those
-    properties: its Tab stop drew no focus state at all. The selector carries
+    properties: a Tab stop would draw no focus state at all. Each field carries
     the ring itself, and the ring stays size-neutral because the padding pays
     for the extra pixel of border on each side.
     """
-    selector = window.page_home.theme_selector
-    sheet = selector.styleSheet()
-    focus_rules = re.findall(r"QComboBox:focus\s*\{([^}]*)\}", sheet)
-    assert len(focus_rules) == 1, f"the self-styled selector draws no ring: {sheet}"
-    base_rules = re.findall(r"QComboBox\s*\{([^}]*)\}", sheet)
-    assert len(base_rules) == 1, sheet
-    assert "2px dashed" in focus_rules[0], sheet
-    assert widgets.ACCENT in focus_rules[0], "the ring lost the copper token"
 
     def _border_plus_padding(body: str) -> int:
         border = re.search(r"border:\s*(\d+)px", body)
@@ -478,9 +523,55 @@ def test_a_widget_level_sheet_still_draws_the_ring(window):
         assert border and padding, f"a declared rule lost its border or padding: {body}"
         return int(border.group(1)) + int(padding.group(1))
 
-    assert _border_plus_padding(base_rules[0]) == _border_plus_padding(focus_rules[0]), (
-        "the ring changes the selector's height when it takes focus"
-    )
+    for name, selector in (
+        ("appearance", window.page_home.theme_selector),
+        ("microphone", window.page_home.input_device),
+    ):
+        sheet = selector.styleSheet()
+        focus_rules = re.findall(r"QComboBox:focus\s*\{([^}]*)\}", sheet)
+        assert len(focus_rules) == 1, f"the {name} selector draws no ring: {sheet}"
+        base_rules = re.findall(r"QComboBox\s*\{([^}]*)\}", sheet)
+        assert len(base_rules) == 1, sheet
+        assert "2px dashed" in focus_rules[0], sheet
+        assert widgets.ACCENT in focus_rules[0], "the ring lost the copper token"
+        assert _border_plus_padding(base_rules[0]) == _border_plus_padding(focus_rules[0]), (
+            f"the ring changes the {name} field's height when it takes focus"
+        )
+
+
+def test_the_microphone_field_border_clears_three_to_one(window, app_sheet):
+    """The field's edge is a real boundary, not a 1 px native hairline."""
+    field = window.page_home.input_device
+    original = widgets.current_theme()
+    try:
+        for theme in widgets.THEMES:
+            widgets.set_theme(theme)
+            window.page_home.refresh_theme()
+            window.page_home._arrange_footer()
+            app_sheet.processEvents()
+            assert widgets.ACCENT in field.styleSheet(), (
+                f"{theme}: the field lost its accent border"
+            )
+            image = field.grab().toImage()
+            row = min(image.height() // 2, image.height() - 1)
+            painted = next(
+                (
+                    image.pixelColor(x, row)
+                    for x in range(min(6, image.width()))
+                    if image.pixelColor(x, row).name() == widgets.ACCENT.lower()
+                ),
+                None,
+            )
+            assert painted is not None, f"{theme}: no painted field border found"
+            actual = painted.name()
+            for surface in ("bg_app", "bg_sunken"):
+                ratio = _contrast(actual, widgets.theme_colors(theme)[surface])
+                assert ratio >= 3.0, (
+                    f"{theme}: the microphone field border reads {ratio:.2f}:1 on {surface}"
+                )
+    finally:
+        widgets.set_theme(original)
+        window.page_home.refresh_theme()
 
 
 def test_a_disabled_control_keeps_its_word_in_both_palettes():
@@ -536,14 +627,16 @@ def test_the_roll_and_the_waveform_write_their_seconds_in_the_window_language(qa
     are read off the axis each one really uses.
     """
     from v2m.core import i18n
+    from v2m.gui.panels import WaveformView
+    from v2m.gui.roll import PianoRoll, SecondAxis
 
     original = i18n.get_language()
     views: list = []
     try:
-        views = [widgets.PianoRoll(), widgets.WaveformView()]
+        views = [PianoRoll(), WaveformView()]
         for view in views:
             axis = view.getPlotItem().getAxis("bottom")
-            assert isinstance(axis, widgets.SecondAxis), (
+            assert isinstance(axis, SecondAxis), (
                 f"{type(view).__name__} lost the localized second axis"
             )
             i18n.set_language("fr")
@@ -583,6 +676,71 @@ def test_the_results_summary_speaks_the_window_s_language(window):
     assert "1,2 s" in french and "94 BPM" in french, french
     assert "1.2 s" in english and "94 BPM" in english, english
     assert french.count(",") == 1, f"a second hand-built number slipped in: {french}"
+
+
+def test_a_real_render_marks_a_thin_key(window):
+    """A 4-note take reaches the collapsed summary as limited evidence."""
+    from v2m.core import i18n
+    from v2m.core.keys import KeyCandidate, KeyResult
+    from v2m.core.pipeline import AnalysisResult
+
+    page = window.page_results
+    original = i18n.get_language()
+    result = AnalysisResult(
+        source="/music/song.wav",
+        duration_s=1.2,
+        notes=[],
+        tempo=None,
+        key=KeyResult(KeyCandidate("A", "minor", 0.74), [], n_pitch_classes=4),
+        pitch=None,
+    )
+    try:
+        i18n.set_language("fr")
+        page.set_result(result)
+        french = page.label_summary.text()
+        i18n.set_language("en")
+        page.retranslate()
+        english = page.label_summary.text()
+    finally:
+        i18n.set_language(original)
+        page._summary_facts = None
+        page._render_summary()
+    assert "A mineur — peu d’évidence (notes distinctes : 4)" in french, french
+    assert "A minor — limited evidence (distinct notes: 4)" in english, english
+
+
+def test_a_real_render_exposes_a_close_key_on_the_default_surface(window):
+    """A near-tie reaches the collapsed summary, not only the opened details."""
+    from v2m.core import i18n
+    from v2m.core.keys import KeyCandidate, KeyResult
+    from v2m.core.pipeline import AnalysisResult
+
+    page = window.page_results
+    original = i18n.get_language()
+    result = AnalysisResult(
+        source="/music/song.wav",
+        duration_s=1.2,
+        notes=[],
+        tempo=None,
+        key=KeyResult(
+            KeyCandidate("F", "minor", 0.6011), [KeyCandidate("F", "major", 0.5808)]
+        ),
+        pitch=None,
+    )
+    try:
+        i18n.set_language("fr")
+        page.set_result(result)
+        french = page.label_summary.text()
+        assert page.details_scroll.isHidden()
+        i18n.set_language("en")
+        page.retranslate()
+        english = page.label_summary.text()
+    finally:
+        i18n.set_language(original)
+        page._summary_facts = None
+        page._render_summary()
+    assert "F mineur — proche de F majeur (écart 0,020)" in french, french
+    assert "F minor — close to F major (gap 0.020)" in english, english
 
 
 # A decimal format spec written at a call site is the defect the page's census

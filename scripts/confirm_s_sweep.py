@@ -39,9 +39,9 @@ if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
 import numpy as np  # noqa: E402
-
 import voicetruth  # noqa: E402
 from voicetruth import measure, synthesize  # noqa: E402
+
 from v2m.core.liveseg import LivePitchStream  # noqa: E402
 
 BLOCK = 1024
@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     seeds = [int(s) for s in args.seeds.split(",")]
     amps = [float(a) for a in args.amps.split(",")]
 
-    from test_voice_accuracy import LIVE_CASES, LIVE_KNOWN_LIMITS
+    from test_voice_accuracy import LIVE_CASES
 
     # wrapping (not replacing) stdout: the utf-8 encoder over the real
     # buffer, DETACHED at the end so the underlying stream (pytest's
@@ -142,7 +142,8 @@ def _run(out, values, seeds, amps, LIVE_CASES) -> int:
                     if not ok:
                         fails.append(s)
                     lats.append(lat)
-                tag = "OK" if not fails else f"x{len(fails)}{f' (graines {fails})' if len(fails) < len(seeds) else ''}"
+                detail = f" (graines {fails})" if len(fails) < len(seeds) else ""
+                tag = "OK" if not fails else f"x{len(fails)}{detail}"
                 lat_med = float(np.nanmedian(lats))
                 row += f"{tag:>6}/{lat_med:4.0f}ms"
                 if not fails:

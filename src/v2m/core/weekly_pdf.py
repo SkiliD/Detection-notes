@@ -6,9 +6,10 @@ for the same measured reason the score's PDF is separate from
 never cost the data — and here the data is `weekly_text`, which the CLI
 can print and the tests can read without a notation tool installed.
 
-The tool contract mirrors `pdf_export`: `find_notation_tool` probes the
-standard install locations beyond the PATH (Windows installer dirs,
-macOS `.app` bundles, POSIX package-manager bin dirs); `WeeklyPdfToolMissing` (nothing installed =
+The tool contract mirrors `pdf_export`: `export_pdf` probes the standard
+install locations once, through `find_notation_tool` (Windows installer
+dirs, macOS `.app` bundles, POSIX package-manager bin dirs); this adapter
+only maps its two error kinds. `WeeklyPdfToolMissing` (nothing installed =
 skipped) is distinct from `WeeklyPdfExportError` (the conversion ran and
 failed) so the caller can decide whether to warn or to exit 2. The recap
 itself travels as a MusicXML score whose lyrics CARRY the text: MuseScore
@@ -90,7 +91,7 @@ def engrave_weekly_pdf(data: dict, stem: str | Path) -> str:
     intermediate MusicXML is removed after conversion (the recap's real
     content lives in `weekly_text`, the PDF is a print of it).
     """
-    from .pdf_export import PdfExportError, PdfToolMissing, export_pdf, find_notation_tool
+    from .pdf_export import PdfExportError, PdfToolMissing, export_pdf
 
     stem = Path(stem)
     xml_path = stem.with_suffix(".weekly.musicxml")
@@ -101,11 +102,8 @@ def engrave_weekly_pdf(data: dict, stem: str | Path) -> str:
         except PdfToolMissing as e:
             raise WeeklyPdfToolMissing(str(e)) from e
         except PdfExportError as e:
-            # a tool ABSENT (pdf_export folds it into its base class when
-            # probed inside export_pdf) must read as a SKIP for the caller:
-            # only a real conversion failure is an export error
-            if find_notation_tool() is None:
-                raise WeeklyPdfToolMissing(str(e)) from e
+            # `export_pdf` already named the absence: only a real conversion
+            # failure is an export error here, never a second environment probe.
             raise WeeklyPdfExportError(str(e)) from e
         except Exception as e:  # a conversion failure, re-framed for the caller
             raise WeeklyPdfExportError(str(e)) from e

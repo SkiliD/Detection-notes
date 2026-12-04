@@ -22,13 +22,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture
 def page(qapp):
     from v2m.gui import main_window as mw
@@ -248,7 +241,7 @@ def test_the_export_action_says_what_it_writes(page):
         page.retranslate()
         assert page.btn_export.text() == "Export the transcription"
         page.options_toggle.setChecked(True)
-        assert page.options_toggle.text() == "− Hide settings"
+        assert page.options_toggle.text() == "Hide settings"
     finally:
         set_language("fr")
         page.retranslate()

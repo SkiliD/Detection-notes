@@ -1,8 +1,8 @@
 """Tempo tests: clicks at a known BPM -> the right detected BPM."""
 
 import numpy as np
-
 from conftest import SR
+
 from v2m.core.tempo import (
     _REFINE_CACHE,
     detect_tempo,

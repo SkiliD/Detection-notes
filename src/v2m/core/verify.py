@@ -9,10 +9,10 @@ whatever the analysis says.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from .i18n import tr
+from .takes import read_report, report_path
 
 # i18n keys (user-facing output): the table lives in i18n.py like every
 # visible string — the AST guard (test_docs_guard) refuses them anywhere else.
@@ -21,6 +21,7 @@ VERIFY_BAD = "verify bad"
 VERIFY_WAV = "verify wav"
 VERIFY_JSON = "verify json"
 VERIFY_GAP = "verify gap"
+VERIFY_UNREADABLE = "verify unreadable"
 VERIFY_NONE = "verify none"
 
 
@@ -36,7 +37,7 @@ def verify_take(stem: str | Path) -> tuple[bool, list[str]]:
     lines: list[str] = []
     ok = True
     wav = Path(str(stem) + ".wav")
-    rep = Path(str(stem) + ".json")
+    rep = report_path(stem)
     wav_dur: float | None = None
     if wav.exists():
         import soundfile as sf
@@ -46,8 +47,12 @@ def verify_take(stem: str | Path) -> tuple[bool, list[str]]:
         lines.append(
             tr(VERIFY_WAV).format(name=wav.name, dur=wav_dur, rate=info.samplerate)
         )
-    if rep.exists():
-        data = json.loads(rep.read_text(encoding="utf-8"))
+    data = read_report(rep)
+    if data is None and rep.exists():
+        # present but unreadable: the pair cannot be judged, never "ok"
+        ok = False
+        lines.append(tr(VERIFY_UNREADABLE).format(name=rep.name))
+    if data is not None:
         json_dur = float(data.get("duration_s") or 0.0)
         lines.append(
             tr(VERIFY_JSON).format(

@@ -4,19 +4,11 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import pytest
 
 from v2m.core.grid import BeatGrid, Meter
 from v2m.core.liveseg import LiveNote
 from v2m.core.notes import Note
 from v2m.gui.staff import S, StaffView
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _note(midi, start, beats=1.0, bpm=120.0, figure=None):

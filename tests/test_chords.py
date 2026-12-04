@@ -1,9 +1,14 @@
 """Tests chords.py: template scoring, bass bonus, global and segmented chords."""
 
+import pytest
+
 from v2m.core.chords import (
     CHORD_TEMPLATES,
     ChordCandidate,
     ChordResult,
+    chord_is_close,
+    chord_margin,
+    chord_runner_up,
     detect_chord_segments,
     detect_chords,
 )
@@ -146,3 +151,42 @@ def test_all_templates_have_distinct_intervals():
 def test_candidate_label_formatting():
     c = ChordCandidate("F#", "m7", 0.8)
     assert c.label == "F#m7"
+
+
+def test_a_close_chord_call_exposes_its_margin_and_names_its_runner_up():
+    """A 0.02 chord call is a tie, not a verdict.
+
+    Chord scores share the key call's 0.05 tie width: on the 115 cached
+    takes with a chord and a rival, 17 sit under 0.05 and the closest is
+    0.000, so showing only the winner would present those ties as readings.
+    The runner-up is the best-scoring alternative, wherever it sits.
+    """
+    close = ChordResult(
+        ChordCandidate("C", "", 0.80),
+        [ChordCandidate("A", "m", 0.78), ChordCandidate("E", "m", 0.70)],
+    )
+    assert chord_runner_up(close) is close.alternatives[0]
+    assert chord_margin(close) == pytest.approx(0.02, abs=5e-6)
+    assert chord_is_close(close) is True
+
+    unsorted = ChordResult(
+        ChordCandidate("C", "", 0.60),
+        [ChordCandidate("E", "m", 0.55), ChordCandidate("A", "m", 0.58)],
+    )
+    assert chord_runner_up(unsorted).label == "Am"
+    assert chord_margin(unsorted) == pytest.approx(0.02, abs=5e-6)
+    assert chord_is_close(unsorted) is True
+
+    clear = ChordResult(
+        ChordCandidate("C", "", 0.91), [ChordCandidate("A", "m", 0.74)]
+    )
+    assert chord_margin(clear) == pytest.approx(0.17, abs=5e-6)
+    assert chord_is_close(clear) is False
+
+    edge = ChordResult(
+        ChordCandidate("C", "", 0.75), [ChordCandidate("A", "m", 0.70)]
+    )
+    assert chord_is_close(edge) is False  # 0.05 is not close: the key's bound
+
+    alone = ChordResult(ChordCandidate("C", "", 0.0), [])
+    assert (chord_margin(alone), chord_is_close(alone)) == (0.0, False)

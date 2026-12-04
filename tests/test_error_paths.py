@@ -9,11 +9,15 @@ Two contracts, each with its measured reason:
 2. **GUI errors never cost the take**: an unwritable WAV is a warning
    (the transcription ships anyway), the artifact announcement checks
    the disk before displaying, a corrupt journal is reset, a worker
-   with nothing to do stays silent.
+   with nothing to do stays silent;
+3. **audio failures have ONE channel**: the session's callback, painted
+   once in the banner; the render engine holds no error channel at all
+   (it renders a buffer and never opens a device).
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -27,17 +31,10 @@ import pytest
 
 from tests.test_live_gui import FakeMic
 from tests.test_pipeline import _melody
-from v2m.core import audio_io
+from v2m.core import audio_io, takes
 from v2m.core import coherence as coh
 from v2m.core import take_export as te
 from v2m.core.replay import replay_take
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _save_sung_wav(tmp_path: Path) -> Path:
@@ -132,7 +129,7 @@ def _redirect(monkeypatch, mw, tmp_path) -> None:
         Path(stem).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(te, "export_result", fake_export)
-    monkeypatch.setattr(mw, "live_export_dir", lambda stem: tmp_path / Path(stem).name)
+    monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path)
 
 
 def test_a_failing_wav_write_warns_and_still_exports(qapp, monkeypatch, tmp_path):
@@ -148,9 +145,9 @@ def test_a_failing_wav_write_warns_and_still_exports(qapp, monkeypatch, tmp_path
     win = mw.MainWindow()
     try:
         win.result = cast(Any, _fake_live_result())
-        win._live_signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
-        win._live_record_audio = True
-        win._export_results()
+        win.live.signal = np.full(audio_io.SR, 0.2, dtype=np.float32)
+        win.live.record_audio = True
+        win.export_results()
         assert not win.error_banner.isHidden(), "the WAV failure must be announced"
         assert "disk full" in win.error_banner.text()
         # the data artifacts were written anyway
@@ -178,7 +175,7 @@ def test_the_export_announcement_lists_only_files_that_exist(qapp, monkeypatch, 
         Path(str(stem) + ".json").write_text("{}", encoding="utf-8")
 
     monkeypatch.setattr(te, "export_result", one_artifact)
-    monkeypatch.setattr(mw, "live_export_dir", lambda stem: tmp_path / Path(stem).name)
+    monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path)
     monkeypatch.setattr("v2m.core.retention.prune_takes", lambda _root: [])
 
     win = mw.MainWindow()
@@ -186,9 +183,9 @@ def test_the_export_announcement_lists_only_files_that_exist(qapp, monkeypatch, 
         monkeypatch.setattr(win, "_refresh_exported_coherence", lambda: None)
         monkeypatch.setattr(win, "_pump_replay_queue", lambda: None)
         win.result = cast(Any, SimpleNamespace(source="live", quantize_step=lambda _d: 0.1))
-        win._live_signal = np.zeros(audio_io.SR, dtype=np.float32)
-        win._live_record_audio = False
-        win._export_results()
+        win.live.signal = np.zeros(audio_io.SR, dtype=np.float32)
+        win.live.record_audio = False
+        win.export_results()
 
         take_dir = next(tmp_path.glob("*/"))
         stem = take_dir.name
@@ -201,6 +198,11 @@ def test_the_export_announcement_lists_only_files_that_exist(qapp, monkeypatch, 
             assert f"{stem}{ext}" not in message
     finally:
         win.close()
+
+
+# --------------------------------------------------------------------------- #
+# 3. The audio error channel: the session's callback, and only it
+# --------------------------------------------------------------------------- #
 
 
 def test_a_corrupt_coherence_journal_is_reinitialized(qapp, tmp_path):
@@ -217,3 +219,68 @@ def test_a_corrupt_coherence_journal_is_reinitialized(qapp, tmp_path):
     data = coh.update_journal(tmp_path, takes)
     assert data[stem]["checked"] == 5  # rebuilt from the folder
     assert json.loads((tmp_path / coh.JOURNAL_NAME).read_text(encoding="utf-8")) == data
+
+
+def test_a_playback_failure_is_announced_once_by_the_sessions_callback(qapp):
+    """The audio failure reaches the banner through `_on_playback_error`.
+
+    The render engine holds no error channel: it prepares buffers and never
+    plays, so the session's callback is the only route to the banner. A
+    consolidation that wires the report into a player as well would paint the
+    same failure twice, and one that drops the signal would paint nothing.
+    """
+    from v2m.core.i18n import tr
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        assert win.playback._on_error == win._on_playback_error
+        win._on_playback_error("device lost")
+        assert not win.error_banner.isHidden(), "the playback failure must be announced"
+        text = win.error_banner.text()
+        assert tr("err ui playback").format(e="device lost") in text
+        assert text.count("device lost") == 1, text
+        win.error_banner.clear()
+    finally:
+        win.close()
+
+
+def test_the_render_engine_has_no_error_channel(qapp, monkeypatch):
+    """The render engine prepares buffers; announcing a failure is the session's job.
+
+    `NotePlayer` and `prepare_playback` cannot fail: neither opens a device. An
+    `on_error` kwarg there would be a safety net that never fires, and a later
+    wiring of one would paint the same failure twice — the session's callback
+    is the only route to the banner. There is no effect left to observe, so the
+    signatures and the preparation call the window makes are pinned: a leftover
+    kwarg now raises `TypeError` at the call site instead of travelling unread.
+    """
+    from v2m.core.playback import NotePlayer, PlaybackPreparer, prepare_playback
+    from v2m.gui import main_window as mw
+
+    assert "on_error" not in inspect.signature(NotePlayer.__init__).parameters
+    assert "on_error" not in inspect.signature(prepare_playback).parameters
+    assert "on_error" not in inspect.signature(PlaybackPreparer.prepare).parameters
+
+    calls: list[dict] = []
+    real = PlaybackPreparer
+
+    class Recording(real):
+        def prepare(self, *args, **kwargs):
+            calls.append(kwargs)
+            return super().prepare(*args, **kwargs)
+
+    monkeypatch.setattr(mw, "PlaybackPreparer", Recording)
+    win = mw.MainWindow()
+    try:
+        win.result = cast(
+            Any,
+            SimpleNamespace(notes=[], sr=audio_io.SR, source="file", quantize_step=lambda _d: 0.1),
+        )
+        win._rebuild_piano()
+        assert calls, "no playback sources were prepared"
+        assert "on_error" not in calls[0], "the render recipe was handed a callback"
+        # a player that renders is not a failure: nothing to announce
+        assert win.error_banner.isHidden(), win.error_banner.text()
+    finally:
+        win.close()

@@ -390,12 +390,10 @@ def test_live_save_as_keeps_the_full_archive_and_copies_the_selected_file(tmp_pa
 
 def test_selected_pdf_reports_a_missing_tool_without_claiming_a_saved_file(tmp_path, monkeypatch):
     """A PDF choice that cannot be engraved is never announced as written."""
-    from v2m.core import report
 
     def no_tool(_stem) -> None:
         raise PdfToolMissing("engraving tool is missing")
 
-    monkeypatch.setattr(report, "find_notation_tool", lambda: None)
     monkeypatch.setattr(te, "engrave_pdf", no_tool)
     destination = tmp_path / "song.pdf"
     receipt = te.write_take(

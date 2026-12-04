@@ -10,7 +10,9 @@ re-run pYIN (the very cost we seek to avoid). We prove it by making
 falls.
 """
 
+import argparse
 import importlib.util
+import json
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -266,6 +268,51 @@ def _take_file(tmp_path: Path) -> Path:
     wav = tmp_path / "take.wav"
     sf.write(str(wav), y, 22_050)
     return wav
+
+
+def test_source_stem_keeps_the_takes_folder_for_both_inputs(tmp_path):
+    """The stem is the artifacts' PREFIX, not the audio's bare name."""
+    audio = argparse.Namespace(audio=str(tmp_path / "x" / "take.wav"), observation=None)
+    assert reinterpret.source_stem(audio) == tmp_path / "x" / "take"
+    saved = argparse.Namespace(audio=None, observation=str(tmp_path / "x" / "take.observation.npz"))
+    assert reinterpret.source_stem(saved) == tmp_path / "x" / "take"
+
+
+def test_the_report_is_read_beside_the_audio_not_in_the_working_directory(
+    tmp_path, monkeypatch, capsys
+):
+    """`reinterpret <dir>/take.wav` compares against `<dir>/take.json`.
+
+    The stem is the artifacts' prefix, folder included, so the diff reads
+    the report beside the take from any working directory.
+    """
+    wav = _take_file(tmp_path)
+    report = wav.with_suffix(".json")
+    report.write_text(json.dumps({"tempo": {"bpm": 120.0}, "notes": []}), encoding="utf-8")
+    elsewhere = tmp_path / "ailleurs"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    assert reinterpret.main([str(wav)]) == 0
+
+    out = capsys.readouterr().out
+    assert f"Diff contre {report}" in out
+    assert "Aucun rapport" not in out
+
+
+def test_the_export_writes_inside_the_chosen_folder_not_beside_the_audio(tmp_path):
+    """`-o DIR` names the artifacts' folder; the take's own siblings stay put."""
+    wav = _take_file(tmp_path)
+    report = wav.with_suffix(".json")
+    saved = json.dumps({"tempo": {"bpm": 120.0}, "notes": []})
+    report.write_text(saved, encoding="utf-8")
+    out = tmp_path / "sortie"
+
+    assert reinterpret.main([str(wav), "-o", str(out)]) == 0
+
+    assert (out / f"{wav.stem}.json").exists()
+    assert (out / f"{wav.stem}.musicxml").exists()
+    assert report.read_text(encoding="utf-8") == saved
 
 
 def test_analyze_file_decodes_and_checks_the_cache_once(tmp_path, monkeypatch):

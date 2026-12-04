@@ -82,6 +82,108 @@ def test_note_correction_preserves_timing_and_refreshes_derived_grid():
     assert result.manual_pitch_corrections is True
 
 
+def test_a_pitch_correction_keeps_the_heard_breath_on_its_rest():
+    """An edit rebuilds the facts, not the RECORDING.
+
+    The analysis marks a rest `breath` when the accent envelope heard an air
+    intake in that gap; a pitch correction drops the observation (the notes
+    no longer describe the audio), so the mark has to travel with the gap
+    itself — otherwise the score silently stops showing where the singer
+    took air.
+    """
+    from types import SimpleNamespace
+
+    from v2m.core.rests import detect_rests
+
+    env = np.full(200, 0.01, dtype=np.float32)  # a quiet floor, hop 0.01 s
+    env[45:50] = 0.05  # the intake sits inside the gap [0.4, 1.2]
+    evidence = SimpleNamespace(accent_envelope=env, accent_hop=220, sample_rate=22_050)
+    result = AnalysisResult(
+        source="take.wav",
+        duration_s=2.0,
+        notes=[Note(0.0, 0.4, 60, 0.9), Note(1.2, 1.6, 62, 0.9)],
+        tempo=TempoResult(bpm=120.0, beats=np.arange(0.0, 2.0, 0.5)),
+        key=None,
+    )
+    result.rests = detect_rests(result.notes, None, observation=evidence)
+    assert [(r.start, r.end, r.breath) for r in result.rests] == [(0.4, 1.2, True)]
+
+    correct_note_pitch(result, 0, 61)
+
+    assert [(r.start, r.end, r.breath) for r in result.rests] == [(0.4, 1.2, True)]
+
+
+def test_a_correction_does_not_re_snap_a_note_between_two_semitones():
+    """A retouch derives the facts, it does not re-decide the labels.
+
+    The last note was sung 50 cents above D sharp — between D sharp and E —
+    and D sharp is not a C-major degree, so the analysis' key snap would
+    pull it to E, the degree the pitch leans toward. That label is part of
+    the reading the singer already worked with: a correction elsewhere in
+    the take must leave it, and the measured deviation, exactly as sung.
+
+    The corrected note itself cannot be the midway one: a pitch correction
+    puts it ON a semitone and zeroes its deviation, so what the edit path
+    protects is the take's remaining measured labels — which is why the
+    retouch here is the C, not the note at +50 cents.
+    """
+    from dataclasses import replace
+
+    from v2m.core.reading_facts import facts_from_notes
+
+    result = AnalysisResult(
+        source="take.wav",
+        duration_s=5.0,
+        notes=[
+            Note(0.0, 0.9, 60, 0.9, deviation=-0.4),
+            Note(1.0, 1.9, 64, 0.9),
+            Note(2.0, 2.9, 67, 0.9),
+            Note(3.0, 3.9, 72, 0.9),
+            Note(4.0, 4.5, 63, 0.9, deviation=0.5),
+        ],
+        tempo=TempoResult(bpm=120.0, beats=np.arange(0.0, 5.0, 0.5)),
+        key=None,
+    )
+
+    correct_note_pitch(result, 0, 62)
+
+    assert (result.notes[0].midi, result.notes[0].deviation) == (62, 0.0)
+    assert result.key is not None and result.key.best.label == "C major"
+    ambiguous = result.notes[4]
+    assert (ambiguous.midi, ambiguous.deviation, ambiguous.snap_st) == (63, 0.5, 0.0)
+
+    # a FRESH measurement does snap it: that is the pass the edit path
+    # withholds (`snap_key=False`)
+    fresh = [replace(n) for n in result.notes]
+    facts_from_notes(fresh, result.tempo, snap_key=True)
+    assert (fresh[4].midi, fresh[4].deviation, fresh[4].snap_st) == (64, -0.5, 1.0)
+
+
+def test_a_breath_mark_does_not_follow_a_gap_an_edit_moved():
+    """The mark is the recording's, the gap is the score's: a drag that puts
+    the silence somewhere else leaves it unmarked rather than claiming an
+    intake the analysis never heard there."""
+    from types import SimpleNamespace
+
+    from v2m.core.rests import detect_rests
+
+    env = np.full(200, 0.01, dtype=np.float32)
+    env[45:50] = 0.05
+    evidence = SimpleNamespace(accent_envelope=env, accent_hop=220, sample_rate=22_050)
+    result = AnalysisResult(
+        source="take.wav",
+        duration_s=2.0,
+        notes=[Note(0.0, 0.4, 60, 0.9), Note(1.2, 1.6, 62, 0.9)],
+        tempo=TempoResult(bpm=120.0, beats=np.arange(0.0, 2.0, 0.5)),
+        key=None,
+    )
+    result.rests = detect_rests(result.notes, None, observation=evidence)
+
+    move_note(result, 0, start_s=0.0, end_s=0.2)  # the gap becomes [0.2, 1.2]
+
+    assert [(r.start, r.end, r.breath) for r in result.rests] == [(0.2, 1.2, False)]
+
+
 def test_note_correction_invalidates_stale_pitch_evidence():
     stale: Any = object()  # a placeholder the correction must invalidate
     result = AnalysisResult(

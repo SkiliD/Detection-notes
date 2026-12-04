@@ -41,7 +41,7 @@ window re-deriving them per tick.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ..core import audio_io
 from ..core.live_session import MIN_CAPTURE_S

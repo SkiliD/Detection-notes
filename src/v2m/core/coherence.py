@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .compare import read_block
-from .takes import LIVE_TAKES_DIR, parse_take_name
+from .takes import LIVE_TAKES_DIR, parse_take_name, read_report, report_path
 from .takes import read_sidecar as _read_sidecar
 from .verify import verify_take
 
@@ -199,17 +199,13 @@ def load_take(csv_path: Path) -> TakeAudit:
     parsed = read_block(_read_sidecar(csv_path.parent, stem))
     if parsed is None or parsed.rate is None:
         parsed = None  # no usable replayed reading: try the report below
-    json_path = csv_path.with_name(stem + ".json")
-    if json_path.exists():
-        try:
-            rep = json.loads(json_path.read_text(encoding="utf-8"))
-            block = rep.get("coherence") or {}
-            if isinstance(block.get("checked"), int):
-                checked = int(block["checked"])
-            if parsed is None:
-                parsed = read_block(rep.get("live_vs_final"))
-        except (OSError, ValueError):
-            checked = None  # an unreadable JSON must not cost the table
+    rep = read_report(report_path(csv_path.with_name(stem)))
+    if rep is not None:
+        block = rep.get("coherence") or {}
+        if isinstance(block.get("checked"), int):
+            checked = int(block["checked"])
+        if parsed is None:
+            parsed = read_block(rep.get("live_vs_final"))
     if parsed is not None:
         contour_rate = parsed.comparable_rate
         if parsed.live is not None:

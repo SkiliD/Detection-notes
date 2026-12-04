@@ -43,11 +43,17 @@ Stdlib only: reading a take must not import the engraving stack (the
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from .compare import LIVE_DATING_LEAD_S, chronological_pairs
+from .reading_document import (
+    DEFAULT_BPM,
+    InvalidReading,
+    ReadingDocument,
+    read_reading_document,
+)
+from .takes import read_report
 
 # The two reports' tempo disagreement that still counts as "the same
 # phrase": beyond this relative gap the timing shift is dominated by the
@@ -125,45 +131,41 @@ class PhraseComparison:
         return not self.missing and not self.added and self.n_moved == 0 and self.n_shifted == 0
 
 
-def read_report(path: str | Path) -> dict | None:
-    """A take's exported report (`<stem>.json`), or None — never a guess.
+def _bpm_of(report: dict, document: ReadingDocument | None = None) -> float:
+    """The report's BPM, through the one frozen-document reader.
 
-    The ONE reader of a report for comparison (the twin of
-    `takes.read_sidecar`): a missing, corrupt or non-dict file means
-    "this take is unreadable", not an exception.
+    The reader owns the fallback too: an absent or unusable tempo is 120.0,
+    the same value `BeatGrid` applies to a tempo-less result. A caller that
+    already validated the document passes it, so the rows are read once.
     """
+    if document is not None:
+        return document.bpm
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+        return read_reading_document(report).bpm
+    except InvalidReading:
+        return DEFAULT_BPM
 
 
-def _bpm_of(report: dict) -> float:
-    """The report's BPM, or the grid's plausible fallback (the same rule
-    `BeatGrid.__post_init__` applies to a tempo-less result)."""
-    tempo = report.get("tempo") or {}
-    bpm = tempo.get("bpm") if isinstance(tempo, dict) else None
-    if isinstance(bpm, (int, float)) and bpm > 0:
-        return float(bpm)
-    return 120.0
+def _note_list(report: dict, document: ReadingDocument | None = None) -> list[dict]:
+    """The report's accepted note dicts, in singing order.
 
-
-def _note_list(report: dict) -> list[dict]:
-    """The report's note dicts with a start and a midi, in singing order."""
-    notes = report.get("notes")
-    if not isinstance(notes, list):
-        return []
-    return sorted(
-        (
-            n
-            for n in notes
-            if isinstance(n, dict)
-            and isinstance(n.get("start_s"), (int, float))
-            and isinstance(n.get("midi"), int)
-        ),
-        key=lambda n: float(n["start_s"]),
-    )
+    The lines stay DICTS: the comparison's drill-down reads `start_s` and
+    `midi`, and the archive/JSON output keeps its existing shape. The shared
+    reader decides whether the document is readable at all; when it refuses
+    one row, the whole side has no lines (a silently thinned report would
+    claim differences the document never described). A validated document
+    skips the second read without changing that verdict.
+    """
+    if document is None:
+        try:
+            read_reading_document(report)
+        except InvalidReading:
+            return []
+    # the reader accepted every row, so the caller's dicts are the lines:
+    # they carry the figure the comparison drills into, which a Note does not
+    rows = list(report["notes"])
+    rows.sort(key=lambda item: float(item["start_s"]))
+    return rows
 
 
 def _pairing_window(grid_bpm: float) -> float:
@@ -182,13 +184,28 @@ def compare_reports(
 ) -> PhraseComparison:
     """Compare two exported reports of the same phrase, side by side.
 
+    Each side is validated by the shared reader once; the comparison below
+    works from that verdict rather than re-reading the document.
+    """
+    return _compare_documents(a, b, stem_a, stem_b, None, None)
+
+
+def _compare_documents(
+    a: dict,
+    b: dict,
+    stem_a: str,
+    stem_b: str,
+    document_a: ReadingDocument | None,
+    document_b: ReadingDocument | None,
+) -> PhraseComparison:
+    """Compare two reports whose documents may already be validated.
+
     The matching is `compare.chronological_pairs` over both onsets at
     once (tempo-scaled to take B): a chronological dynamic program with
     an explicit cost per association, missing note and added note. One-to-
     one is what the COUNTS mean: a missing note is one the singer did not
-    re-sing, and a shared note would hide it (the first draft paired the
-    nearest B note per A note without exclusivity — the extra A notes read
-    as bogus `moved` pairs against the wrong B note instead of `missing`).
+    re-sing, and a shared note would hide it — the extra A notes would read
+    as bogus `moved` pairs against the wrong B note instead of `missing`.
     No association is ever formed beyond ONE BEAT of take B (`60 / bpm_b`,
     the bound CONTEXT.md publishes): past it the two notes are not the
     same sung event, and an unpaired note costs one beat while an
@@ -199,9 +216,17 @@ def compare_reports(
     classify per the policy above, onsets judged at take B's tempo
     (beats), so a slightly different tempo does not read as a time shift.
     """
-    notes_a = _note_list(a)
-    notes_b = _note_list(b)
-    bpm_a, bpm_b = _bpm_of(a), _bpm_of(b)
+    if document_a is None or document_b is None:
+        try:
+            if document_a is None:
+                document_a = read_reading_document(a)
+            if document_b is None:
+                document_b = read_reading_document(b)
+        except InvalidReading:
+            document_a = document_b = None
+    notes_a = _note_list(a, document_a)
+    notes_b = _note_list(b, document_b)
+    bpm_a, bpm_b = _bpm_of(a, document_a), _bpm_of(b, document_b)
     scale_a = bpm_a / bpm_b
     tol = _pairing_window(bpm_b)
     beats_s = 60.0 / bpm_b  # one quarter beat of take B, in seconds
@@ -270,4 +295,18 @@ def compare_take_files(
     ra, rb = read_report(path_a), read_report(path_b)
     if ra is None or rb is None:
         return None
-    return compare_reports(ra, rb, stem_a=Path(path_a).stem, stem_b=Path(path_b).stem)
+    # a document with one unfrozen row is as unreadable as a missing file:
+    # the CLI names the take instead of comparing a silently thinned side
+    try:
+        document_a = read_reading_document(ra)
+        document_b = read_reading_document(rb)
+    except InvalidReading:
+        return None
+    return _compare_documents(
+        ra,
+        rb,
+        Path(path_a).stem,
+        Path(path_b).stem,
+        document_a,
+        document_b,
+    )

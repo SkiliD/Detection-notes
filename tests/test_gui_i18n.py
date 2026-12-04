@@ -16,13 +16,6 @@ from v2m.core import i18n
 from v2m.core.i18n import set_language, tr
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture(autouse=True)
 def _restore_language(monkeypatch, tmp_path):
     """Sandbox the language and theme preferences for each GUI test."""
@@ -61,11 +54,13 @@ def test_saved_theme_is_applied_and_selection_persists(qapp, monkeypatch, tmp_pa
         window.close()
 
 
-def test_file_dialog_speaks_the_current_language(qapp, monkeypatch):
+def test_file_dialog_speaks_the_current_language(qapp, monkeypatch, tmp_path):
     from PyQt6.QtWidgets import QFileDialog
 
+    from v2m.gui import export_destination as ed
     from v2m.gui import main_window as mw
 
+    monkeypatch.setattr(ed, "EXPORT_DIRECTORY_FILE", tmp_path / "export-directory")
     seen: dict[str, str] = {}
 
     def fake_get_open_file_name(parent, title, directory, selected_filter):  # noqa: ANN001
@@ -132,7 +127,7 @@ def test_file_dialog_speaks_the_current_language(qapp, monkeypatch):
                 key=None,
             )
         )
-        assert save_dialog["title"] == "Enregistrer l'export"
+        assert save_dialog["title"] == "Enregistrer l’export"
         assert "Partition MusicXML (*.musicxml)" in save_dialog["filters"]
     finally:
         win.close()
@@ -161,12 +156,12 @@ def test_file_analysis_outcome_preserves_audio_and_cache_status(qapp, monkeypatc
         real_set_signal(signal, sr)
 
     monkeypatch.setattr(win.page_results.waveform, "set_signal", _capture_audio)
-    monkeypatch.setattr(win, "_export_results", lambda: None)
+    monkeypatch.setattr(win, "export_results", lambda: None)
     monkeypatch.setattr(win, "_coherence_summary", lambda _res: "coherence verdict")
 
     try:
         win._on_analysis_done(outcome)
-        assert win._signal_cache["take.wav"] is audio
+        assert win.audio.file_signal("take.wav") is audio
         assert seen_audio == [audio]
         cache_prefix = tr("ui status cache").split("{", 1)[0].strip()
         assert win.statusBar().currentMessage().startswith(cache_prefix)
@@ -187,7 +182,7 @@ def test_results_panel_translates_key_label_and_figures(qapp):
     """
     from types import SimpleNamespace
 
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     note = SimpleNamespace(midi=60, figure="noire", start=0.0, end=0.5)
     res = SimpleNamespace(
@@ -209,13 +204,92 @@ def test_results_panel_translates_key_label_and_figures(qapp):
         # the value slots ARE the i18n keys (SLOT_KEYS is the key tuple),
         # so the tr() key guard sees every panel label statically
         assert panel._values["key key"].text() == "C majeur"
-        assert panel._values["key alternatives"].text() == "A mineur"
+        assert panel._values["key alternatives"].text() == "A mineur 0,74"
         assert panel._values["key figures"].text() == "noire ×1"
 
         set_language("en")
         panel.set_results(res)
         assert panel._values["key key"].text() == "C major"
         assert panel._values["key figures"].text() == "quarter ×1"
+    finally:
+        panel.deleteLater()
+
+
+def test_a_close_key_call_names_the_runner_up_and_the_gap(qapp):
+    """A near-tie is shown as one: the window never asserts a lone winner."""
+    from types import SimpleNamespace
+
+    from v2m.gui.panels import ResultsPanel
+
+    res = SimpleNamespace(
+        source="take.wav",
+        duration_s=1.0,
+        tempo=None,
+        meter=None,
+        key=SimpleNamespace(
+            best=SimpleNamespace(label="F minor", score=0.6011),
+            alternatives=[SimpleNamespace(label="F major", score=0.5808)],
+        ),
+        chord=None,
+        notes=[SimpleNamespace(midi=60, figure="noire", start=0.0, end=0.5)],
+    )
+    panel = ResultsPanel()
+    try:
+        set_language("fr")
+        panel.set_results(res)
+        assert (
+            panel._values["key key"].text()
+            == "F mineur — proche de F majeur (écart 0,020)"
+        )
+        assert panel._values["key alternatives"].text() == "F majeur 0,58"
+
+        set_language("en")
+        panel.set_results(res)
+        assert panel._values["key key"].text() == "F minor — close to F major (gap 0.020)"
+    finally:
+        panel.deleteLater()
+
+
+def test_a_close_chord_call_names_the_runner_up_and_the_gap(qapp):
+    """A near-tie chord is shown as one, and the other alternative stays."""
+    from types import SimpleNamespace
+
+    from v2m.core.chords import ChordCandidate, ChordResult
+    from v2m.gui.panels import ResultsPanel
+
+    res = SimpleNamespace(
+        source="take.wav",
+        duration_s=1.0,
+        tempo=None,
+        meter=None,
+        key=None,
+        chord=ChordResult(
+            ChordCandidate("C", "", 0.8011),
+            [ChordCandidate("A", "m", 0.7808), ChordCandidate("E", "m", 0.70)],
+        ),
+        notes=[SimpleNamespace(midi=60, figure="noire", start=0.0, end=0.5)],
+    )
+    panel = ResultsPanel()
+    try:
+        set_language("fr")
+        panel.set_results(res)
+        assert (
+            panel._values["key chord"].text()
+            == "Do majeur — proche de La mineur (écart 0,020)  (Mi mineur)"
+        )
+
+        set_language("en")
+        panel.set_results(res)
+        assert (
+            panel._values["key chord"].text()
+            == "C — close to Am (gap 0.020)  (Em)"
+        )
+
+        res.chord = ChordResult(
+            ChordCandidate("C", "", 0.91), [ChordCandidate("A", "m", 0.74)]
+        )
+        panel.set_results(res)
+        assert panel._values["key chord"].text() == "C  (Am)"
     finally:
         panel.deleteLater()
 
@@ -229,7 +303,7 @@ def test_results_panel_shows_the_tuning_offset_with_advice(qapp):
     """
     from types import SimpleNamespace
 
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     res = SimpleNamespace(
         source="take.wav", duration_s=1.0, tempo=None, meter=None,
@@ -265,7 +339,7 @@ def test_results_panel_shows_the_per_take_intonation_report(qapp):
     from types import SimpleNamespace
 
     from v2m.core.i18n import set_language
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     # 12 notes, all sharp-leaning: each register band holds MIN_NOTES notes,
     # so the mid and high leans are announced while the low band (a 2.5 c
@@ -321,7 +395,7 @@ def test_results_panel_names_the_halves_of_a_drifting_take(qapp):
     from types import SimpleNamespace
 
     from v2m.core.i18n import set_language
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     notes = [
         SimpleNamespace(midi=60 + index, deviation=deviation, figure="noire")
@@ -354,7 +428,7 @@ def test_results_panel_intonation_stays_silent_without_evidence(qapp):
     from types import SimpleNamespace
 
     from v2m.core.i18n import set_language
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     panel = ResultsPanel()
     try:

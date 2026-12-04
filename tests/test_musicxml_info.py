@@ -3,10 +3,11 @@
 import xml.etree.ElementTree as ET
 
 from scorexml import text_of
+
 from v2m.core.chords import ChordCandidate
 from v2m.core.grid import BeatGrid
 from v2m.core.keys import KeyCandidate, KeyResult
-from v2m.core.musicxml import build_score_xml, _confidence_color
+from v2m.core.musicxml import _confidence_color, build_score_xml
 from v2m.core.notes import Note
 
 BPM = 120.0

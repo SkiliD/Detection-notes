@@ -27,7 +27,7 @@ from xml.sax.saxutils import escape
 from .grid import CATALOGUE, BeatGrid
 from .grid import MUSICXML_DIVISIONS as DIVISIONS
 from .i18n import tr_chord_label
-from .music import NOTE_NAMES, midi_to_name_fr
+from .music import key_fifths, midi_to_name_fr, spell
 
 # Below this overlap a "note" on a beat is a segmentation artifact, not a
 # sound: the beat is written without it.
@@ -91,29 +91,17 @@ def _rest_run_xml(steps: int, figure: str | None, breath: bool = False) -> str:
     return "".join(parts)
 
 
-_FIFTHS_MAJ = {
-    "C": 0, "G": 1, "D": 2, "A": 3, "E": 4, "B": 5, "F#": 6, "C#": 7,
-    "F": -1, "Bb": -2, "Eb": -3, "Ab": -4, "Db": -5, "Gb": -6, "Cb": -7,
-}
-_ENH = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#"}
+def _pitch_xml(midi: int, fifths: int) -> str:
+    """One <pitch>, spelled by the take's key.
 
-
-def _key_fifths(tonic: str, mode: str) -> int:
-    t = tonic
-    if mode == "minor":
-        t = NOTE_NAMES[(NOTE_NAMES.index(t) + 3) % 12]  # relative majeure
-    # the table covers sharps AND common flats; enharmonic fallback otherwise
-    if t in _FIFTHS_MAJ:
-        return _FIFTHS_MAJ[t]
-    return _FIFTHS_MAJ.get(_ENH.get(t, t), 0)
-
-
-def _pitch_xml(midi: int) -> str:
-    name = NOTE_NAMES[midi % 12]
-    octave = midi // 12 - 1
-    step, alter = (name[:-1], 1) if name.endswith("#") else (name, 0)
-    alter_xml = "<alter>1</alter>" if alter else ""
-    return f"<pitch><step>{step}</step>{alter_xml}<octave>{octave}</octave></pitch>"
+    The letter, the accidental and the octave come from `music.spell` — the
+    same call the staff draws from — so a flat key prints flats in the file
+    exactly where it engraves them, and a B♭ never leaves as an A♯.
+    """
+    spelled = spell(midi, fifths)
+    alter_xml = f"<alter>{spelled.alter}</alter>" if spelled.alter else ""
+    head = f"<pitch><step>{spelled.letter}</step>{alter_xml}"
+    return f"{head}<octave>{spelled.octave}</octave></pitch>"
 
 
 def _confidence_color(conf: float) -> str | None:
@@ -133,18 +121,20 @@ def _note_xml(
     tuplet_side: str | None = None,
     color: str | None = None,
     lyric: str | None = None,
+    fifths: int = 0,
 ) -> str:
     """One <note> (or a rest when midi is None), typed by its duration.
 
     A silence is typed from its written duration, never from a detected
     label: the <duration> is what fills the measure, so a label that
     disagreed with it would leave a file importers read differently.
+    `fifths` spells a sounding note; a rest ignores it.
     """
     steps = max(1, int(steps))
     type_, dots = _TYPE_BY_STEPS.get(steps, ("quarter", 0))
     is_tuplet = steps in _TUPLET_STEPS
     parts = [f'<note color="{color}">'] if color else ["<note>"]
-    parts.append("<rest/>" if midi is None else _pitch_xml(midi))
+    parts.append("<rest/>" if midi is None else _pitch_xml(midi, fifths))
     parts.append(f"<duration>{steps}</duration>")
     for t in ties:
         parts.append(f'<tie type="{t}"/>')
@@ -240,6 +230,7 @@ def _render_triplet_block(
     grid: BeatGrid,
     colored: bool = False,
     with_lyric: bool = False,
+    fifths: int = 0,
 ) -> str:
     """Render the block: equal durations + start/stop bracket."""
     total_steps = max(1, grid.steps(block.end - block.start, per_beat=DIVISIONS))
@@ -254,6 +245,7 @@ def _render_triplet_block(
                 tuplet_side=side,
                 color=_confidence_color(n.confidence) if colored else None,
                 lyric=midi_to_name_fr(n.midi) if with_lyric else None,
+                fifths=fifths,
             )
         )
     return "".join(out)
@@ -341,7 +333,7 @@ def build_score_xml(
     max_end = max((n.end for n in notes), default=0.0)
     total_measures = max(1, int(max_end / measure_s + 0.999))
 
-    fifths = _key_fifths(key.best.tonic, key.best.mode) if key else 0
+    fifths = key_fifths(key) if key else 0
     key_label = key.best.label if key else None
 
     # measure-aligned chords -> quick lookup by starting measure (1-based)
@@ -440,6 +432,7 @@ def build_score_xml(
                         grid,
                         colored=with_note_colors,
                         with_lyric=with_solfa_lyrics,
+                        fifths=fifths,
                     )
                 )
                 skip_until = blk.end
@@ -481,6 +474,7 @@ def build_score_xml(
                             ties=tuple(ties),
                             color=_confidence_color(n.confidence) if with_note_colors else None,
                             lyric=midi_to_name_fr(n.midi) if with_solfa_lyrics else None,
+                            fifths=fifths,
                         )
                     )
                     cursor = seg_end

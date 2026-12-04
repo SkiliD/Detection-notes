@@ -19,7 +19,7 @@ class ClickPlayer:
     """Play one click per call through the default output device.
 
     `sd.play` would stop the previous sound before starting the next (and it
-    steals the shared default stream the NotePlayer uses), so clicks stream
+    steals the shared default stream the playback session uses), so clicks stream
     through their own OutputStream: the writer pulls queued clicks, silence
     fills the gaps, and a click can overlap the tail of the previous one.
     """
@@ -70,7 +70,7 @@ class ClickPlayer:
                 self._stream.stop()
                 self._stream.close()
             except Exception:
-                pass
+                pass  # best-effort teardown: stop/close must not mask the real error
             self._stream = None
         with self._lock:
             self._queue.clear()

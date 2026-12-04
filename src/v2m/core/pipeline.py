@@ -2,30 +2,35 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 
 import numpy as np
 
 from . import audio_io, takes
-from .chords import (
-    ChordResult,
-    detect_chord_progression,
-    detect_chord_segments,
-    detect_chords,
-)
-from .figures import label_notes
+from .chords import ChordResult
 from .grid import BeatGrid, Meter
 from .i18n import tr
-from .keys import KeyResult, detect_key, snap_to_key
-from .meter import detect_meter, dotted_pulse_tempo
+from .keys import KeyResult
+from .meter import dotted_pulse_tempo
 from .notes import DEFAULT_MIN_NOTE_S, DEFAULT_SEMITONES, Note, interpret
 from .observation import FORMAT_VERSION, VoiceObservation
 from .onsets import compute_onset_strengths
 from .pitch import PitchTrack
-from .rests import Rest, detect_rests
+from .reading_facts import facts_from_notes
+from .rests import Rest
 from .tempo import BPM_RANGE, TempoResult, detect_tempo, refine_bpm_with_onsets
+
+# The slice of the progress bar each step of the reading occupies. The steps
+# and their order belong to core.reading_facts; only the fractions are the
+# pipeline's business (they narrate the analysis, not the reading).
+_FACT_STAGE_FRACTIONS = {
+    "progress key": 0.90,
+    "progress chords": 0.91,
+    "progress figures": 0.95,
+    "progress rests": 0.96,
+}
 
 
 @dataclass
@@ -33,25 +38,30 @@ class AnalysisResult:
     source: str
     duration_s: float
     notes: list[Note]
-    tempo: Optional[TempoResult]
-    key: Optional[KeyResult]
-    pitch: Optional[PitchTrack] = None
-    meter: Optional[Meter] = None
-    note_positions: Optional[list] = None  # (measure, beat) per note
+    tempo: TempoResult | None
+    key: KeyResult | None
+    pitch: PitchTrack | None = None
+    meter: Meter | None = None
+    note_positions: list | None = None  # (measure, beat) per note
     num_measures: int = 0
-    chord: Optional[ChordResult] = None
-    chord_segments: Optional[list] = None  # (start_s, end_s, ChordCandidate) — legacy 2 s
-    chord_progression: Optional[list] = None  # (m0, m1, ChordCandidate) per measure
-    rests: Optional[list[Rest]] = None  # breaths/phrase gaps (lead-in included)
-    grid: Optional[BeatGrid] = None  # the metric frame: seconds <-> beats
+    chord: ChordResult | None = None
+    chord_segments: list | None = None  # (start_s, end_s, ChordCandidate) — legacy 2 s
+    chord_progression: list | None = None  # (m0, m1, ChordCandidate) per measure
+    rests: list[Rest] | None = None  # breaths/phrase gaps (lead-in included)
+    grid: BeatGrid | None = None  # the metric frame: seconds <-> beats
     sr: int = audio_io.SR
     observation: VoiceObservation | None = None
     tuning_offset_st: float = 0.0  # the take's systematic offset, absorbed before rounding
     # the live/final decomposition (core.compare.breakdown), attached by
     # LiveTake.finalize when the take has a live reading: ONE source for
     # the JSON block, the results-panel explainer and the per-take archive
-    live_vs_final: Optional[dict] = None
+    live_vs_final: dict | None = None
     manual_pitch_corrections: bool = False
+    # the fresh segmentation BEFORE facts_from_notes applies the key snap
+    # and figure labels: score_accuracy --truth compares against this
+    # reading. Fresh-analysis evidence, not re-derived by edits; a consumer
+    # that needs the edited labels keeps reading `notes`.
+    raw_notes: list[Note] | None = None
 
     def quantize_step(self, division: int = 16) -> float:
         """Seconds per grid division (16 = sixteenth) at the detected tempo."""
@@ -102,7 +112,7 @@ def analyze_signal(
     sr: int,
     source: str = "signal",
     opts: AnalyzeOptions | None = None,
-    progress: Optional[Callable[[float, str], None]] = None,
+    progress: Callable[[float, str], None] | None = None,
 ) -> AnalysisResult:
     """Full analysis of a mono float32 signal.
 
@@ -129,7 +139,7 @@ def analyze_signal(
 
 def interpret_observation(
     observation: VoiceObservation,
-    tempo: Optional[TempoResult],
+    tempo: TempoResult | None,
     source: str,
     opts: AnalyzeOptions,
     report: Callable[[float, str], None],
@@ -154,19 +164,6 @@ def interpret_observation(
     # one number, reported in the JSON as cents
     tuning_offset = observation.tuning_offset_st
 
-    report(0.90, tr("progress key"))
-    key = detect_key(notes)
-    # context-aware pitch snap: a note that sits almost
-    # exactly between two semitones resolves toward whichever neighbour IS
-    # a degree of the detected key — the global tuning offset (notes.py)
-    # cannot see a mistuned degree, the scale can. No-op without a key.
-    if key is not None:
-        snap_to_key(notes, key.best)
-
-    report(0.91, tr("progress chords"))
-    chord = detect_chords(notes)
-    chord_segments = detect_chord_segments(notes) if chord else []
-
     report(0.92, tr("progress refine"))
     # Onset strengths feed both dotted-pulse tempo correction and meter
     # detection, so compute them before refining tempo or detecting meter.
@@ -186,36 +183,24 @@ def interpret_observation(
         beat_times = np.arange(t0, duration_s, 60.0 / refined)
         tempo = TempoResult(bpm=round(refined, 2), beats=beat_times)
 
-    report(0.95, tr("progress figures"))
-    meter: Optional[Meter] = None
-    positions: Optional[list] = None
-    num_measures = 0
-    progression: list = []
-    grid: Optional[BeatGrid] = None
-    if tempo and tempo.bpm > 0:
-        # the figures only need the beat, so they are labeled as soon as the
-        # tempo is known; the measure-aware grid comes right after, once the
-        # accent evidence has decided the meter
-        grid = BeatGrid(tempo.bpm)
-        label_notes(notes, grid)
-        # accents (relative onset strengths) feed the 2/4 vs 3/4 vs 4/4
-        # decision — already computed above, before the tempo correction
-        meter = detect_meter(notes, tempo.bpm)
-        grid = grid.with_meter(meter)
-        positions = grid.positions(notes)
-        num_measures = grid.measures(notes)
-        progression = detect_chord_progression(notes, grid, num_measures)
+    # Freeze the raw segmentation before facts_from_notes mutates the note
+    # labels (key snap, figures): the truth score must compare the reading
+    # the pipeline made, not a second detect_notes pass.
+    raw_notes = [replace(n) for n in notes]
 
-    report(0.96, tr("progress rests"))
-    # breaths between phrases, written as rests on the score. An addition,
-    # never a prerequisite: any failure here degrades to no rests at all
-    # instead of costing the analysis the user already waited for. The
-    # observation rides along so a rest with a HEARD air intake is marked
-    # `breath` (the score shows where the singer actually took air).
-    try:
-        rests = detect_rests(notes, grid, observation=observation)
-    except (TypeError, ValueError, AttributeError):
-        rests = []
+    # ONE owner for every note-derived fact (key, chords, figures, meter,
+    # rests): a retouch re-runs this same reading (edits.refresh_result_facts)
+    # with the same evidence, which is why a breath heard in a gap survives an
+    # edit. `snap_key` is the fresh measurement's own context-aware snap — a
+    # note between two semitones resolves toward a degree of the detected key;
+    # an edit passes False, the singer's correction standing as the truth.
+    facts = facts_from_notes(
+        notes,
+        tempo,
+        observation=observation,
+        snap_key=True,
+        on_stage=lambda key: report(_FACT_STAGE_FRACTIONS[key], tr(key)),
+    )
 
     report(1.0, tr("progress done"))
     return AnalysisResult(
@@ -223,20 +208,21 @@ def interpret_observation(
         source=source,
         duration_s=duration_s,
         notes=notes,
+        raw_notes=raw_notes,
         tempo=tempo,
-        key=key,
+        key=facts.key,
         # the observation's curve is the ONLY one: it is already cleaned (the
         # transition mask included), so the result does not carry a second,
         # unused copy of the raw curve
         pitch=observation.pitch,
-        meter=meter,
-        note_positions=positions,
-        num_measures=num_measures,
-        chord=chord,
-        chord_segments=chord_segments,
-        chord_progression=progression,
-        rests=rests,
-        grid=grid,
+        meter=facts.meter,
+        note_positions=facts.positions,
+        num_measures=facts.num_measures,
+        chord=facts.chord,
+        chord_segments=facts.chord_segments,
+        chord_progression=facts.progression,
+        rests=facts.rests,
+        grid=facts.grid,
         sr=observation.sample_rate,
         observation=observation,
     )
@@ -245,7 +231,7 @@ def interpret_observation(
 def analyze_file(
     path: str,
     opts: AnalyzeOptions | None = None,
-    progress: Optional[Callable[[float, str], None]] = None,
+    progress: Callable[[float, str], None] | None = None,
 ) -> FileAnalysis:
     """Analyze one audio file and return its result, audio, and cache fact.
 
@@ -298,7 +284,7 @@ def cached_observation(
     y: np.ndarray,
     sr: int,
     opts: AnalyzeOptions,
-) -> Optional[VoiceObservation]:
+) -> VoiceObservation | None:
     """A take's cached observation, or None when it must be (re)computed.
 
     The cache does not merely SAVE time: it must read the SAME evidence

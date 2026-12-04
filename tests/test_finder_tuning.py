@@ -12,15 +12,7 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import pytest
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _page():
@@ -136,7 +128,7 @@ def test_the_tuning_follows_the_note_being_sung(qapp, monkeypatch):
     """`_on_note` derives the verdict from the same reading it names."""
     page = _page()
     monkeypatch.setattr(
-        page,
+        page.mic,
         "_thread",
         _FakeThread(_FakeSegmenter(confirmed=(60.0, 261.6), heard=(60.0, 261.6))),
     )
@@ -159,7 +151,7 @@ def test_the_tuning_follows_the_note_being_sung(qapp, monkeypatch):
 def test_no_reading_hides_the_verdict(qapp, monkeypatch):
     """A quiet mic says nothing — no stale cents left hanging."""
     page = _page()
-    monkeypatch.setattr(page, "_thread", _FakeThread(_FakeSegmenter()))
+    monkeypatch.setattr(page.mic, "_thread", _FakeThread(_FakeSegmenter()))
     try:
         page.set_tuning(12.0)
         assert page.label_tuning.text()
@@ -175,7 +167,7 @@ def test_the_verdict_is_re_rendered_on_a_language_switch(qapp, monkeypatch):
     from v2m.core.i18n import get_language, set_language, tr
 
     page = _page()
-    monkeypatch.setattr(page, "_thread", _FakeThread(_FakeSegmenter()))
+    monkeypatch.setattr(page.mic, "_thread", _FakeThread(_FakeSegmenter()))
     previous = get_language()
     try:
         set_language("fr")

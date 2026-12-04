@@ -7,11 +7,11 @@ from scorexml import assert_measures_close, score_root, text_of
 
 from v2m.core.grid import BeatGrid, Meter
 from v2m.core.keys import KeyCandidate, KeyResult
+from v2m.core.music import NOTE_NAMES, key_fifths
 from v2m.core.musicxml import (
     _TUPLET_STEPS,
     _TYPE_BY_STEPS,
     DIVISIONS,
-    _key_fifths,
     build_score_xml,
     save_musicxml,
 )
@@ -31,6 +31,10 @@ def _parse(xml: str) -> ET.Element:
     return ET.fromstring(body)
 
 
+def _fifths_of(xml: str) -> int:
+    return int(text_of(_parse(xml).find("part/measure/attributes/key/fifths")))
+
+
 def test_valid_xml_and_structure():
     notes = [Note(start=0.0, end=0.5, midi=60, confidence=0.9)]
     xml = build_score_xml(notes, GRID, KEY_C)
@@ -45,12 +49,57 @@ def test_valid_xml_and_structure():
     assert text_of(attrs.find("clef/sign")) == "G"
 
 
-def test_key_fifths_mapping():
-    assert _key_fifths("C", "major") == 0
-    assert _key_fifths("G", "major") == 1
-    assert _key_fifths("Eb", "major") == -3
-    assert _key_fifths("A", "minor") == 0  # C major's relative
-    assert _key_fifths("E", "minor") == 1
+def test_the_score_and_the_staff_engrave_the_same_key_signature():
+    """One owner for the armure: the file cannot contradict the staff.
+
+    Every tonic the detector can emit — the twelve sharp-spelled names, in
+    both modes — must reach <fifths> as the staff already draws it. C minor
+    reads -3 and F minor -4; the enharmonic names D#/G#/A# major are the
+    ones the detector can hand over while no signature draws them.
+    """
+    note = [Note(start=0.0, end=0.5, midi=60, confidence=0.9)]
+    for mode in ("major", "minor"):
+        for tonic in NOTE_NAMES:
+            key = KeyResult(KeyCandidate(tonic, mode, 0.9), [])
+            staff = layout_staff(note, grid=GRID, key=key.best)
+            assert staff.fifths == key_fifths(key)
+            assert _fifths_of(build_score_xml(note, GRID, key)) == staff.fifths, f"{tonic} {mode}"
+
+
+def test_a_c_minor_take_engraves_three_flats_and_a_b_flat():
+    """C minor three flats, and MIDI 70 is B♭ — not an A♯ under those flats.
+
+    A signature of flats whose altered notes were still written as sharps
+    reads as a different score from the staff.
+    """
+    key = KeyResult(KeyCandidate("C", "minor", 0.9), [])
+    note = [Note(start=0.0, end=0.5, midi=70, confidence=0.9)]
+    staff = layout_staff(note, grid=GRID, key=key.best)
+    assert (staff.fifths, staff.notes[0].alter) == (-3, -1)
+
+    root = _parse(build_score_xml(note, GRID, key))
+    assert text_of(root.find("part/measure/attributes/key/fifths")) == "-3"
+    pitch = root.find("part/measure/note/pitch")
+    assert text_of(pitch.find("step")) == "B"
+    assert text_of(pitch.find("alter")) == "-1"
+
+
+def test_f_minor_engraves_four_flats():
+    key = KeyResult(KeyCandidate("F", "minor", 0.9), [])
+    note = [Note(start=0.0, end=0.5, midi=60, confidence=0.9)]
+    assert _fifths_of(build_score_xml(note, GRID, key)) == -4
+
+
+def test_a_flat_key_reaches_the_triplet_notes():
+    """The triplet writer must be handed the key, not fall back on C major."""
+    td = (2 / 3) * 0.5
+    notes = [Note(start=i * td, end=(i + 1) * td, midi=70, confidence=0.9) for i in range(3)]
+    for n in notes:
+        n.figure = "triolet de noire"
+    key = KeyResult(KeyCandidate("C", "minor", 0.9), [])
+    pitches = _parse(build_score_xml(notes, GRID, key)).findall("part/measure/note/pitch")
+    assert [text_of(p.find("step")) for p in pitches] == ["B", "B", "B"]
+    assert [text_of(p.find("alter")) for p in pitches] == ["-1", "-1", "-1"]
 
 
 def test_long_note_tied_across_beats():

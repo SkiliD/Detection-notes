@@ -61,9 +61,36 @@ jobs:
             libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libportaudio2
       - name: Install the package and the development extras
         # The extras carry pytest-xdist (addopts asks for two workers) and ruff.
-        # pyproject's ranges are what a clone installs: the pin file
-        # (constraints.txt) is local working material and is NOT in the repo.
-        run: pip install -e ".[dev]"
+        # pyproject's ranges are what a USER installs; the versioned pin
+        # (constraints.txt) is what this job installs, so the runner resolves
+        # the stack the audio references were frozen on instead of whatever is
+        # newest — an unconstrained resolve once moved librosa/numba/numpy and
+        # 143 tests read that other engine as a regression.
+        run: pip install -e ".[dev]" -c constraints.txt
+      - name: The lint gate (ruff)
+        # The SAME command the local gate runs, on the same selection
+        # (pyproject: E, F, I, B, plus the documented E501 exemption for the
+        # i18n data table). `scripts` is in it because this job RUNS two of
+        # those scripts (make_demo.py, gui_smoke_test.py): a dead import or an
+        # unused variable stops the run before the suite's minutes are spent.
+        run: ruff check src tests scripts
+      - name: The type gate (pyright)
+        # The SAME selection the local gate checks. The CLI arguments are the
+        # boundary, not pyproject's `include = ["src"]` (which a command-line
+        # selection overrides), so CI and a developer's machine cannot
+        # disagree about which files were checked. `scripts` is in it because
+        # this job RUNS two of those scripts (make_demo.py, gui_smoke_test.py)
+        # and profile_analysis.py is the measurement tool the reports quote.
+        # NOTHING is excluded: the Qt view layer is checked here too. Before
+        # `src/v2m/gui/qt_stubs.py` carried its bridges, that layer's findings
+        # were third-party stub facts and no pin pair read 0 — 116 on PyQt6
+        # 6.11/pyqtgraph 0.14, 153 on 6.12.1/0.14, 163 and 190 on pyqtgraph
+        # 0.13.3, with 150 of the 153 inside the view layer — so a pyproject
+        # `exclude` kept the gate green by leaving it out. Those numbers are
+        # the history that justified the exclusion; this step no longer reads
+        # them. Today the same `pyright src scripts` selection passes with the
+        # view layer in it, and pyproject names no `exclude`.
+        run: pyright src scripts
       - name: The demo take the smoke test reads
         # gitignored, and the suite's yin fixtures refuse any other file of that
         # name: regenerate it rather than ship it.
@@ -73,10 +100,12 @@ jobs:
         # processes are separate PIDs, so a native crash inside one loses the
         # step's output and reports only "Segmentation fault" — and a runner
         # has two slow cores to split anyway. The budget above has the room.
+        # `-rs` prints every skip WITH its reason at the end: a clone without
+        # the takes skips the corpus guard, and a green log must say why.
         run: |
           install -d -m 700 "$XDG_RUNTIME_DIR"
           set -o pipefail
-          pytest tests/ -q -n 0 2>&1 | tee "$RUNNER_TEMP/suite.log"
+          pytest tests/ -q -n 0 -rs 2>&1 | tee "$RUNNER_TEMP/suite.log"
       - name: Keep the suite's log
         # `always()`: the crash trace is exactly what a failed run leaves behind,
         # and the step view truncates it.

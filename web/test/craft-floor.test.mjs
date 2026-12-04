@@ -498,12 +498,12 @@ function contrast(foreground, background) {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-test("headings balance their lines, running prose stays pretty", async () => {
+test("headings balance their lines, running prose and hints stay pretty", async () => {
   const css = await readFile(join(WEB, "style.css"), "utf8");
   for (const selector of ["h1", "h2"]) {
     assert.match(ruleBody(css, selector), /text-wrap:\s*balance/, `${selector} does not balance`);
   }
-  for (const selector of [".deck", ".fineprint"]) {
+  for (const selector of [".deck", ".fineprint", ".hints"]) {
     assert.match(ruleBody(css, selector), /text-wrap:\s*pretty/, `${selector} does not wrap pretty`);
   }
 });

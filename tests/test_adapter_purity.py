@@ -16,6 +16,7 @@ adapter snippets verify that the checker rejects forbidden imports and calls.
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -90,3 +91,103 @@ def test_adapters_import_no_detection_entry():
 def test_the_guard_rejects_adapter_fact_derivation(snippet):
     """Representative detection imports and calls are refused in adapters."""
     assert _violations(snippet), "the checker must reject this snippet"
+
+
+# --------------------------------------------------------------------------- #
+# The page surface: a window-side module reaches a NAMED verb, never a private
+# --------------------------------------------------------------------------- #
+
+WINDOW_SIDE = [
+    ROOT / "src" / "v2m" / "gui" / "main_window.py",
+    ROOT / "src" / "v2m" / "gui" / "live_producer.py",
+    ROOT / "src" / "v2m" / "gui" / "live_capture.py",
+]
+
+
+def _private_page_reads(source: str) -> list[str]:
+    """Private members of a page, reached from a window-side expression.
+
+    ADR 0039 gives a page a NAMED surface. The window read
+    `page_results._selected_note_indices` three times and the producer read
+    `_page._set_input_state`; both are named verbs now, so the read has no
+    private spelling left to hide behind.
+    """
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Attribute) or not node.attr.startswith("_"):
+            continue
+        owner = getattr(node.value, "attr", None) or getattr(node.value, "id", "")
+        if owner.startswith("page_") or owner == "_page":
+            found.append(f"{owner}.{node.attr}")
+    return found
+
+
+def test_window_side_modules_never_read_a_private_page_member():
+    """The window and the live cycle use page verbs, never page internals."""
+    offenders = []
+    for path in WINDOW_SIDE:
+        assert path.exists(), f"the guard scans a file that no longer exists: {path}"
+        found = _private_page_reads(path.read_text(encoding="utf-8"))
+        if found:
+            offenders.append(f"{path.name}: {sorted(set(found))}")
+    assert not offenders, (
+        "a window-side module reached into a page's privates (name the verb): "
+        + "; ".join(offenders)
+    )
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "indices = win.page_results._selected_note_indices()\n",
+        "self._page._set_input_state('ui mic waiting')\n",
+    ],
+    ids=["window-private-selection", "cycle-private-status"],
+)
+def test_the_page_surface_guard_bites(snippet):
+    """Both spellings the leak used are refused by the checker."""
+    assert _private_page_reads(snippet), "the checker must reject this snippet"
+
+
+# --------------------------------------------------------------------------- #
+# The window's public callback verbs: every one has a caller
+# --------------------------------------------------------------------------- #
+
+
+def _unreferenced_callback_verbs(source: str, corpus: str) -> list[str]:
+    """Public `on_*` methods of `MainWindow` nothing outside their def names.
+
+    `on_toggle_finder` was a second name for `FinderPage.toggle`, and no caller
+    existed: on a 134-method window that is surface a reader has to rule out
+    before trusting the rest. The page keeps the verb; the window keeps none.
+    """
+    tree = ast.parse(source)
+    main_window = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MainWindow"
+    )
+    dead: list[str] = []
+    for node in main_window.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("on_"):
+            continue
+        if len(re.findall(rf"\b{re.escape(node.name)}\b", corpus)) <= 1:
+            dead.append(node.name)
+    return dead
+
+
+def test_every_public_callback_verb_of_the_window_has_a_caller():
+    """A callback verb nobody connects is surface without a subject."""
+    window = (ROOT / "src" / "v2m" / "gui" / "main_window.py").read_text(encoding="utf-8")
+    corpus = "\n".join(
+        p.read_text(encoding="utf-8")
+        for base in (ROOT / "src", ROOT / "tests")
+        for p in base.rglob("*.py")
+    )
+    dead = _unreferenced_callback_verbs(window, corpus)
+    assert not dead, f"window callbacks nobody calls: {dead}"
+
+
+def test_the_dead_verb_guard_bites():
+    snippet = "class MainWindow:\n    def on_orphan(self):\n        pass\n"
+    assert _unreferenced_callback_verbs(snippet, snippet) == ["on_orphan"]

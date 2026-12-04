@@ -1,7 +1,7 @@
 """Diagnose what the transcription does to a REAL take, and where it strains.
 
 Usage:
-    python scripts/score_accuracy.py take.wav [--truth truth.json] [--json report.json]
+    python scripts/score_accuracy.py take.wav [--truth <take>.truth.json] [--json report.json]
                                               [--no-attacks] [--compare] [--golden]
                                               [--diagnose] [--output DIR]
 
@@ -20,9 +20,12 @@ the result "sounds wrong":
                           evidence adds nothing here (or the recording has
                           no exploitable consonants).
 
-`--truth truth.json` compares against known notes, in the format
-`{"notes": [{"midi": 60, "start_s": 0.3, "dur_s": 0.6}, ...]}` (the same
-harness as the tests, `tests/voicetruth.py`).
+`--truth <take>.truth.json` compares against an ear-verified take, in the
+format `prises_verite/README.md` documents: `audio`, `checked_by: "humain"`
+and per-note `midi`/`start`/`end`. The same file the guide writes and the
+corpus replays; a `--annotate` draft is refused by `checked_by`. The score
+reads the pipeline's unsnapped notes, so it does not run `detect_notes` a
+second time.
 
 `--compare` replays the analysis a second time (same file, same engine,
 decoding included, no artifacts exported) and compares the segmentation
@@ -62,8 +65,9 @@ from v2m.core.audit import (
 from v2m.core.i18n import tr_figure
 from v2m.core.notes import ATTACK_TOL_S, MIN_UNCONFIRMED_S
 from v2m.core.onsets import detect_attacks
-from v2m.core.pipeline import AnalyzeOptions, analyze_signal
+from v2m.core.pipeline import AnalysisResult, AnalyzeOptions, analyze_signal
 from v2m.core.report import export_result
+from v2m.core.truth import TruthError, TruthTake, load_truth
 
 DEFAULT_AUDIO = "demo.wav"
 SKIP_PIPELINE_STAGES = ("decoding", "Done")
@@ -72,7 +76,10 @@ SKIP_PIPELINE_STAGES = ("decoding", "Done")
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Transcription report for a real take")
     p.add_argument("audio", nargs="?", default=DEFAULT_AUDIO, help="audio file to analyze")
-    p.add_argument("--truth", help="JSON of known notes (ground truth)")
+    p.add_argument(
+        "--truth",
+        help="ear-verified <take>.truth.json (prises_verite format: audio, checked_by, notes)",
+    )
     p.add_argument("--json", dest="json_out", help="write the report as JSON")
     p.add_argument(
         "--no-attacks", action="store_true", help="without attack evidence (geometry only)"
@@ -102,12 +109,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def analyze(path: str, use_attacks: bool, out_dir: Path):
-    """Analyze the file and return (result, detected attacks)."""
+    """Analyze the file and return (result, detected attacks).
+
+    The normal path reuses the attacks the pipeline's observation already
+    built: the diagnostics must not make a second attack pass just to count
+    evidence the analysis holds. `--no-attacks` is the one case with no
+    observation attacks, so it detects them for the report only.
+    """
     y = audio_io.load_file(path)
     result = analyze_signal(
         y, audio_io.SR, source=path, opts=AnalyzeOptions(use_attacks=use_attacks)
     )
-    found = detect_attacks(y, audio_io.SR)
+    found = result.observation.attacks if result.observation is not None else None
+    if found is None:
+        found = detect_attacks(y, audio_io.SR)
     export_result(result, str(out_dir / Path(path).stem))
     return result, found
 
@@ -306,19 +321,23 @@ def report(result, diag: dict, attacks_used: bool, table: bool = True) -> str:
     return "\n".join(out)
 
 
-def truth_accuracy(path: str, truth_path: str) -> str:
-    """Compare against known notes, with the tests' harness."""
+def truth_accuracy(result: AnalysisResult, truth: TruthTake) -> str:
+    """Compare the pipeline's unsnapped notes against the validated truth.
+
+    `analyze_signal` keeps the segmentation before `facts_from_notes` applies
+    the key snap, on `AnalysisResult.raw_notes`. Reading that field preserves
+    the historical fidelity line without running `detect_notes` a second time;
+    the attack mode is already baked into the pipeline's observation.
+    """
     root = Path(v2m.__file__).resolve().parents[2]
     if str(root / "tests") not in sys.path:
         sys.path.insert(0, str(root / "tests"))
-    from voicetruth import SungNote, describe, detect_notes, measure  # test helper
+    from voicetruth import describe, measure  # test helper
 
-    payload = json.loads(Path(truth_path).read_text(encoding="utf-8"))
-    truth = [
-        SungNote(int(n["midi"]), float(n["start_s"]), float(n["dur_s"])) for n in payload["notes"]
-    ]
-    notes = detect_notes(audio_io.load_file(path), audio_io.SR)
-    return "  " + describe(measure(notes, truth))
+    if result.raw_notes is None:
+        raise RuntimeError("analysis result has no raw notes")
+    notes = result.raw_notes
+    return "  " + describe(measure(notes, list(truth.notes)))
 
 
 # --------------------------------------------------------------------------- #
@@ -333,6 +352,13 @@ def main(argv: list[str] | None = None) -> int:
     if not Path(args.audio).exists():
         print(f"File not found: {args.audio}")
         return 2
+    truth: TruthTake | None = None
+    if args.truth:
+        try:
+            truth = load_truth(args.truth, audio_name=Path(args.audio).name)
+        except TruthError as exc:
+            print("truth invalide :\n  " + "\n  ".join(exc.errors))
+            return 2
     out_dir = Path(args.output) if args.output else Path(tempfile.mkdtemp(prefix="v2m_score_"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -405,11 +431,11 @@ def main(argv: list[str] | None = None) -> int:
             print("-----------------------------------------")
             print("  segmentation identical to the reference" if not diffs else "\n".join(diffs))
 
-    if args.truth:
+    if truth is not None:
         print("")
         print("Ground truth")
         print("------------")
-        print(truth_accuracy(args.audio, args.truth))
+        print(truth_accuracy(result, truth))
 
     payload = {
         "source": result.source,

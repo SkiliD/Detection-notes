@@ -21,16 +21,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.qt_app import qt_app
 from v2m.gui import staff, widgets
 
 GUI = Path(widgets.__file__).parent
-
-
-def qapp():
-    """One QApplication for the painted-widget checks (offscreen in the suite)."""
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _luminance(value: str) -> float:
@@ -68,7 +62,7 @@ def _painted_pairs() -> dict[str, tuple[str, str]]:
 @pytest.mark.parametrize("theme", widgets.THEMES)
 def test_every_painted_word_clears_the_page_s_ratio(theme):
     widgets.set_theme(theme)
-    app = qapp()
+    app = qt_app()
     app.setStyleSheet(widgets.theme_stylesheet())
     weak = [
         f"{site}: {_ink(ink)} on {_ink(surface)} = {_contrast(_ink(ink), _ink(surface)):.2f}:1"
@@ -82,11 +76,14 @@ def test_every_painted_word_clears_the_page_s_ratio(theme):
 def test_the_plot_widgets_paint_with_the_theme_ink(theme):
     # The pen is the fact, not the token: pyqtgraph's config default is what
     # actually reaches the painter, and it is a fixed grey.
+    from v2m.gui.panels import WaveformView
+    from v2m.gui.roll import PianoRoll
+
     widgets.set_theme(theme)
-    app = qapp()
+    app = qt_app()
     app.setStyleSheet(widgets.theme_stylesheet())
-    roll = widgets.PianoRoll()
-    waveform = widgets.WaveformView()
+    roll = PianoRoll()
+    waveform = WaveformView()
     try:
         for widget in (roll, waveform):
             for axis_name in ("left", "bottom"):
@@ -103,10 +100,12 @@ def test_the_plot_widgets_paint_with_the_theme_ink(theme):
 
 def test_no_plot_widget_falls_back_to_pyqtgraphs_grey():
     # The next plot widget must not re-introduce the blind spot: every
-    # `PlotWidget` subclass in the shared module inks its own words, and the
-    # page that builds a plot inline sets the pens itself.
-    source = (GUI / "widgets.py").read_text(encoding="utf-8")
-    plots = re.findall(r"class (\w+)\(pg\.PlotWidget\):(.*?)(?=\nclass |\Z)", source, re.S)
+    # `PlotWidget` subclass in a shared view module inks its own words, and
+    # the page that builds a plot inline sets the pens itself.
+    plots = []
+    for module in ("widgets.py", "roll.py", "panels.py"):
+        source = (GUI / module).read_text(encoding="utf-8")
+        plots += re.findall(r"class (\w+)\(pg\.PlotWidget\):(.*?)(?=\nclass |\Z)", source, re.S)
     assert plots, "the plot widgets moved: this guard has nothing to read"
     for name, body in plots:
         assert "ink_plot(" in body or "setTextPen" in body, (

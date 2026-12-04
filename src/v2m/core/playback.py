@@ -2,16 +2,17 @@
 
 Two distinct jobs, two distinct types:
 
-- :func:`render_notes` / :func:`pitch_shift_signal` / :class:`NotePlayer`
-  are the RENDER ENGINE: they turn notes (or a voice signal) into the
-  float32 buffers the results page listens to. No thread, no device.
+- :func:`render_notes` / :func:`pitch_shift_signal` / :func:`prepare_playback`
+  / :class:`NotePlayer` are the RENDER ENGINE: they turn notes (or a voice
+  signal) into the float32 buffers the results page listens to. No thread,
+  no device.
 - :class:`PlaybackSession` is the PLAYER: one clock, one OutputStream,
   three modes (piano / voice / both). It owns playback and the shared
   playhead; the GUI never starts a sound itself.
 
-``NotePlayer`` keeps a thin ``signal``/``duration`` shape because the GUI
-stores it (the piano source is re-rendered on gain/transpose changes) and
-tests assert on the rendered buffers.
+``NotePlayer`` keeps a thin ``signal``/``duration`` shape for one-source
+callers (the render tests); whole-take playback uses ``PlaybackPreparer``
+and the session's prepared pair.
 """
 
 from __future__ import annotations
@@ -242,6 +243,128 @@ def pitch_shift_signal(y: np.ndarray, semitones: float, sr: int = audio_io.SR) -
     return np.clip(shifted, -1.0, 1.0).astype(np.float32)
 
 
+def prepare_voice(
+    signal: np.ndarray | None,
+    transpose: int,
+    sr: int = audio_io.SR,
+) -> np.ndarray:
+    """The ONE audible-voice recipe: the take's signal at its export transpose.
+
+    The piano keeps the take's pitch; only the voice follows the export
+    transposition. `prepare_playback` and `NotePlayer` read the voice through
+    this function, so "voice" cannot mean raw audio in one path and shifted
+    audio in another.
+    """
+    if signal is None:
+        return np.zeros(0, dtype=np.float32)
+    if not transpose:
+        return np.asarray(signal, dtype=np.float32)
+    return pitch_shift_signal(signal, transpose, sr)
+
+
+@dataclass(frozen=True)
+class PlaybackBuffers:
+    """The two audible buffers of one take, prepared together.
+
+    `piano` is the rendered notes at the current gain and keeps the take's
+    pitch; `voice` is the take's signal at the export transpose. An absent
+    voice is an empty buffer, never a missing source. Preparing both here is
+    what lets a caller replace the whole pair before resuming the shared
+    timeline once.
+    """
+
+    piano: np.ndarray
+    voice: np.ndarray
+
+
+def prepare_playback(
+    notes,
+    signal: np.ndarray | None = None,
+    *,
+    sr: int = audio_io.SR,
+    transpose: int = 0,
+    gain: float = 1.0,
+) -> PlaybackBuffers:
+    """Prepare the piano and voice sources of one take as ONE value.
+
+    The piano is re-rendered at `gain` and keeps the take's pitch; the voice
+    is `prepare_voice(signal, transpose, sr)`, so it follows the export
+    transposition while keeping its duration. Callers hand both buffers to
+    `PlaybackSession.set_sources` at once: a transposition cannot pair a new
+    piano with a stale voice, and the session is resumed only afterwards. This
+    stateless form serves tests and one-shot callers; `PlaybackPreparer` owns
+    the reusable pair production playback stages.
+    """
+    return PlaybackBuffers(
+        piano=_render_piano(notes, sr=sr, gain=gain),
+        voice=_render_voice(signal, transpose=transpose, sr=sr),
+    )
+
+
+_UNSET = object()
+
+
+def _render_piano(notes, *, sr: int, gain: float) -> np.ndarray:
+    """The one piano half of a prepared pair."""
+    return render_notes(notes or [], sr=sr, gain=gain)
+
+
+def _render_voice(
+    signal: np.ndarray | None, *, transpose: int, sr: int
+) -> np.ndarray:
+    """The one voice half of a prepared pair."""
+    return prepare_voice(signal, transpose, sr)
+
+
+class PlaybackPreparer:
+    """Prepare one take's pair, reusing each buffer until its inputs move.
+
+    The voice is shifted again only when the signal, sample rate or transpose
+    changes; the piano is re-rendered only when the notes, sample rate or gain
+    changes. Identity decides the take: a new array/list is new input even when
+    the samples look equal. An unchanged take is returned as the same pair, so
+    play and seek do not re-render either buffer.
+    """
+
+    def __init__(self) -> None:
+        self._notes: object = _UNSET
+        self._signal: object = _UNSET
+        self._sr: int | None = None
+        self._transpose: int | None = None
+        self._gain: float | None = None
+        self._buffers = PlaybackBuffers(
+            piano=np.zeros(0, dtype=np.float32),
+            voice=np.zeros(0, dtype=np.float32),
+        )
+
+    def prepare(
+        self,
+        notes,
+        signal: np.ndarray | None = None,
+        *,
+        sr: int = audio_io.SR,
+        transpose: int = 0,
+        gain: float = 1.0,
+    ) -> PlaybackBuffers:
+        """Prepare both buffers, reusing each until its own inputs move."""
+        if signal is not self._signal or sr != self._sr or transpose != self._transpose:
+            self._buffers = PlaybackBuffers(
+                piano=self._buffers.piano,
+                voice=_render_voice(signal, transpose=transpose, sr=sr),
+            )
+            self._signal = signal
+        if notes is not self._notes or sr != self._sr or gain != self._gain:
+            self._buffers = PlaybackBuffers(
+                piano=_render_piano(notes, sr=sr, gain=gain),
+                voice=self._buffers.voice,
+            )
+            self._notes = notes
+        self._sr = sr
+        self._transpose = transpose
+        self._gain = gain
+        return self._buffers
+
+
 class NotePlayer:
     """A rendered source, ready for a PlaybackSession: nothing plays here.
 
@@ -249,7 +372,9 @@ class NotePlayer:
     (the voice) it keeps that. The old class also PLAYED its own signal in
     a thread — that second way of starting a sound is what the session
     replaced, so the play/stop/position half is gone: a NotePlayer is now
-    just a buffer with its duration, and the GUI hands it to the session.
+    just a buffer with its duration. Whole-take playback goes through
+    `PlaybackPreparer`; this remains the one-source shape the render tests
+    pin.
     """
 
     def __init__(
@@ -259,14 +384,13 @@ class NotePlayer:
         transpose: int = 0,
         gain: float = 1.0,
         signal: np.ndarray | None = None,
-        on_error=None,
     ):
         self.sr = sr
         if signal is not None:
             # a raw signal (the singer's voice) plays at its own level;
-            # transpose shifts it in place, keeping the duration exact so
-            # it stays in sync with the piano over the whole take
-            self.signal = pitch_shift_signal(signal, transpose, sr) if transpose else np.asarray(signal, dtype=np.float32)
+            # `prepare_voice` applies the export transpose while keeping the
+            # duration exact, so it stays in sync with the piano.
+            self.signal = prepare_voice(signal, transpose, sr)
         else:
             self.signal = render_notes(notes or [], sr=sr, transpose=transpose, gain=gain)
         self.duration = len(self.signal) / sr

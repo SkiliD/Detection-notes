@@ -18,15 +18,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 
-from v2m.core import audio_io
+from v2m.core import audio_io, takes
 from v2m.core import take_export as te
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _fake_live_result(source: str = "live") -> SimpleNamespace:
@@ -52,20 +45,20 @@ def test_export_writes_the_take_audio_only_when_asked(qapp, monkeypatch, tmp_pat
 
     monkeypatch.setattr(te, "export_result", fake_export)
     # the take folder is redirected: the test must never write into the repo
-    monkeypatch.setattr(mw, "live_export_dir", lambda stem: tmp_path / Path(stem).name)
+    monkeypatch.setattr(takes, "LIVE_TAKES_DIR", tmp_path)
 
     win = mw.MainWindow()
     try:
         win.result = cast(Any, _fake_live_result())
-        win._live_signal = (np.ones(audio_io.SR, dtype=np.float32) * 0.1)
+        win.live.signal = (np.ones(audio_io.SR, dtype=np.float32) * 0.1)
 
-        win._live_record_audio = False
-        win._export_results()
+        win.live.record_audio = False
+        win.export_results()
         assert not list(tmp_path.rglob("*.wav")), "audio written without the box ticked"
 
-        win._live_record_audio = True
-        win._automatic_live_result = cast(Any, _fake_live_result())
-        win._export_results()
+        win.live.record_audio = True
+        win.live.automatic_result = cast(Any, _fake_live_result())
+        win.export_results()
         wavs = list(tmp_path.rglob("*.wav"))
         assert len(wavs) == 1, f"one .wav expected, saw {wavs}"
         # the file is readable back, at the analysis rate and the right length
@@ -84,11 +77,11 @@ def test_export_writes_the_take_audio_only_when_asked(qapp, monkeypatch, tmp_pat
         automatic_bytes = automatic_json.read_bytes()
 
         # Re-exporting a corrected reading must preserve the original capture.
-        win._live_signal = np.full(audio_io.SR, 0.8, dtype=np.float32)
+        win.live.signal = np.full(audio_io.SR, 0.8, dtype=np.float32)
         corrected_result = _fake_live_result()
         corrected_result.manual_pitch_corrections = True
         win.result = cast(Any, corrected_result)
-        win._export_results()
+        win.export_results()
         assert wavs[0].read_bytes() == original_wav
         from v2m.core.takes import corrected_reading_dir
 
@@ -99,7 +92,7 @@ def test_export_writes_the_take_audio_only_when_asked(qapp, monkeypatch, tmp_pat
         # ...and a FILE analysis never writes an audio copy, box or no box:
         # its audio already exists at the input path
         win.result = cast(Any, _fake_live_result(source="chant.wav"))
-        win._export_results()
+        win.export_results()
         assert len(list(tmp_path.rglob("*.wav"))) == 1
     finally:
         win.close()
@@ -115,11 +108,37 @@ def test_the_audio_box_is_read_when_the_take_starts():
         assert win.page_live.chk_record_audio.isChecked() is True
         win.page_live.chk_record_audio.setChecked(True)
         # what `on_start_live` does with the box (no capture started here)
-        win._live_record_audio = win.page_live.chk_record_audio.isChecked()
+        win.live.record_audio = win.page_live.chk_record_audio.isChecked()
         win.page_live.chk_record_audio.setChecked(False)  # toggled mid-take
-        assert win._live_record_audio is True, "the mid-take toggle changed the choice"
+        assert win.live.record_audio is True, "the mid-take toggle changed the choice"
         assert win.page_live.chk_record_audio.text()  # a label in the current language
     finally:
+        win.close()
+
+
+def test_a_take_reads_the_pages_named_record_verb(qapp, monkeypatch):
+    """The producer asks the PAGE, never its checkbox (ADR 0039).
+
+    The take's audio promise is read through `record_audio_checked()`: the
+    widget says yes and the verb says no, so a producer still reaching for
+    `chk_record_audio` would record audio the page refused. The named verb is
+    what lets the page change its own reading without the cycle knowing how.
+    """
+    import sounddevice as sd
+
+    from tests.test_live_gui import FakeMic
+    from v2m.gui import main_window as mw
+
+    monkeypatch.setattr(sd, "InputStream", FakeMic)
+    win = mw.MainWindow()
+    try:
+        win.page_live.chk_record_audio.setChecked(True)
+        monkeypatch.setattr(win.page_live, "record_audio_checked", lambda: False)
+        win._pump_replay_queue = lambda: None
+        win.on_start_live()
+        assert win.live.record_audio is False, "the checkbox was read, not the verb"
+    finally:
+        win.on_stop_live()
         win.close()
 
 
@@ -132,29 +151,30 @@ def test_a_new_take_never_keeps_the_previous_take_signal(qapp):
     win = mw.MainWindow()
     try:
         old = np.full(audio_io.SR, 0.5, dtype=np.float32)
-        win._live_signal = old
+        win.live.signal = old
         # what on_start_live does (no capture here): the NEW take owns all
         # the live buffers
-        win._live_signal = None
-        assert win._live_signal is None, "the old take survived the start"
+        win.live.signal = None
+        assert win.live.signal is None, "the old take survived the start"
 
         # ...and the take's end: the EVENT's bytes are the source of
         # truth, a stale signal cannot survive a finished analysis
-        win._live_signal = old
+        win.live.signal = old
         new = np.full(2 * audio_io.SR, 0.1, dtype=np.float32)
-        win._on_live_analysis_done(
+        win.live_session.apply_analysis(
             cast(
                 Any,
                 SimpleNamespace(
                     source="live", tempo=SimpleNamespace(bpm=120.0),
                     key=SimpleNamespace(best=SimpleNamespace(label="C major")),
                     notes=[],
+                    sr=audio_io.SR,
                 ),
             ),
             new.tobytes(),
         )
-        assert win._live_signal is not old
-        assert len(win._live_signal) == len(new), (
+        assert win.live.signal is not old
+        assert len(win.live.signal) == len(new), (
             "the finished analysis kept an earlier take's signal"
         )
     finally:

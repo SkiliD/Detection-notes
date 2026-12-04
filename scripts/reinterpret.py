@@ -29,8 +29,13 @@ take with other thresholds in milliseconds and shows what moves.
   (curve sample by sample, attacks, clock — where the ENGINE changed, not
   only the reading), then the segmentation gap.
 - `--no-attacks` ignores the attack evidence (geometry only).
+- the reading diff compares against the take's OWN report, beside the
+  audio (`<take>.json`), from any working directory; a missing or corrupt
+  report only means "nothing to diff", never an error.
 - `-o` / `--output` re-exports the artifacts (score + report) to a folder;
-  without it the script writes nothing but `--save`'s observation.
+  a later re-read of the SAME audio still diffs against the report beside
+  the take, not the copy in that folder. Without `-o` the script writes
+  nothing but `--save`'s observation.
 
 Without `-o`, nothing is written: the script is for LOOKING at the diff,
 not overwriting an existing analysis.
@@ -38,17 +43,17 @@ not overwriting an existing analysis.
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from v2m.core import audio_io
+from v2m.core import audio_io, takes
 from v2m.core.notes import DEFAULT_MIN_NOTE_S, DEFAULT_SEMITONES
 from v2m.core.observation import DEFAULT_MIN_CONF, VoiceObservation
 from v2m.core.pipeline import AnalyzeOptions, interpret_observation
 from v2m.core.report import export_result
+from v2m.core.takes import read_report
 from v2m.core.tempo import BPM_RANGE, TempoResult, detect_tempo
 
 
@@ -114,13 +119,19 @@ def observation_path(audio: str) -> Path:
     return Path(audio).with_suffix(".observation.npz")
 
 
-def source_stem(args: argparse.Namespace) -> str:
-    """The common stem of the audio, the observation and the report."""
+def source_stem(args: argparse.Namespace) -> Path:
+    """The common PREFIX of the audio, the observation and the report.
+
+    The take's folder travels with the prefix, so the report beside the take
+    answers from any working directory.
+    """
     if args.audio:
-        return Path(args.audio).stem
-    name = Path(args.observation).name
+        return Path(args.audio).with_suffix("")
+    saved = Path(args.observation)
     suffix = ".observation.npz"
-    return name[: -len(suffix)] if name.endswith(suffix) else Path(name).stem
+    if saved.name.endswith(suffix):
+        return saved.with_name(saved.name[: -len(suffix)])
+    return saved.with_suffix("")
 
 
 def load_observation(args: argparse.Namespace) -> VoiceObservation:
@@ -136,7 +147,7 @@ def load_observation(args: argparse.Namespace) -> VoiceObservation:
     )
 
 
-def tempo_of(args: argparse.Namespace, stem: str, observation: VoiceObservation):
+def tempo_of(args: argparse.Namespace, stem: str | Path, observation: VoiceObservation):
     """The input tempo: detected on the audio, else read from the existing report.
 
     Without audio or report, `None`: the interpretation can only produce
@@ -145,9 +156,8 @@ def tempo_of(args: argparse.Namespace, stem: str, observation: VoiceObservation)
     if args.audio:
         y = audio_io.load_file(args.audio)
         return detect_tempo(y, audio_io.SR, bpm_range=BPM_RANGE)
-    report_path = Path(f"{stem}.json")
-    if report_path.exists():
-        rep = json.loads(report_path.read_text(encoding="utf-8"))
+    rep = read_report(takes.report_path(stem))
+    if rep is not None:
         bpm = (rep.get("tempo") or {}).get("bpm")
         if bpm:
             beats = np.arange(0.0, observation.duration_s, 60.0 / float(bpm))
@@ -422,23 +432,23 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  tonalité    : {result.key.best.label if result.key else 'non détectée'}")
     print(f"  notes       : {len(result.notes)}")
 
-    report_path = Path(f"{stem}.json")
-    if report_path.exists():
-        old = json.loads(report_path.read_text(encoding="utf-8"))
+    report = takes.report_path(stem)
+    old = read_report(report)
+    if old is not None:
         old_notes = [
             [round(n["start_s"], 4), round(n["duration_s"], 4), int(n["midi"])]
             for n in old.get("notes", [])
         ]
         diffs = diff_notes(old_notes, notes_fingerprint(result))
         print("")
-        print(f"Diff contre {report_path}")
-        print("-" * (13 + len(str(report_path))))
+        print(f"Diff contre {report}")
+        print("-" * (13 + len(str(report))))
         print("  lecture identique au rapport existant" if not diffs else "\n".join(diffs))
         old_tempo = (old.get("tempo") or {}).get("bpm")
         if old_tempo and result.tempo and abs(float(old_tempo) - result.tempo.bpm) >= 0.005:
             print(f"  tempo : {old_tempo} -> {result.tempo.bpm}")
     else:
-        print(f"\nAucun rapport {report_path} : diff impossible (première lecture).")
+        print(f"\nAucun rapport {report} : diff impossible (première lecture).")
 
     if args.output:
         if result.tempo is None or result.key is None:
@@ -446,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         out_dir = Path(args.output)
         out_dir.mkdir(parents=True, exist_ok=True)
-        export_result(result, str(out_dir / stem))
+        export_result(result, str(out_dir / Path(stem).name))
         print(f"\nArtefacts : {out_dir}")
 
     return 0

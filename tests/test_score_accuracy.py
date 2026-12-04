@@ -18,6 +18,9 @@ it. These replays cost ~16 s out of ~47 s (~34% of the suite —
 measured): they are marked `slow` (deselect with
 `-m "not slow"` for a fast loop), but stay IN the suite by default — a
 net that no longer runs is not a net.
+
+`--truth` reads the guide's ear-verified `<take>.truth.json` through
+`core.truth` and follows the report's `--no-attacks` choice.
 """
 
 from __future__ import annotations
@@ -32,7 +35,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
-
 from conftest import SR, silence, sine_note
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "score_accuracy.py"
@@ -128,7 +130,11 @@ def test_golden_saves_then_detects_the_same_take(tmp_path):
 
     second_rc, second_out = _run(wav, "--golden")
     _expect(second_rc == 0, "--golden second visit failed", second_out)
-    _expect("identical to the reference" in second_out, "the second visit must be identical", second_out)
+    _expect(
+        "identical to the reference" in second_out,
+        "the second visit must be identical",
+        second_out,
+    )
 
 
 @pytest.mark.slow
@@ -178,6 +184,185 @@ def test_compare_fingerprints_bites_on_a_drift():
     drifted = dict(stable, tempo_bpm=119.0, notes=[(0.0, 0.5, 60, "noire", 0.9)])
     diffs = compare_fingerprints(stable, drifted)
     assert diffs and len(diffs) == 2  # the tempo AND note 1's strength
+
+
+def test_truth_reads_an_ear_verified_take_from_prises_verite(tmp_path):
+    """The guide's `<take>.truth.json` is the truth `--truth` must read.
+
+    A guide-verified take carries `audio`/`checked_by` and per-note
+    `start`/`end`; the diagnostic reads that native format, converts it
+    through the core seam and measures it without a second schema.
+    """
+    wav = _wav(tmp_path)
+    # the truth filename differs from the audio: the script must pass the
+    # take's real name, not derive one from the truth's stem
+    truth = tmp_path / "verite.truth.json"
+    truth.write_text(
+        json.dumps(
+            {
+                "name": "melody",
+                "audio": "melody.wav",
+                "recorded": "2026-12-03",
+                "checked_by": "humain",
+                "notes": [
+                    {"midi": 57, "start": 0.0, "end": 0.4},
+                    {"midi": 60, "start": 0.5, "end": 0.9},
+                    {"midi": 64, "start": 1.0, "end": 1.4},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, out = _run(wav, "--truth", str(truth))
+
+    _expect(rc == 0, "--truth refused the guide's verified format", out)
+    assert "Ground truth" in out
+    assert "KeyError" not in out
+
+
+@pytest.mark.parametrize("no_attacks", [False, True])
+def test_truth_fidelity_is_identical_to_the_raw_detection(tmp_path, no_attacks):
+    """The pipeline's unsnapped notes keep the historical score exactly."""
+    import voicetruth
+
+    wav = _wav(tmp_path)
+    truth_notes = [
+        voicetruth.SungNote(57, 0.0, 0.4),
+        voicetruth.SungNote(60, 0.5, 0.4),
+        voicetruth.SungNote(64, 1.0, 0.4),
+    ]
+    truth = tmp_path / "melody.truth.json"
+    truth.write_text(
+        json.dumps(
+            {
+                "audio": "melody.wav",
+                "checked_by": "humain",
+                "notes": [
+                    {"midi": 57, "start": 0.0, "end": 0.4},
+                    {"midi": 60, "start": 0.5, "end": 0.9},
+                    {"midi": 64, "start": 1.0, "end": 1.4},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    expected = voicetruth.describe(
+        voicetruth.measure(
+            voicetruth.detect_notes(
+                _script.audio_io.load_file(wav), SR, with_attacks=not no_attacks
+            ),
+            truth_notes,
+        )
+    )
+    args = [wav, "--truth", str(truth)]
+    if no_attacks:
+        args.append("--no-attacks")
+
+    rc, out = _run(*args)
+
+    _expect(rc == 0, "--truth failed", out)
+    assert expected in out
+
+
+def test_truth_does_not_re_run_detection(tmp_path, monkeypatch):
+    """The score reads the pipeline's raw notes; it never detects them twice."""
+    import voicetruth
+
+    wav = _wav(tmp_path)
+    truth = tmp_path / "melody.truth.json"
+    truth.write_text(
+        json.dumps(
+            {
+                "audio": "melody.wav",
+                "checked_by": "humain",
+                "notes": [{"midi": 57, "start": 0.0, "end": 0.4}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("--truth re-ran detect_notes instead of reading raw_notes")
+
+    monkeypatch.setattr(voicetruth, "detect_notes", forbidden)
+
+    rc, out = _run(wav, "--truth", str(truth))
+
+    _expect(rc == 0, "--truth must reuse the pipeline's raw notes", out)
+    assert "Ground truth" in out
+
+
+def test_raw_notes_match_the_historical_reading_on_a_real_take():
+    """A real take proves the exposed copy is pre-snap and unchanged.
+
+    The synthetic fidelity test pins the score; this replay pins the seam on
+    a real voice: the raw copy must equal `detect_notes`, while at least one
+    post-snap label must differ (otherwise the take would not prove the key
+    snap happened after the copy). `chant.wav` is gitignored, so a clone
+    without it skips rather than inventing a take.
+    """
+    import voicetruth
+
+    audio = Path(__file__).resolve().parents[1] / "chant.wav"
+    if not audio.exists():
+        pytest.skip("chant.wav absent (gitignored) — real-take raw-notes pin skipped")
+    signal = _script.audio_io.load_file(str(audio))
+    result = _script.analyze_signal(signal, SR, source=str(audio))
+    historical = voicetruth.detect_notes(signal, SR)
+
+    assert result.raw_notes is not None
+    assert [(n.midi, round(n.start, 4)) for n in result.raw_notes] == [
+        (n.midi, round(n.start, 4)) for n in historical
+    ]
+    assert any(n.midi != raw.midi for n, raw in zip(result.notes, result.raw_notes, strict=True))
+
+
+def test_score_reuses_the_pipeline_attack_evidence(tmp_path, monkeypatch):
+    """The report's diagnostics do not make a second attack pass either."""
+    wav = _wav(tmp_path)
+    truth = tmp_path / "melody.truth.json"
+    truth.write_text(
+        json.dumps(
+            {
+                "audio": "melody.wav",
+                "checked_by": "humain",
+                "notes": [{"midi": 57, "start": 0.0, "end": 0.4}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the report re-ran detect_attacks")
+
+    monkeypatch.setattr(_script, "detect_attacks", forbidden)
+
+    rc, out = _run(wav, "--truth", str(truth))
+
+    _expect(rc == 0, "--truth must reuse the observation's attacks", out)
+    assert "attaques" in out
+
+
+def test_truth_refuses_a_machine_draft_and_names_the_reason(tmp_path):
+    """A draft is not a truth: the diagnostic refuses it, it does not crash."""
+    wav = _wav(tmp_path)
+    truth = tmp_path / "melody.truth.json"
+    truth.write_text(
+        json.dumps(
+            {
+                "audio": "melody.wav",
+                "checked_by": "machine",
+                "notes": [{"midi": 57, "start": 0.0, "end": 0.4}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, out = _run(wav, "--truth", str(truth))
+
+    assert rc == 2
+    assert "checked_by" in out and "humain" in out
 
 
 @pytest.mark.slow

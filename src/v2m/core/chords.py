@@ -49,6 +49,38 @@ class ChordResult:
     alternatives: list[ChordCandidate]
 
 
+# A chord call whose runner-up sits within this score gap is CLOSE: the display
+# names the runner-up and the gap instead of asserting the winner alone. The
+# key call qualifies a tie the same way (`keys.CLOSE_KEY_MARGIN` 0.05). Measured
+# on the 115 cached takes with a chord and a rival (2026-12-03): 17 sit under
+# 0.05, 6 under 0.02, and the closest is 0.000 (Fmaj7 / A#maj7) — a tie shown
+# as a lone winner without this note.
+CLOSE_CHORD_MARGIN = 0.05
+
+
+def chord_runner_up(chord):
+    """The strongest alternative, or None when the reading had no rival.
+
+    `_classify` sorts `alternatives`, but the display must not depend on
+    that: the runner-up is the best score, wherever it sits in the list.
+    """
+    alts = getattr(chord, "alternatives", None) or []
+    if not alts:
+        return None
+    return max(alts, key=lambda candidate: candidate.score)
+
+
+def chord_margin(chord) -> float:
+    """Gap between the chosen chord and its runner-up (0.0 without one)."""
+    rival = chord_runner_up(chord)
+    return 0.0 if rival is None else float(chord.best.score) - float(rival.score)
+
+
+def chord_is_close(chord) -> bool:
+    """True when the runner-up is within `CLOSE_CHORD_MARGIN` of the winner."""
+    return chord_runner_up(chord) is not None and chord_margin(chord) < CLOSE_CHORD_MARGIN
+
+
 def detect_chords(notes, top_k: int = 3) -> ChordResult | None:
     """Global chord over the whole recording (None if fewer than 3 notes)."""
     if len(notes) < 3:

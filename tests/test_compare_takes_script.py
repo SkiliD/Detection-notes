@@ -32,7 +32,7 @@ def _report(midis, starts, bpm=120.0):
         "tempo": {"bpm": bpm},
         "notes": [
             {"midi": m, "start_s": s, "end_s": s + 0.4}
-            for m, s in zip(midis, starts)
+            for m, s in zip(midis, starts, strict=True)
         ],
     }
 
@@ -50,6 +50,21 @@ def _takes_in(tmp_path, monkeypatch, reports: dict[str, dict]) -> None:
 
     for stem, rep in reports.items():
         write(stem, rep)
+
+
+def test_a_take_folder_argument_reads_the_report_its_folder_holds(tmp_path, monkeypatch):
+    """`compare_takes.py prises_live/<stem>` names a FOLDER, not a stem.
+
+    A take folder holds its report beside its own name
+    (`prises_live/<stem>/<stem>.json`).
+    """
+    monkeypatch.chdir(tmp_path)
+    folder = Path("prises_live") / "live_20261004_120000"
+    folder.mkdir(parents=True)
+    report = folder / f"{folder.name}.json"
+    report.write_text(json.dumps(_report([60], [0.2])), encoding="utf-8")
+
+    assert compare_takes._resolve(str(folder)) == report
 
 
 def test_a_missing_report_explains_and_exits_2(capsys, tmp_path, monkeypatch):
@@ -100,7 +115,7 @@ def test_differences_are_listed_in_singing_order(capsys, tmp_path, monkeypatch):
     out = capsys.readouterr().out
     # the ±1 neighbour (64->65, Mi4->Fa4) is NAMED as the rounding family,
     # NOT as a wrong note, and the verdict is NOT stable (a label change)
-    assert "voisin d'un demi-ton" in out and "Fa4" in out
+    assert "voisin d’un demi-ton" in out and "Fa4" in out
     assert not out.startswith("✓")
     # a purely shifted same-pitch note carries its beats
     _takes_in(

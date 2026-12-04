@@ -60,11 +60,12 @@ Contracts that require automated enforcement:
    interpreter, never i18n.
 
 9. **A Qt widget is constructed only where its screen is owned** (ADR
-   0010's pattern, complete): the shared library (gui/widgets.py,
-   gui/staff.py), a Page module (results/live/finder), the home builder,
-   or the composition window. A widget born in a helper, a dialog or a
-   fourth place re-opens "who owns this screen?" and fails until it
-   joins a Page (or earns its allowlist line with a reason).
+       0010's pattern, complete): the shared library (gui/widgets.py and the
+    view families beside it, gui/staff.py), a Page module
+    (results/live/finder), the home builder, or the composition window. A
+    widget born in a helper, a dialog or a fourth place re-opens "who owns
+    this screen?" and fails until it joins a Page (or earns its allowlist
+    line with a reason).
 
 10. **Shell scripts keep LF endings**: `.gitattributes` pins
     `*.sh text eol=lf` and `docker-entrypoint.sh` carries no CR — the
@@ -75,8 +76,15 @@ Contracts that require automated enforcement:
     class/id/pseudo selector in the whole file (extension names, dotfiles,
     hex colours, JS calls, JS properties, markup ids/attributes and Qt states
     excluded) must appear in `web/style.css`'s selector text — a renamed
-    control fails here instead of sending a reviewer to a rule that no longer
-    exists.
+       control fails here instead of sending a reviewer to a rule that no longer
+   exists.
+
+12. **A commit is the user's decision**: `AGENTS.md`'s session rules forbid
+    `git commit` (and amend/rebase/merge/cherry-pick/reset --hard/push)
+    without the user's authorization in the current request. A review
+    compares a change against the reference the user chose; an opportunistic
+    commit moves that reference, and the rule must name the verbs or nobody
+    applies it.
 """
 
 from __future__ import annotations
@@ -545,7 +553,7 @@ def _tr_key_offenders(rel: str, source: str, tables: dict) -> list[str]:
 
 
 def _input_status_offenders(rel: str, source: str, tables: dict) -> list[str]:
-    """Literal keys passed to `_set_input_state()` missing from one table.
+    """Literal keys passed to `set_input_state()` missing from one table.
 
     The live page names its microphone-status message by KEY and shows it
     through the indicator's own `set_input_state`, so the tr()-literal guard
@@ -557,7 +565,7 @@ def _input_status_offenders(rel: str, source: str, tables: dict) -> list[str]:
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
-        if node.func.attr != "_set_input_state" or not node.args:
+        if node.func.attr != "set_input_state" or not node.args:
             continue
         first = node.args[0]
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
@@ -676,7 +684,7 @@ def test_every_input_status_key_exists_in_both_language_tables():
             rel, path.read_text(encoding="utf-8"), i18n.STRINGS
         )
     assert not offenders, (
-        "_set_input_state() keys missing from the fr/en tables — the live page "
+        "set_input_state() keys missing from the fr/en tables — the live page "
         "would print the raw key:\n  " + "\n  ".join(offenders)
     )
 
@@ -685,9 +693,9 @@ def test_input_status_key_guard_bites():
     """The status guard has teeth on a missing key and spares a real one."""
     from v2m.core import i18n
 
-    bad = 'self._set_input_state("ui mic absent")\n'
+    bad = 'self.set_input_state("ui mic absent")\n'
     assert _input_status_offenders("live_page.py", bad, i18n.STRINGS)
-    ok = 'self._set_input_state("ui mic waiting")\n'
+    ok = 'self.set_input_state("ui mic waiting")\n'
     assert not _input_status_offenders("live_page.py", ok, i18n.STRINGS)
 
 
@@ -1120,7 +1128,11 @@ def test_subprocess_guard_bites():
 # — the drift the three-slice extraction just closed.
 WIDGET_OWNERS = {
     # the shared library: every reusable view, its helpers and its styles
-    "gui/widgets.py": "shared widget library",
+    "gui/widgets.py": "shared widget library (palette, stylesheet and view helpers)",
+    "gui/roll.py": "shared widget library (the note roll, its axes and its table)",
+    "gui/keyboard.py": "shared widget library (the PianoView keyboard)",
+    "gui/panels.py": "shared widget library (waveform, results panel, error banner)",
+    "gui/meters.py": "shared widget library (accuracy, tuning, level, live readout)",
     "gui/staff.py": "shared staff view (vector, no music font)",
     # the Page modules: widgets + behavior in one place
     "gui/results_page.py": "results Page module",
@@ -1245,6 +1257,21 @@ def test_shell_scripts_keep_lf_for_the_linux_image():
     )
     entrypoint = (REPO / "docker-entrypoint.sh").read_bytes()
     assert b"\r" not in entrypoint, "docker-entrypoint.sh carries CR line endings"
+
+
+# Guard 12: the commit gate. It lives in AGENTS.md (local working material, so
+# this skips on a clone) and refuses the deletion of the rule as a tidy-up.
+def test_agents_makes_a_commit_the_users_decision():
+    """Guard 12: no commit without the user's authorization, stated and kept."""
+    if not AGENTS.exists():
+        pytest.skip("AGENTS.md is local working material; a fresh clone does not carry it")
+    rules = AGENTS.read_text(encoding="utf-8")
+    rules = rules[rules.index("## Session rules") : rules.index("## Architecture seams")]
+    assert "No commit without the user's authorization" in rules, (
+        "the session rules no longer forbid an unauthorized commit"
+    )
+    for verb in ("`git commit`", "`git rebase`", "`git merge`", "`git push`"):
+        assert verb in rules, f"the commit rule does not name {verb}"
 
 
 # Guard 11: AGENTS.md names page selectors, so every one it names must still

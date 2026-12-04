@@ -18,8 +18,6 @@
 // disagree. `tests/test_web_build.py` fails if either band drifts.
 import { IN_TUNE_CENTS, NEAR_CENTS } from "./constants.js";
 
-export { IN_TUNE_CENTS, NEAR_CENTS };
-
 /**
  * The printed value of a deviation: whole signed cents, or null.
  *

@@ -433,6 +433,92 @@ def test_hold_window_constants_reject_a_moving_median():
     assert HOLD_ST < 1.0  # a wider hold glues whole steps (measured 64->65)
 
 
+def test_the_pending_window_keeps_its_frames_in_lockstep():
+    """`pending_times` and `pending_midis` are ONE window, written in lockstep.
+
+    push opens the window, the keep-trim drops the old frames of BOTH lists
+    by the same indices, and the reset empties them together; `_hold_window`
+    zips them with `strict=True` as the net under all three. A glide keeps
+    the segmenter PENDING without ever confirming, which is the only state
+    where the trim runs on every frame.
+    """
+    seg = LiveNoteSegmenter()
+    midi = 60.0
+    t = 0.0
+    lengths: list[int] = []
+    for _ in range(40):  # 0.4 s of a moving pitch: the spread test refuses it
+        t += 0.01
+        midi += 0.3
+        seg.push(t, float(midi_to_hz(midi)))
+        assert len(seg.pending_times) == len(seg.pending_midis), t
+        lengths.append(len(seg.pending_times))
+    assert seg.state == "PENDING"
+    # the trim ran: the window holds the last confirm_s (9 frames + the one
+    # just pushed), not all 40 of them
+    assert max(lengths) <= 11, lengths
+    assert seg.pending_times[-1] == pytest.approx(t)
+
+    # a mute frame cuts the window: BOTH lists are emptied, not one of them
+    seg.push(t + 0.01, float("nan"))
+    assert seg.pending_times == []
+    assert seg.pending_midis == []
+
+    # the next voiced frame opens a new window, again in lockstep
+    seg.push(t + 0.02, _hz(60))
+    assert len(seg.pending_times) == len(seg.pending_midis) == 1
+
+
+def test_a_desynced_pending_window_raises_instead_of_truncating():
+    """A one-sided write is a bug, and it must not read as a shorter window.
+
+    Two guards refuse it: `_trim_pending` — the window's ONE trim, the only
+    place that rebuilds both lists — checks the lengths first (its keep is
+    computed on the times' indices, so it would drop the tail of the longer
+    one by construction), and `_hold_window` zips with `strict=True`. Without
+    the latter the zip stops at the shorter list and the surviving frames
+    still clear the three-frame floor, so a dropped frame would travel as
+    evidence — the window below is what a silent zip answers with.
+    """
+
+    def pending_window() -> LiveNoteSegmenter:
+        seg = LiveNoteSegmenter(confirm_s=0.5)  # wide: the window stays open
+        _feed(seg, _hz(64), 0.0, 0.20)
+        assert seg.state == "PENDING"
+        assert len(seg.pending_times) == len(seg.pending_midis) >= 3
+        return seg
+
+    # a midi with no time: a silent zip would answer with a window cut to
+    # the shorter list, and that length still clears the three-frame floor
+    seg = pending_window()
+    seg.pending_midis.pop()
+    surviving = min(len(seg.pending_times), len(seg.pending_midis))
+    assert surviving == len(seg.pending_midis) >= 3, "the truncation the pin refuses"
+    with pytest.raises(ValueError):
+        seg._hold_window(0.20)
+    # the age filter cannot hide it: zip exhausts before the filter drops
+    # anything, so even the frame a stale pair would discard raises
+    with pytest.raises(ValueError):
+        seg._hold_window(200.0)
+
+    # and the other direction: a time with no midi
+    seg = pending_window()
+    seg.pending_times.append(0.19)
+    with pytest.raises(ValueError):
+        seg._hold_window(0.20)
+
+    # `push` is where a desync would surface in production: it must raise
+    # rather than let the window's trim heal the pair by truncation (that
+    # trim rebuilds both lists on the times' indices)
+    seg = pending_window()
+    seg.pending_midis.append(64.0)
+    with pytest.raises(ValueError):
+        seg.push(0.21, _hz(64))
+    # the midis list short instead: same refusal, before the trim indexes it
+    seg = pending_window()
+    seg.pending_midis.pop()
+    with pytest.raises(ValueError):
+        seg.push(0.21, _hz(64))
+
 def test_memory_and_attack_log_stay_bounded():
     """MEMORY_S / MAX_ATTACKS / CLEAN_FRAMES: the buffers that MUST stay
     bounded in a process that runs for hours (the YIN stream's own bound

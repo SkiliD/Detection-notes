@@ -11,8 +11,8 @@ clean_pitch interpolates the voiced gaps.
 from __future__ import annotations
 
 import numpy as np
-
 from voicetruth import SungNote, add_consonant, consonant_line, synthesize
+
 from v2m.core.notes import ATTACK_TOL_S, interpret
 from v2m.core.observation import VoiceObservation
 
@@ -42,7 +42,7 @@ def test_tata_on_a_continuous_tone_cuts_each_re_strike():
         add_consonant(y, t)
     obs, notes = _read(y)
     assert [n.midi for n in notes] == [60, 60, 60, 60]
-    for t, n in zip((0.1, 0.6, 1.0, 1.4), notes):
+    for t, n in zip((0.1, 0.6, 1.0, 1.4), notes, strict=True):
         assert abs(n.start - t) <= ATTACK_TOL_S, (
             f"note {n.start:.2f} does not sit at its burst {t:.2f}"
         )

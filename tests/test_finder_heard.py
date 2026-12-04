@@ -17,7 +17,6 @@ record confirmed notes only; heard() fills the NAME, never a key.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from v2m.core.liveseg import LiveNoteSegmenter, LivePitchStream
 

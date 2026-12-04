@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import coherence as coh
-from .i18n import tr
+from .i18n import format_number, tr
 
 # i18n keys (user-facing output): the table lives in i18n.py like every
 # visible string — the AST guard (test_docs_guard) refuses them elsewhere.
@@ -86,7 +86,10 @@ def weekly_text(data: dict) -> str:
         out.write("\n" + tr(WEEKLY_DAYS) + "\n")
         for d in data["days"]:
             checked = f"{d['checked']}" if d["checked"] is not None else "-"
-            rate = f"{d['rate_per_100']:.2f}" if d["rate_per_100"] is not None else "-"
+            # locale-safe like everywhere else: a French page reads "67,00", not "67.00"
+            rate = (
+                format_number(d["rate_per_100"], 2) if d["rate_per_100"] is not None else "-"
+            )
             out.write(
                 tr(WEEKLY_DAY_ROW).format(
                     date=d["date"],

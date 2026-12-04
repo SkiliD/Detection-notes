@@ -19,13 +19,6 @@ from PyQt6.QtGui import QKeyEvent
 from v2m.core.audio_io import SR
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def _live_window():
     """A window holding a live take: a final result, the take's signal and
     the CAPTURED live notes the frozen roll renders."""
@@ -43,8 +36,8 @@ def _live_window():
         key=None,
         pitch=None,
     )
-    win._live_signal = np.ones(int(1.5 * SR), dtype=np.float32)
-    win._last_take_live_notes = [
+    win.live.signal = np.ones(int(1.5 * SR), dtype=np.float32)
+    win.live.last_take_notes = [
         LiveNote(0.2, 0.5, 60),
         LiveNote(0.6, 0.9, 64),
     ]
@@ -70,7 +63,7 @@ def test_space_on_the_live_roll_auditions_the_captured_note(qapp, monkeypatch):
     try:
         roll = win.page_live.piano_live
         roll.set_selectable(True)  # the take has stopped: the roll is explorable
-        roll.set_notes(win._last_take_live_notes)
+        roll.set_notes(win.live.last_take_notes)
         roll.set_selection([1])  # the captured E4: 0.6 s -> 0.9 s
         win.stack.setCurrentWidget(win.page_live)
         played = _audition_probe(monkeypatch, win)
@@ -79,7 +72,7 @@ def test_space_on_the_live_roll_auditions_the_captured_note(qapp, monkeypatch):
 
         assert played["mode"] == "voice"
         assert len(played["voice"]) == pytest.approx(int(0.3 * SR), abs=4)
-        assert win._auditions.active_identity == ("captured", 1)
+        assert win.auditions.active_identity == ("captured", 1)
         assert not win.page_live.label_live_audition.isHidden()
         assert "E4" in win.page_live.label_live_audition.text()
     finally:
@@ -94,7 +87,7 @@ def test_a_second_space_and_the_stop_button_clear_the_readout(qapp, monkeypatch)
     try:
         roll = win.page_live.piano_live
         roll.set_selectable(True)
-        roll.set_notes(win._last_take_live_notes)
+        roll.set_notes(win.live.last_take_notes)
         roll.set_selection([0])
         _audition_probe(monkeypatch, win)
 
@@ -107,13 +100,13 @@ def test_a_second_space_and_the_stop_button_clear_the_readout(qapp, monkeypatch)
 
         _press(roll, Qt.Key.Key_Space)  # the same note: stop
 
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
         assert label.isHidden() and stop.isHidden()
 
         _press(roll, Qt.Key.Key_Space)
         assert not label.isHidden()
         stop.click()  # the readout's own stop action shares the path
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
         assert label.isHidden() and stop.isHidden()
     finally:
         win.close()
@@ -125,14 +118,14 @@ def test_a_running_take_auditions_nothing(qapp, monkeypatch):
     try:
         roll = win.page_live.piano_live
         roll.set_selectable(False)  # a running take is never picked
-        roll.set_notes(win._last_take_live_notes)
+        roll.set_notes(win.live.last_take_notes)
         roll.set_selection([0])  # gated out: the selection stays empty
         played = _audition_probe(monkeypatch, win)
 
         _press(roll, Qt.Key.Key_Space)
 
         assert "mode" not in played
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
         assert roll._selection == []
     finally:
         win.close()
@@ -144,15 +137,15 @@ def test_the_live_readout_clears_when_playback_ends(qapp, monkeypatch):
     try:
         roll = win.page_live.piano_live
         roll.set_selectable(True)
-        roll.set_notes(win._last_take_live_notes)
+        roll.set_notes(win.live.last_take_notes)
         roll.set_selection([0])
         _audition_probe(monkeypatch, win)
         _press(roll, Qt.Key.Key_Space)
         assert not win.page_live.label_live_audition.isHidden()
 
-        win._on_play_tick()  # the probe's play left the session stopped
+        win._play_timer.timeout.emit()  # the probe's play left the session stopped
 
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
         assert win.page_live.label_live_audition.isHidden()
     finally:
         win.close()

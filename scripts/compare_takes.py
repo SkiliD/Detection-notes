@@ -37,14 +37,21 @@ REASONS = ("same", "off1", "shifted", "moved")
 
 
 def _resolve(token: str) -> Path:
-    """One argument -> the report path: a path, or a stem in prises_live."""
+    """One argument -> the report path: a report, a take FOLDER, or a stem.
+
+    A `.json` token IS the report. A folder — the documented
+    `prises_live/<stem>` form — holds its report beside its own name. A bare
+    stem names a folder inside `prises_live/`. All three end at
+    `takes.report_path`, the one spelling of the artifact's name.
+    """
     p = Path(token)
-    if p.suffix != ".json":
-        # a bare stem: the take's folder holds its report (the artifact
-        # contract's layout: one sub-folder per take). Read at CALL time
-        # through the module: the owner stays the one `takes` owns.
-        p = takes.LIVE_TAKES_DIR / token / f"{token}.json"
-    return p
+    if p.suffix == ".json":
+        return p
+    if p.is_dir():  # a take folder: `prises_live/<stem>/<stem>.json`
+        return takes.report_path(p / p.name)
+    if p.parent != Path("."):  # a path without its report name: its own prefix
+        return takes.report_path(p)
+    return takes.report_path(takes.live_export_dir(p) / p)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -10,7 +10,8 @@ builds that corpus:
       3) at the stop, writes `prises_verite/<name>.wav` + `<name>.truth.json`
          with the bounds REFINED by the pitch curve (the human marker
          dates to +-0.3 s; the curve decides at 40 ms),
-      4) `--audit` validates the truth and replays the analysis on the take
+      4) `--audit` validates the truth (including the corpus README's
+         4–12-note phrase rule) and replays the analysis on the take
          (human vs machine comparison, note by note).
 
 A take recorded ELSEWHERE (phone, other tool) is handled by
@@ -30,7 +31,6 @@ Without a microphone (CI), only `--audit` works: it captures nothing.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 import wave
@@ -46,9 +46,18 @@ import numpy as np  # noqa: E402
 
 from v2m.core import audio_io  # noqa: E402
 from v2m.core.music import hz_to_midi, midi_to_name  # noqa: E402
+from v2m.core.truth import (  # noqa: E402
+    CORPUS_MAX_NOTES,
+    CORPUS_MIN_NOTES,
+    TRUTH_SUFFIX,
+    TruthError,
+    TruthTake,
+    in_corpus_note_range,
+    write_truth,
+)
+from v2m.core.truth import load_truth as read_truth_file  # noqa: E402
 
 TRUTH_DIR = ROOT / "prises_verite"
-TRUTH_SUFFIX = ".truth.json"
 FRAME_S = 0.04  # pitch-curve step (40 ms)
 WINDOW_S = 0.08  # YIN analysis window (80 ms)
 STABLE_ST = 0.35  # max spread of 3 neighbouring frames for "pitch stable"
@@ -60,57 +69,23 @@ REFINE_MARGIN_S = 0.30  # the human marker may be this late/early
 # --------------------------------------------------------------------------- #
 
 
-def validate_truth(data: dict, audio_name: str) -> list[str]:
-    """Blocking errors of a truth file (empty list = valid)."""
-    errs = []
-    if data.get("audio") != audio_name:
-        errs.append(f"audio: {data.get('audio')!r} != {audio_name!r}")
-    if data.get("checked_by") != "humain":
-        errs.append("checked_by doit valoir 'humain'")  # data value, kept as-is
-    notes = data.get("notes")
-    if not isinstance(notes, list) or not notes:
-        errs.append("notes: liste non vide attendue")
-        return errs
-    prev_end = -1.0
-    for i, n in enumerate(notes):
-        missing = [k for k in ("midi", "start", "end") if k not in n]
-        if missing:
-            errs.append(f"note {i}: champ(s) manquant(s) {missing}")
-            continue
-        m, s, e = n["midi"], n["start"], n["end"]
-        if not (isinstance(m, int) and 21 <= m <= 108):
-            errs.append(f"note {i}: midi {m!r} hors piano (21..108)")
-        if not (isinstance(s, (int, float)) and isinstance(e, (int, float))):
-            errs.append(f"note {i}: start/end doivent être numériques")
-            continue
-        if e <= s:
-            errs.append(f"note {i}: end <= start ({e} <= {s})")
-        if s < prev_end:
-            errs.append(f"note {i}: start {s} chevauche la note précédente (fin {prev_end})")
-        prev_end = max(prev_end, e)
-    return errs
-
-
 def truth_path_for(audio: Path) -> Path:
     """The truth file sitting next to its take (`<stem>.truth.json`)."""
     return audio.with_name(audio.stem + TRUTH_SUFFIX)
 
 
-def load_truth(path: Path) -> dict:
-    """Reads a truth file, refusing an invalid one (never corrected).
+def load_truth(path: Path) -> TruthTake:
+    """Reads a truth file through the core contract, refusing it as a value.
 
     The validation contract compares `audio` against the WAV's FILE NAME
-    (`<stem>.wav`): the bare stem is not the name a truth carries, so
-    deriving it from `Path.stem` refused every file the guide itself
-    wrote — the audit could only ever run on a hand-typed truth.
+    (`<stem>.wav`): the bare stem is not the name a truth carries. The
+    guide only renders the refusal; schema, range and overlap rules are
+    `core.truth`'s, shared with `score_accuracy.py`.
     """
-    data = json.loads(path.read_text(encoding="utf-8"))
-    name = path.name
-    stem = name[: -len(TRUTH_SUFFIX)] if name.endswith(TRUTH_SUFFIX) else path.stem
-    errs = validate_truth(data, stem + ".wav")
-    if errs:
-        raise SystemExit("truth invalide :\n  " + "\n  ".join(errs) + f"\n({path})")
-    return data
+    try:
+        return read_truth_file(path)
+    except TruthError as exc:
+        raise SystemExit("truth invalide :\n  " + "\n  ".join(exc.errors) + f"\n({path})") from exc
 
 
 def _pitch_of(block: np.ndarray, sr: int) -> float:
@@ -257,15 +232,15 @@ def capture_and_annotate(out_base: Path) -> None:
 
     out_wav = out_base.with_suffix(".wav")
     _write_wav(out_wav, y, sr)
-    truth = {
-        "name": out_base.stem,
-        "audio": out_wav.name,
-        "recorded": time.strftime("%Y-%m-%d"),
-        "checked_by": "humain",
-        "notes": refined,
-    }
     out_json = out_base.with_name(out_base.stem + TRUTH_SUFFIX)
-    out_json.write_text(json.dumps(truth, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_truth(
+        out_json,
+        name=out_base.stem,
+        audio=out_wav.name,
+        recorded=time.strftime("%Y-%m-%d"),
+        checked_by="humain",
+        notes=refined,
+    )
     print(f"\nÉcrit : {out_wav}")
     print(f"Écrit : {out_json}")
     print(
@@ -326,19 +301,13 @@ def annotate(audio_path: Path) -> None:
     notes = [
         {"midi": n.midi, "start": round(n.start, 2), "end": round(n.end, 2)} for n in res.notes
     ]
-    out.write_text(
-        json.dumps(
-            {
-                "name": audio_path.stem,
-                "audio": audio_path.name,
-                "recorded": time.strftime("%Y-%m-%d"),
-                "checked_by": "machine",
-                "notes": notes,
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    write_truth(
+        out,
+        name=audio_path.stem,
+        audio=audio_path.name,
+        recorded=time.strftime("%Y-%m-%d"),
+        checked_by="machine",
+        notes=notes,
     )
     print(f"Brouillon écrit : {out} — {len(notes)} note(s) lues par le moteur")
     for n in notes:
@@ -347,9 +316,16 @@ def annotate(audio_path: Path) -> None:
     print('"machine" par "humain" — un brouillon non vérifié est refusé partout.')
 
 
-def audit(audio_path: Path) -> None:
-    """Validate the truth, replay the analysis, compare note by note."""
-    from voicetruth import SungNote, measure  # the tested harness, as in score_accuracy
+def audit(audio_path: Path) -> int:
+    """Validate the truth, replay the analysis, compare note by note.
+
+    The fidelity line measures the pipeline's own key-snapped notes, which
+    is what this audit is checking. `score_accuracy --truth` measures the
+    raw `detect_notes` reading instead, before that snap. A truth outside
+    the corpus README's 4–12-note phrase rule is refused before analysis:
+    no machine comparison can make it eligible for the corpus.
+    """
+    from voicetruth import measure  # the tested harness, as in score_accuracy
 
     from v2m.core.pipeline import analyze_signal
 
@@ -358,21 +334,27 @@ def audit(audio_path: Path) -> None:
         raise SystemExit(f"prise introuvable : {audio_path}")
     if not truth_path.exists():
         raise SystemExit(f"vérité introuvable : {truth_path}")
-    data = load_truth(truth_path)
+    take = load_truth(truth_path)
+    if not in_corpus_note_range(len(take.notes)):
+        print(f"=== {audio_path.name} — {len(take.notes)} notes vérifiées à l'oreille")
+        print(
+            f"    → hors règle du corpus : {len(take.notes)} note(s), "
+            f"il en faut {CORPUS_MIN_NOTES} à {CORPUS_MAX_NOTES}."
+        )
+        return 1
     y = audio_io.load_file(str(audio_path))
     res = analyze_signal(y, audio_io.SR, source=str(audio_path))
 
-    truth = [SungNote(n["midi"], n["start"], n["end"] - n["start"]) for n in data["notes"]]
-    acc = measure(res.notes, truth, tol_s=0.15)
-    print(f"=== {audio_path.name} — {len(truth)} notes vérifiées à l'oreille")
+    acc = measure(res.notes, list(take.notes), tol_s=0.15)
+    print(f"=== {audio_path.name} — {len(take.notes)} notes vérifiées à l'oreille")
     print(f"    pipeline : {len(res.notes)} notes, tempo {res.tempo.bpm if res.tempo else '?'} BPM")
     print(f"    fidélité : {acc.line()}")
     print(f"    {'vérité':>22} | {'détecté':>22}")
-    for n, d in zip(data["notes"], res.notes, strict=False):
-        ly = f" ({n['lyric']})" if n.get("lyric") else ""
+    for n, d in zip(take.notes, res.notes, strict=False):
+        ly = f" ({n.lyric})" if n.lyric else ""
         print(
-            f"    {midi_to_name(n['midi']):>7}{ly:>8} "
-            f"{n['start']:6.2f}-{n['end']:6.2f} | "
+            f"    {midi_to_name(n.midi):>7}{ly:>8} "
+            f"{n.start_s:6.2f}-{n.start_s + n.dur_s:6.2f} | "
             f"{midi_to_name(d.midi):>7} {d.start:6.2f}-{d.end:6.2f}"
         )
     if acc.exact:
@@ -382,6 +364,7 @@ def audit(audio_path: Path) -> None:
             "    → divergence : corrigez le JSON (si l'oreille tranche) "
             "ou ouvrez un défaut de segmentation."
         )
+    return 0
 
 
 def _force_utf8_stdout() -> None:
@@ -407,7 +390,9 @@ def main(argv: list[str] | None = None) -> int:
         "audio", help="<nom>.wav : sortie de capture, ou prise existante pour --audit"
     )
     parser.add_argument(
-        "--audit", action="store_true", help="valide la vérité et rejoue l'analyse sur la prise"
+        "--audit",
+        action="store_true",
+        help="valide la vérité (règle 4–12 notes) et rejoue l'analyse sur la prise",
     )
     parser.add_argument(
         "--annotate",
@@ -421,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     audio = Path(args.audio)
     resolved = audio if audio.exists() else TRUTH_DIR / audio.name
     if args.audit:
-        audit(resolved)
+        return audit(resolved)
     elif args.annotate:
         annotate(resolved)
     else:

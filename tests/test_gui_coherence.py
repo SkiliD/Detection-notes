@@ -19,7 +19,6 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-import pytest
 
 from v2m.core.grid import BeatGrid
 from v2m.core.keys import KeyCandidate, KeyResult
@@ -27,13 +26,6 @@ from v2m.core.notes import Note
 from v2m.core.observation import VoiceObservation
 from v2m.core.pitch import PitchTrack
 from v2m.core.tempo import TempoResult
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def _observation(hz_override=None) -> VoiceObservation:
@@ -70,7 +62,7 @@ def _result(source: str = "live"):
 def test_results_panel_shows_the_take_coherence_verdict(qapp):
     """A clean take: the "Cohérence" row says "clean" (propre) with the
     audited note count — no script, no JSON."""
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     panel = ResultsPanel()
     res = _result("live")
@@ -81,9 +73,9 @@ def test_results_panel_shows_the_take_coherence_verdict(qapp):
 
 
 def test_results_panel_shows_the_suspects_verdict(qapp):
-    """A note hiding a secondary plateau: the row says ⚠ with the count —
+    """A note hiding a secondary plateau: the row says suspect with the count —
     the doubt is made visible where the singer looks."""
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     # the second note (71) hides a plateau at +2 st (73) for 0.3 s
     def lift(times, hz):
@@ -97,19 +89,20 @@ def test_results_panel_shows_the_suspects_verdict(qapp):
     panel = ResultsPanel()
     panel.set_results(res)
     text = panel._values["key coherence"].text()
-    assert "⚠" in text and "1" in text
+    assert "1" in text and "suspect" in text.lower()
 
 
 def test_results_panel_shows_na_without_evidence(qapp):
     """A reinterpretation without observation: "unavailable"
     (indisponible), never a false "clean"."""
-    from v2m.gui.widgets import ResultsPanel
+    from v2m.gui.panels import ResultsPanel
 
     res = _result("chant.wav")
     res.observation = None
     panel = ResultsPanel()
     panel.set_results(res)
-    assert "unavailable" in panel._values["key coherence"].text() or "indisponible" in panel._values["key coherence"].text()
+    text = panel._values["key coherence"].text()
+    assert "unavailable" in text or "indisponible" in text
 
 
 def test_home_page_button_aggregates_the_sessions(qapp, monkeypatch, tmp_path):

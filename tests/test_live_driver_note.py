@@ -21,13 +21,6 @@ from v2m.gui import main_window as mw
 MIC = "Microphone (Realtek(R) Audio)"
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture
 def window(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(mw, "THEME_FILE", tmp_path / "theme")
@@ -45,8 +38,8 @@ def test_a_shared_capture_names_the_driver_effects(window, monkeypatch):
         return True
 
     monkeypatch.setattr(driver_fx, "driver_effects_active", active)
-    window.live_thread = mw.LiveThread(device=3, device_name=MIC)
-    window._on_live_capture_opened(False)
+    window.live_session.thread = mw.LiveThread(device=3, device_name=MIC)
+    window.live_session.capture_opened(False)
     label = window.page_live.label_driver_effects
     # the endpoint the capture OPENED, not the one selected for the next take
     assert seen == [MIC]
@@ -56,9 +49,9 @@ def test_a_shared_capture_names_the_driver_effects(window, monkeypatch):
 
 def test_a_raw_capture_says_nothing(window, monkeypatch):
     monkeypatch.setattr(driver_fx, "driver_effects_active", lambda name: True)
-    window.live_thread = mw.LiveThread(device=3, device_name=MIC)
-    window._on_live_capture_opened(False)
-    window._on_live_capture_opened(True)  # the chain was bypassed
+    window.live_session.thread = mw.LiveThread(device=3, device_name=MIC)
+    window.live_session.capture_opened(False)
+    window.live_session.capture_opened(True)  # the chain was bypassed
     label = window.page_live.label_driver_effects
     assert label.isHidden() is True
     assert label.text() == ""
@@ -81,7 +74,7 @@ def test_the_calibration_card_names_the_chain_of_its_own_capture(window, monkeyp
     monkeypatch.setattr(driver_fx, "driver_effects_active", lambda name, endpoints=None: True)
     thread = mw.LiveThread(device=3, device_name=MIC)
     monkeypatch.setattr(thread, "start", lambda: None)  # no audio in a GUI test
-    monkeypatch.setattr(window, "_new_input_thread", lambda: thread)
+    monkeypatch.setattr(window, "new_input_thread", lambda: thread)
     window._start_calibration_capture()
     card = window.page_home.calibration_card
     assert card.label_driver_effects.isHidden() is True  # nothing opened yet
@@ -134,7 +127,7 @@ def test_the_next_capture_asks_for_raw_only_when_effects_are_active(window, monk
         lambda: audio_io.ResolvedInputDevice(3, MIC),
     )
     monkeypatch.setattr(driver_fx, "driver_effects_active", lambda name: True)
-    assert window._new_input_thread().exclusive is True
+    assert window.new_input_thread().exclusive is True
 
     monkeypatch.setattr(driver_fx, "driver_effects_active", lambda name: False)
-    assert window._new_input_thread().exclusive is False
+    assert window.new_input_thread().exclusive is False

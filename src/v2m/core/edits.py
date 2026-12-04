@@ -8,14 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .chords import detect_chord_progression, detect_chord_segments, detect_chords
 from .compare import invalidate as invalidate_breakdown
-from .figures import label_notes
-from .grid import BeatGrid
-from .keys import detect_key
-from .meter import detect_meter
 from .notes import Note
-from .rests import detect_rests
+from .reading_facts import facts_from_notes
 
 if TYPE_CHECKING:
     from .pipeline import AnalysisResult
@@ -365,37 +360,37 @@ def refresh_result_facts(
     pitch=None,
     observation=None,
 ) -> None:
-    """Rebuild all musical fields that depend on the note list."""
+    """Rebuild all musical fields that depend on the note list.
+
+    The facts come from the SAME reading as a fresh analysis
+    (`reading_facts.facts_from_notes`), so a rule cannot hold on one path and
+    not the other. `observation` is the evidence the result will CARRY: an
+    edit clears it (the notes no longer describe the audio), but the rests
+    keep the `breath` the analysis heard in a gap the edit left exactly where
+    it was — the recording did not change, only the score.
+    """
+    previous_rests = result.rests or ()
     result.notes = notes
     if duration_s is not None:
         result.duration_s = duration_s
     result.pitch = pitch
     result.observation = observation
 
-    result.key = detect_key(notes)
-    result.chord = detect_chords(notes)
-    result.chord_segments = detect_chord_segments(notes) if result.chord else []
-
-    grid = None
-    if result.tempo is not None and result.tempo.bpm > 0:
-        grid = BeatGrid(result.tempo.bpm)
-        label_notes(notes, grid)
-        meter = detect_meter(notes, result.tempo.bpm)
-        grid = grid.with_meter(meter)
-        result.meter = meter
-        result.note_positions = grid.positions(notes)
-        result.num_measures = grid.measures(notes)
-        result.chord_progression = detect_chord_progression(notes, grid, result.num_measures)
-    else:
-        result.meter = None
-        result.note_positions = None
-        result.num_measures = 0
-        result.chord_progression = []
-    result.grid = grid
-    try:
-        result.rests = detect_rests(notes, grid)
-    except (TypeError, ValueError, AttributeError):
-        result.rests = []
+    facts = facts_from_notes(
+        notes,
+        result.tempo,
+        observation=observation,
+        previous_rests=previous_rests,
+    )
+    result.key = facts.key
+    result.chord = facts.chord
+    result.chord_segments = facts.chord_segments
+    result.grid = facts.grid
+    result.meter = facts.meter
+    result.note_positions = facts.positions
+    result.num_measures = facts.num_measures
+    result.chord_progression = facts.progression
+    result.rests = facts.rests
 
 
 def correct_note_pitch(result, index: int, midi: int) -> None:

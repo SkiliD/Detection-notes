@@ -88,7 +88,7 @@ def test_positions_rebuild_the_note_start_and_never_go_back(meter):
 
     positions = grid.positions(notes)
     assert [m for m, _ in positions] == sorted(m for m, _ in positions)
-    for note, (measure, beat) in zip(notes, positions):
+    for note, (measure, beat) in zip(notes, positions, strict=True):
         assert 1.0 <= beat <= slots + 1.0
         rebuilt = (measure - 1) * measure_s + (beat - 1) * slot_s
         assert rebuilt == pytest.approx(note.start, abs=0.005 * slot_s)
@@ -133,9 +133,11 @@ def test_snapping_never_moves_a_boundary_more_than_one_division():
     rng = np.random.default_rng(0)
     notes = [
         _note(60, float(t), float(d))
-        for t, d in zip(rng.uniform(0.0, 12.0, 200), rng.uniform(0.08, 1.2, 200))
+        for t, d in zip(
+            rng.uniform(0.0, 12.0, 200), rng.uniform(0.08, 1.2, 200), strict=True
+        )
     ]
-    for note, snapped in zip(notes, BeatGrid(bpm).snap_notes(notes)):
+    for note, snapped in zip(notes, BeatGrid(bpm).snap_notes(notes), strict=True):
         assert abs(snapped.start - note.start) <= step / 2 + 1e-9
         assert abs(snapped.end - note.end) <= step + 1e-9
 

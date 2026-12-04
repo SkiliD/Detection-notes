@@ -19,6 +19,8 @@ class FakeCapture:
     samplerate = 22_050
     dropped = 0  # the honesty counter (a stop past the join timeout)
     drain_min = 1.0  # the drain's own mid-take witness
+    failed_blocks = 0  # blocks the live DSP refused (on_block raised)
+    last_block_error = ""
 
     def __init__(self, **kwargs):
         self.on_block = kwargs["on_block"]
@@ -110,6 +112,25 @@ def test_dropped_blocks_reach_the_take_surface(monkeypatch):
     take.start()
     _capture(take).dropped = 7
     assert take.dropped_blocks == 7
+
+
+def test_failed_blocks_reach_the_take_surface(monkeypatch):
+    """The blocks the live DSP REFUSED travel with the take.
+
+    `dropped` counts the audio a stop abandoned; a refused block is the
+    opposite — the WAV keeps it and the live reading lost it — so it
+    needs its own number and its own message, readable by the adapter
+    that announces them.
+    """
+    monkeypatch.setattr(live_session, "LiveCapture", FakeCapture)
+    take = live_session.LiveTake()
+    take.start()
+    _capture(take).failed_blocks = 3
+    _capture(take).last_block_error = "pending window desynced"
+
+    assert take.failed_blocks == 3
+    assert take.last_block_error == "pending window desynced"
+    take.stop()
 
 
 def test_finalize_archives_the_dropped_blocks_in_its_block(monkeypatch):

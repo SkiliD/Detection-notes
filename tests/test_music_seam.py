@@ -1,8 +1,9 @@
 """The deletion test for `core/music.py` as the contract seam.
 
 The music facts every reader shares — the bilingual pitch-class name
-tables, the seconds<->beats guard, the piano range — are READ from
-`music.py` (the architecture review's named seam). A consumer that keeps
+tables, the seconds<->beats guard, the piano range, and the key signature
+with its pitch spelling — are READ from `music.py` (the architecture
+review's named seam). A consumer that keeps
 its own copy fails here: the copy is what a later change forgets (an
 English table engraved into a French label, a grid dividing by a zero
 tempo, a key detected from a second pitch-class vocabulary).
@@ -24,7 +25,17 @@ MUSIC = SRC / "core" / "music.py"
 SCRIPTS = REPO / "scripts"
 
 # the contract names the seam owns (the review's list)
-CONTRACT = ("NOTE_NAMES", "NOTE_NAMES_FR", "sane_bpm", "on_piano")
+CONTRACT = (
+    "NOTE_NAMES",
+    "NOTE_NAMES_FR",
+    "sane_bpm",
+    "on_piano",
+    "key_fifths",
+    "key_pitch_classes",
+    "key_alter",
+    "spell",
+    "Pitch",
+)
 
 # the two pitch-class name tables, as music.py spells them
 EN_TABLE = '("C", "C#", "D"'
@@ -32,15 +43,16 @@ FR_TABLE = '("Do", "Do#"'
 
 # the consumers the review names: file -> the seam fact it must import
 NAMED_CONSUMERS = {
-    "core/chords.py": "NOTE_NAMES",
-    "core/i18n.py": "NOTE_NAMES_FR",
-    "core/keys.py": "NOTE_NAMES",
-    "core/musicxml.py": "NOTE_NAMES",
-    "core/grid.py": "sane_bpm",
-    "gui/staff.py": "sane_bpm",
-    "core/notes.py": "on_piano",
-    "core/liveseg.py": "on_piano",
-    "gui/finder_page.py": "on_piano",
+    "core/chords.py": ("NOTE_NAMES",),
+    "core/i18n.py": ("NOTE_NAMES_FR",),
+    "core/keys.py": ("NOTE_NAMES",),
+    "core/musicxml.py": ("key_fifths", "spell"),
+    "core/notation.py": ("key_fifths", "spell"),
+    "core/grid.py": ("sane_bpm",),
+    "gui/staff.py": ("sane_bpm",),
+    "core/notes.py": ("on_piano",),
+    "core/liveseg.py": ("on_piano",),
+    "gui/finder_page.py": ("on_piano",),
 }
 
 
@@ -107,6 +119,8 @@ def test_no_module_defines_a_contract_name_itself():
     # bite: the detector reports a planted copy
     assert _defined(ast.parse("sane_bpm = 120.0")) == {"sane_bpm"}
     assert _defined(ast.parse("def on_piano(m): return True")) == {"on_piano"}
+    assert _defined(ast.parse("def spell(midi, fifths=0): return midi")) == {"spell"}
+    assert _defined(ast.parse("class Pitch: pass")) == {"Pitch"}
 
 
 def test_every_use_of_a_contract_name_comes_from_music():
@@ -118,9 +132,12 @@ def test_every_use_of_a_contract_name_comes_from_music():
         for name in sorted(_used(tree) - imported):
             offenders.append(f"{path.relative_to(REPO)}: {name}")
     assert not offenders, f"contract names not imported from music.py: {offenders}"
-    # bite: a use without the seam's import is exactly what fails
+    # bite: a use without the seam's import is exactly what fails — a copy
+    # reached through another module (`notation` used to own the spelling).
     tree = ast.parse("from .grid import sane_bpm\nsane_bpm(0)\n")
     assert _used(tree) - _imported_from_music(tree) == {"sane_bpm"}
+    tree = ast.parse("from .notation import spell\nspell(60)\n")
+    assert _used(tree) - _imported_from_music(tree) == {"spell"}
 
 
 def test_there_is_no_second_pitch_class_name_table():
@@ -139,7 +156,9 @@ def test_there_is_no_second_pitch_class_name_table():
 
 def test_the_named_consumers_read_the_seam():
     """The review's consumer list: each fact is imported where it is used."""
-    for rel, name in NAMED_CONSUMERS.items():
+    for rel, names in NAMED_CONSUMERS.items():
         path = SRC / rel
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        assert name in _imported_from_music(tree), f"{rel} must import {name} from music.py"
+        imported = _imported_from_music(tree)
+        for name in names:
+            assert name in imported, f"{rel} must import {name} from music.py"

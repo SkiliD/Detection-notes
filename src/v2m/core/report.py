@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import cast
 
+from .coherence import CSV_HEADER
 from .compare import breakdown as live_final_breakdown
 from .continuity import coherence_report
 from .figures import figures_summary
@@ -23,7 +24,8 @@ from .intonation import summarize as summarize_intonation
 from .midi_export import build_midi
 from .music import midi_to_name, midi_to_name_fr
 from .musicxml import save_musicxml
-from .pdf_export import PdfToolMissing, export_pdf, find_notation_tool, install_hint
+from .pdf_export import export_pdf
+from .takes import report_path
 
 # What ONE export writes, in announcement order: the three data files, the
 # notes CSV and the swallowed-phrase audit. The live .wav (a user choice) and
@@ -147,15 +149,32 @@ def _report_payload(
             {
                 "label": res.chord.best.label,
                 "score": res.chord.best.score,
+                # `alternatives` stays the label list existing readers parse;
+                # this parallel list is aligned with it and makes the chord
+                # margin (`score - max(alternative_scores)`) reconstructible
+                # from an export alone. Left unrounded like `score`: both
+                # sides keep the detector's precision, so the subtraction is
+                # exact rather than off by a rounding step.
                 "alternatives": [c.label for c in res.chord.alternatives],
+                "alternative_scores": [c.score for c in res.chord.alternatives],
             }
             if res.chord
             else None
         ),
         "chord_segments": [
-            {"start_s": round(t0, 3), "end_s": round(t1, 3), "label": c.label}
+            {
+                "start_s": round(t0, 3),
+                "end_s": round(t1, 3),
+                "label": c.label,
+                "score": c.score,
+            }
             for t0, t1, c in (res.chord_segments or [])
         ],
+        # A progression span may MERGE several measures (C | C | F becomes
+        # one C span), whose candidates can score differently. Publish labels
+        # only rather than a score that describes one measure as if it covered
+        # the whole span; the `chord_segments` entries above carry their own
+        # real candidate score.
         "chord_progression": [
             {"measures": [m0, m1], "label": c.label}
             for m0, m1, c in (getattr(res, "chord_progression", None) or [])
@@ -286,7 +305,7 @@ def export_result(
     # LF on every platform: the frozen reference hashes are the artifact
     # BYTES, and Windows' text mode writes CRLF into the same report — one
     # reference could then only ever match the OS it was frozen on.
-    with open(str(stem) + ".json", "w", newline="\n", encoding="utf-8") as f:
+    with open(report_path(stem), "w", newline="\n", encoding="utf-8") as f:
         json.dump(rep, f, indent=2, ensure_ascii=False)
     with open(str(stem) + ".csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -328,18 +347,7 @@ def export_result(
     coherence = rep["coherence"]
     with open(str(stem) + ".coherence.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(
-            [
-                "start_s",
-                "duration_s",
-                "midi",
-                "inner_range_st",
-                "secondary_plateau_s",
-                "secondary_plateau_start_s",
-                "secondary_plateau_midi",
-                "secondary_plateau_offset_st",
-            ]
-        )
+        w.writerow(CSV_HEADER)
         for s in coherence["suspects"]:
             w.writerow(
                 [
@@ -362,9 +370,8 @@ def engrave_pdf(stem: str | Path) -> str:
     Raises `PdfToolMissing` when no tool is installed and `PdfExportError`
     when the conversion itself fails, so the caller can decide how loud that
     is; the artifacts written by `export_result` are already on disk either
-    way.
+    way. `export_pdf` names the absence itself: this adapter never probes the
+    environment a second time.
     """
     stem = Path(stem)
-    if find_notation_tool() is None:
-        raise PdfToolMissing(tr("err pdf skipped").format(hint=install_hint()))
     return export_pdf(str(stem) + ".musicxml", str(stem) + ".pdf")

@@ -13,21 +13,10 @@ from PyQt6.QtTest import QTest
 from v2m.core.liveseg import LiveNote
 from v2m.core.music import PIANO_MAX_MIDI, PIANO_MIN_MIDI
 from v2m.core.notes import Note
-from v2m.gui.widgets import (
-    ACCENT,
-    PianoRoll,
-    PianoView,
-    PitchAxis,
-    WaveformView,
-    figure_color,
-)
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
+from v2m.gui.keyboard import PianoView
+from v2m.gui.panels import WaveformView
+from v2m.gui.roll import PianoRoll, PitchAxis
+from v2m.gui.widgets import ACCENT, figure_color
 
 
 def _notes():
@@ -299,7 +288,7 @@ def test_the_live_final_overlay_can_be_hidden_and_restored(qapp):
 
 def test_live_indicator_counter_shows_confirmed_notes(qapp):
     """The big counter: "is it following me?" reads at a glance."""
-    from v2m.gui.widgets import LiveIndicator
+    from v2m.gui.meters import LiveIndicator
 
     ind = LiveIndicator()
     assert ind.label_note_count.text() == "0"
@@ -427,7 +416,7 @@ def _selectable_roll() -> PianoRoll:
 def test_pressing_a_bar_selects_and_emits_that_note(qapp):
     roll = _selectable_roll()
     got: list = []
-    roll.note_selection.connect(got.append)
+    roll.note_selection.connect(lambda rows, cursor: got.append(rows))
 
     roll.mousePressEvent(
         _ev(roll, QEvent.Type.MouseButtonPress, 0.25, 60, Qt.MouseButton.LeftButton)
@@ -463,7 +452,7 @@ def test_shift_click_extends_a_contiguous_range_from_the_anchor(qapp):
     """The list gesture every editor shares: click one, Shift-click a range."""
     roll = _selectable_roll()
     got: list = []
-    roll.note_selection.connect(got.append)
+    roll.note_selection.connect(lambda rows, cursor: got.append(rows))
 
     _click(roll, 0.25, 60)
     _click(roll, 1.25, 61, Qt.KeyboardModifier.ShiftModifier)  # anchor 0 -> note 2
@@ -483,7 +472,7 @@ def test_ctrl_click_toggles_one_note_without_clearing_the_rest(qapp):
     """Ctrl/Cmd-click adds and removes signs of attention, one bar at a time."""
     roll = _selectable_roll()
     got: list = []
-    roll.note_selection.connect(got.append)
+    roll.note_selection.connect(lambda rows, cursor: got.append(rows))
 
     _click(roll, 0.25, 60)
     _click(roll, 1.25, 61, Qt.KeyboardModifier.ControlModifier)
@@ -503,7 +492,7 @@ def test_dragging_across_bars_does_not_select_and_an_empty_click_clears(qapp):
     """A drag on this roll is not a selection gesture; an empty click clears."""
     roll = _selectable_roll()
     got: list = []
-    roll.note_selection.connect(got.append)
+    roll.note_selection.connect(lambda rows, cursor: got.append(rows))
 
     roll.mousePressEvent(
         _ev(roll, QEvent.Type.MouseButtonPress, 0.25, 60, Qt.MouseButton.LeftButton)
@@ -561,7 +550,7 @@ def test_a_non_selectable_roll_ignores_the_whole_gesture(qapp):
     roll.resize(640, 480)
     roll.set_notes(_notes())
     got: list = []
-    roll.note_selection.connect(got.append)
+    roll.note_selection.connect(lambda rows, cursor: got.append(rows))
 
     roll.mousePressEvent(
         _ev(roll, QEvent.Type.MouseButtonPress, 0.25, 60, Qt.MouseButton.LeftButton)
@@ -623,7 +612,7 @@ def test_the_arrow_keys_step_the_selection_note_by_note(qapp):
     order (the ends hold); Shift+arrow extends the range by one note."""
     roll = _selectable_roll()
     got: list = []
-    roll.note_selection.connect(got.append)
+    roll.note_selection.connect(lambda rows, cursor: got.append(rows))
 
     # nothing picked yet: the first arrow enters at the near end
     roll.keyPressEvent(_key_press(roll, Qt.Key.Key_Right))
@@ -651,6 +640,29 @@ def test_the_arrow_keys_step_the_selection_note_by_note(qapp):
     assert roll._selection == [0, 1]
 
 
+def test_shift_back_from_a_multi_note_range_keeps_the_far_edge(qapp):
+    """3–5 + Shift+Left is 2–5, the table's rule.
+
+    The range's far edge (2) stays and the cursor moves to the new note; the
+    signal carries rows and cursor together, so the table's current row
+    follows the moving end and 4–5 stay selected.
+    """
+    roll = _selectable_roll()  # three notes: 0, 1, 2
+    roll.set_selection([1, 2], cursor=1)
+    rows: list = []
+    cursors: list[int] = []
+    roll.note_selection.connect(
+        lambda selection_rows, cursor: (rows.append(selection_rows), cursors.append(cursor))
+    )
+
+    roll.keyPressEvent(_key_press(roll, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier))
+
+    assert roll._selection == [0, 1, 2]
+    assert roll._selection_cursor == 0
+    assert rows[-1] == [0, 1, 2]
+    assert cursors[-1] == 0
+
+
 def test_the_arrow_keys_enter_from_the_far_end_when_going_left(qapp):
     roll = _selectable_roll()
     roll.set_selection([])
@@ -665,7 +677,7 @@ def test_a_non_selectable_roll_ignores_the_arrow_keys(qapp):
     roll.resize(640, 480)
     roll.set_notes(_notes())
     got: list = []
-    roll.note_selection.connect(got.append)
+    roll.note_selection.connect(lambda rows, cursor: got.append(rows))
 
     roll.keyPressEvent(_key_press(roll, Qt.Key.Key_Right))
 

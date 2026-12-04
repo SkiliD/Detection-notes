@@ -15,7 +15,11 @@ from pathlib import Path
 from .i18n import tr
 
 TOOLS = [
-    ("MuseScore", "musescore", ["musescore4", "musescore3", "musescore", "mscore", "MuseScore4.exe", "MuseScore3.exe"]),
+    (
+        "MuseScore",
+        "musescore",
+        ["musescore4", "musescore3", "musescore", "mscore", "MuseScore4.exe", "MuseScore3.exe"],
+    ),
     ("LilyPond", "lilypond", ["lilypond"]),
 ]
 
@@ -104,7 +108,7 @@ def find_notation_tool() -> tuple[str, str] | None:
     `shutil.which` is the common case on a real machine (the tool WAS
     there, the PDF was skipped anyway).
     """
-    for name, pkg, cmds in TOOLS:
+    for name, _pkg, cmds in TOOLS:
         for cmd in cmds:
             if shutil.which(cmd):
                 return name, cmd
@@ -119,10 +123,15 @@ def install_hint() -> str:
 
 
 def export_pdf(musicxml_path: str | Path, pdf_path: str | Path) -> str:
-    """Convert a .musicxml to PDF. Raise PdfExportError when impossible."""
+    """Convert a .musicxml to PDF.
+
+    Raises `PdfToolMissing` when no engraving tool is installed and
+    `PdfExportError` when the conversion itself fails, so a caller can treat
+    the absence as a skip and a failure as an error without probing again.
+    """
     tool = find_notation_tool()
     if tool is None:
-        raise PdfExportError(tr("err pdf no tool").format(hint=install_hint()))
+        raise PdfToolMissing(tr("err pdf no tool").format(hint=install_hint()))
     name, cmd = tool
     musicxml_path = Path(musicxml_path)
     pdf_path = Path(pdf_path)
@@ -147,7 +156,9 @@ def export_pdf(musicxml_path: str | Path, pdf_path: str | Path) -> str:
             check=False,
         )
     except FileNotFoundError:
-        raise PdfExportError(tr("err pdf not runnable").format(cmd=cmd, hint=install_hint())) from None
+        raise PdfExportError(
+            tr("err pdf not runnable").format(cmd=cmd, hint=install_hint())
+        ) from None
     except subprocess.TimeoutExpired:
         raise PdfExportError(tr("err pdf timeout").format(name=name)) from None
 

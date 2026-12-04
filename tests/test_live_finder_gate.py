@@ -14,6 +14,7 @@ singer watches WHILE singing.
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -22,7 +23,6 @@ from typing import Any, cast
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-import pytest
 
 from tests.test_live_gui import FakeMic  # the same synthetic singer
 from v2m.core import take_export as te
@@ -34,13 +34,6 @@ SR = 44_100
 
 def _hz(midi: float) -> float:
     return 440.0 * 2.0 ** ((midi - 69) / 12.0)
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def test_confirmed_waits_for_the_hold_while_current_answers():
@@ -71,12 +64,12 @@ def test_confirmed_never_names_a_key_outside_the_piano():
 def test_the_level_meter_names_a_saturated_input(qapp, monkeypatch):
     """A block at the rail turns the fill red, a healthy level back to
     the normal color: saturation is a decision the singer must see."""
-    from v2m.gui.finder_page import (
+    from v2m.gui.meters import LevelMeter
+    from v2m.gui.widgets import (
         LEVEL_FULL_SCALE,
         LEVEL_GATE_COLOR,
-        LevelMeter,
+        NOTE_TEXT_COLOR,
     )
-    from v2m.gui.widgets import NOTE_TEXT_COLOR
 
     meter = LevelMeter()
     meter.resize(200, 8)
@@ -84,7 +77,7 @@ def test_the_level_meter_names_a_saturated_input(qapp, monkeypatch):
     meter.set_level(healthy)
     assert NOTE_TEXT_COLOR in meter._fill.styleSheet()
     # at the rail: the fill goes to the gate's red ("turn the input DOWN")
-    meter.set_level(LevelMeter.CLIP_RMS_RMS)
+    meter.set_level(LevelMeter.CLIP_THRESHOLD)
     assert LEVEL_GATE_COLOR in meter._fill.styleSheet()
     assert "background:" in meter._fill.styleSheet()
     # a healthy level again restores the normal fill
@@ -94,6 +87,114 @@ def test_the_level_meter_names_a_saturated_input(qapp, monkeypatch):
     meter.set_level(0.0)
     assert meter._fill.isHidden()
     assert meter._clipping is False
+    # the next healthy block must not inherit the clipping red
+    meter.set_level(healthy)
+    assert NOTE_TEXT_COLOR in meter._fill.styleSheet()
+
+
+def test_the_level_bar_paints_its_frame_and_keeps_the_gate_above_the_fill(
+    qapp, tmp_path, monkeypatch
+):
+    """Both pages must PAINT the shared bar, not just carry its stylesheet.
+
+    A plain QWidget ignores its QSS background/border, the Live layout gave
+    the meter zero width, and the fill covered the gate. Measure the real
+    pixels and geometry on BOTH hosts: the frame is visible, silence leaves
+    the card showing, and a healthy level paints the gate red over the fill.
+    """
+    from v2m.gui import main_window as mw
+    from v2m.gui import widgets
+    from v2m.gui.meters import LevelMeter
+
+    # the switch writes the chosen theme: keep that write out of the session's
+    # sandboxed preference file, or a later window would start light
+    monkeypatch.setattr(mw, "THEME_FILE", tmp_path / "theme")
+
+    def rgb(colour: str) -> tuple[int, int, int]:
+        return tuple(int(colour[i : i + 2], 16) for i in (1, 3, 5))
+
+    def pixel(image, x: float, y: float) -> tuple[int, int, int]:
+        # A grabbed image is in DEVICE pixels; ceil reaches the last physical
+        # row of a 1 px border at fractional DPI (150 %, 125 %) instead of an
+        # antialiased row above it. The gate is sampled at its centre, never
+        # on an antialiased edge.
+        ratio = image.devicePixelRatio()
+        colour = image.pixelColor(
+            min(math.ceil(x * ratio), image.width() - 1),
+            min(math.ceil(y * ratio), image.height() - 1),
+        )
+        return colour.red(), colour.green(), colour.blue()
+
+    previous_theme = widgets.current_theme()
+    win = mw.MainWindow()
+    win.resize(1280, 900)
+    win.show()
+    try:
+        for theme in ("dark", "light"):
+            win._on_theme_changed(theme)
+            qapp.processEvents()
+            for name, page in (("live", win.page_live), ("finder", win.page_finder)):
+                win.stack.setCurrentWidget(page)
+                qapp.processEvents()
+                meter = page.level_meter if name == "live" else page.level
+                assert meter.width() >= LevelMeter.MIN_WIDTH, (
+                    f"{theme}/{name}: the level bar has no visible span"
+                )
+                assert meter.height() == LevelMeter.HEIGHT
+
+                # Push the level through the page's own block path.
+                feed = page.on_block if name == "live" else page._on_block
+
+                # a known gate: the field sample must not depend on the
+                # capture's current gate position
+                meter.set_gate_rms(widgets.LEVEL_FULL_SCALE * 0.4)
+
+                # silence: the card shows through the bar, inside a painted frame
+                feed(1.0, 0.0)
+                qapp.processEvents()
+                image = meter.grab().toImage()
+                assert pixel(image, meter.width() // 2, 0) == rgb(widgets.BORDER), (
+                    f"{theme}/{name}: no painted top border"
+                )
+                assert pixel(image, meter.width() // 2, meter.height() - 1) == rgb(
+                    widgets.BORDER
+                ), f"{theme}/{name}: no painted bottom border"
+                assert pixel(image, 10, meter.height() // 2) == rgb(widgets.BG_CARD), (
+                    f"{theme}/{name}: the bar's field is transparent"
+                )
+
+                # a healthy level reaches THROUGH the gate: the gate stays on top
+                feed(1.0, widgets.LEVEL_FULL_SCALE * 0.7)
+                qapp.processEvents()
+                image = meter.grab().toImage()
+                gate = meter._gate
+                assert not gate.isHidden(), f"{theme}/{name}: the silence gate is hidden"
+                assert gate.width() == 2 and gate.height() == meter.height()
+                assert gate.x() == round(meter._gate_share * meter.width())
+                assert gate.x() + gate.width() <= meter._fill.width(), (
+                    f"{theme}/{name}: the fill does not reach the gate, so z-order is untested"
+                )
+                gate_centre = gate.x() + gate.width() / 2
+                assert pixel(image, gate_centre, meter.height() // 2) == rgb(
+                    widgets.LEVEL_GATE_COLOR
+                ), f"{theme}/{name}: the fill covers the gate"
+                assert pixel(image, meter.width() // 2, meter.height() // 2) == rgb(
+                    widgets.NOTE_TEXT_COLOR
+                ), f"{theme}/{name}: the healthy fill is not painted"
+
+                # returning to silence hides the fill but never the decision mark
+                feed(1.0, 0.0)
+                qapp.processEvents()
+                assert meter._fill.isHidden()
+                assert not gate.isHidden(), f"{theme}/{name}: silence hides the gate"
+                image = meter.grab().toImage()
+                assert pixel(image, gate_centre, meter.height() // 2) == rgb(
+                    widgets.LEVEL_GATE_COLOR
+                ), f"{theme}/{name}: the gate disappears with the fill"
+    finally:
+        widgets.set_theme(previous_theme)
+        qapp.setStyleSheet(widgets.theme_stylesheet())
+        win.close()
 
 
 def test_finder_history_uses_the_confirmation_captured_with_the_frame(qapp):
@@ -123,7 +224,7 @@ def test_finder_history_uses_the_confirmation_captured_with_the_frame(qapp):
         clear_error=lambda: None,
         audition_note=lambda _midi: None,
     )
-    page._thread = cast(Any, QueuedThread())
+    page.mic._thread = cast(Any, QueuedThread())
     try:
         # The audio thread confirmed C4 for this block; by the time Qt
         # handles its queued event, the mutable segmenter has moved to idle.
@@ -155,7 +256,7 @@ def test_finder_micro_status_moves_from_waiting_to_silence_to_sound(qapp):
         clear_error=lambda: None,
         audition_note=lambda _midi: None,
     )
-    page._thread = cast(Any, RunningThread())
+    page.mic._thread = cast(Any, RunningThread())
     try:
         page._refresh_input_state()
         assert page.label_heard.text() == tr("ui finder waiting")
@@ -182,7 +283,7 @@ def test_finder_micro_status_moves_from_waiting_to_silence_to_sound(qapp):
             device="USB mic"
         )
 
-        page._thread = None
+        page.mic._thread = None
         page._refresh_state()
         assert page.label_heard.text() == ""
         assert page.label_input_device.text() == tr("ui input device fallback next").format(

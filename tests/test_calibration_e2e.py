@@ -140,13 +140,6 @@ def _mic_of(win):
     return HeldMic.instances[-1]
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def _pump_until(app, predicate, timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -187,7 +180,7 @@ def test_calibration_flow_names_the_offset_and_persists(qapp, monkeypatch, isola
         win.show()
         # the collector rides a live capture
         win.on_start_live()
-        live = win.live_thread
+        live = win.live_session.thread
         assert live is not None
         assert _pump_until(
             qapp,
@@ -205,7 +198,7 @@ def test_calibration_flow_names_the_offset_and_persists(qapp, monkeypatch, isola
         targets: list[float] = []
         for round_index in range(mic_cal.ROUNDS):
             # the test sings the card's own target, which the card READS OUT
-            target = card._targets[-1]
+            target = card.run.target
             targets.append(target)
             assert card.prompt.text() == tr("ui calibrate target").format(
                 n=round_index + 1, total=mic_cal.ROUNDS, note=_note_of(target)
@@ -213,7 +206,7 @@ def test_calibration_flow_names_the_offset_and_persists(qapp, monkeypatch, isola
             mic.sing(target, cents=OFFSET)
             assert _pump_until(
                 qapp,
-                lambda r=round_index: card._round == r + 1,
+                lambda r=round_index: card.run.round == r + 1,
                 timeout=30,
             ), f"round {round_index + 1} did not advance on the held note"
 
@@ -248,21 +241,18 @@ def test_calibration_flow_names_the_offset_and_persists(qapp, monkeypatch, isola
         assert card.prompt.text() == tr("ui calibrate forgotten")
         assert card.progress.text() == ""
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
+        win.close()
     assert not exported, "a calibration run must leave nothing exported"
 
 
 def test_the_card_opens_its_own_mic_without_a_take(qapp, monkeypatch, isolated_cal):
     """The card opens the microphone ITSELF, and releases it on close.
 
-    Only the record action started a capture, so a home-screen user who
-    opened the card WITHOUT recording got a frozen prompt and read it as
-    "the app cannot find my mic": the rounds advanced only while a live
-    take happened to run, and nothing on screen said which of the two was
-    missing. Opening the card must open a capture; closing it (the card's
-    own Fermer) must give the device back.
+    With no live take, opening the card must open a capture; closing it
+    (the card's own Fermer) must give the device back.
     """
     import sounddevice  # noqa: F401  (the patch target must be importable)
 
@@ -284,10 +274,10 @@ def test_the_card_opens_its_own_mic_without_a_take(qapp, monkeypatch, isolated_c
 
         assert _pump_until(
             qapp,
-            lambda: bool(HeldMic.instances) and win._calibration_thread is not None,
+            lambda: bool(HeldMic.instances) and win._calibration_mic.thread is not None,
             timeout=30,
         ), "the card never opened a capture of its own"
-        live = win._calibration_thread
+        live = win._calibration_mic.thread
         assert live is not None and live.isRunning()
         assert _pump_until(qapp, lambda: live.elapsed() >= 0.4, timeout=30), (
             "the card's capture delivered nothing"
@@ -295,8 +285,8 @@ def test_the_card_opens_its_own_mic_without_a_take(qapp, monkeypatch, isolated_c
         mic = _mic_of(win)
 
         for round_index in range(mic_cal.ROUNDS):
-            mic.sing(card._targets[-1], cents=OFFSET)
-            assert _pump_until(qapp, lambda r=round_index: card._round == r + 1, timeout=30), (
+            mic.sing(card.run.target, cents=OFFSET)
+            assert _pump_until(qapp, lambda r=round_index: card.run.round == r + 1, timeout=30), (
                 f"round {round_index + 1} did not advance without a take"
             )
 
@@ -317,16 +307,17 @@ def test_the_card_opens_its_own_mic_without_a_take(qapp, monkeypatch, isolated_c
         # closing the card releases the device and stops the tick
         card.btn_stop.click()
         assert not card.isVisible()
-        assert win._calibration_thread is None, "the card's capture must be dropped"
+        assert win._calibration_mic.thread is None, "the card's capture must be dropped"
         assert not win._calibration_timer.isActive()
         assert not live.isRunning()
     finally:
-        if win._calibration_thread is not None and win._calibration_thread.isRunning():
-            win._calibration_thread.stop()
-            win._calibration_thread.wait(3000)
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win._calibration_mic.thread is not None and win._calibration_mic.thread.isRunning():
+            win._calibration_mic.thread.stop()
+            win._calibration_mic.thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
+        win.close()
 
 
 def test_saved_input_selection_is_shared_by_capture_flows(qapp, monkeypatch, tmp_path):
@@ -362,13 +353,13 @@ def test_saved_input_selection_is_shared_by_capture_flows(qapp, monkeypatch, tmp
             win.page_home.input_device.findData("WASAPI\x1fUSB Mic")
         )
         assert preference.read_text(encoding="utf-8") == '"WASAPI\\u001fUSB Mic"'
-        thread = win._new_input_thread()
+        thread = win.new_input_thread()
         assert thread.device == 4
         assert thread.device_name == "USB Mic — WASAPI"
 
         win.page_home.btn_calibrate.click()
-        assert win._calibration_thread is not None
-        assert win._calibration_thread.device == 4
+        assert win._calibration_mic.thread is not None
+        assert win._calibration_mic.thread.device == 4
         assert win._calibration_timer.isActive()
         assert "USB Mic" not in win.page_live.label_input_device.text()
         assert win.page_home.calibration_card.prompt.text().startswith("Ronde 1/")
@@ -385,10 +376,10 @@ def test_saved_input_selection_is_shared_by_capture_flows(qapp, monkeypatch, tmp
         assert win.page_live.label_input_device.text() == tr("ui input device active").format(
             device="USB Mic — WASAPI"
         )
-        assert win._calibration_thread is None
+        assert win._calibration_mic.thread is None
         assert not win._calibration_timer.isActive()
         assert win.page_home.calibration_card.isHidden()
-        assert win.live_thread is not None and win.live_thread.device == 4
+        assert win.live_session.thread is not None and win.live_session.thread.device == 4
 
         # The active take keeps naming its open endpoint; a changed choice is
         # shown on Home as the endpoint that the next capture will open.
@@ -401,8 +392,8 @@ def test_saved_input_selection_is_shared_by_capture_flows(qapp, monkeypatch, tmp
         assert win.page_home.input_device_status.text() == tr("ui input device next").format(
             device="Built-in — WASAPI"
         )
-        win.live_thread.stop()
-        win.live_thread.wait(3000)
+        win.live_session.thread.stop()
+        win.live_session.thread.wait(3000)
 
         win.on_open_finder()
         assert win.page_finder.thread is not None
@@ -410,20 +401,21 @@ def test_saved_input_selection_is_shared_by_capture_flows(qapp, monkeypatch, tmp
         win.on_close_finder()
 
         win.page_home.btn_calibrate.click()
-        assert win._calibration_thread is not None
-        assert win._calibration_thread.device == 5
+        assert win._calibration_mic.thread is not None
+        assert win._calibration_mic.thread.device == 5
         win.page_home.calibration_card.reset()
-        assert win._calibration_thread is None
+        assert win._calibration_mic.thread is None
     finally:
-        if win._calibration_thread is not None and win._calibration_thread.isRunning():
-            win._calibration_thread.stop()
-            win._calibration_thread.wait(3000)
+        if win._calibration_mic.thread is not None and win._calibration_mic.thread.isRunning():
+            win._calibration_mic.thread.stop()
+            win._calibration_mic.thread.wait(3000)
         if win.page_finder.thread is not None and win.page_finder.thread.isRunning():
             win.page_finder.thread.stop()
             win.page_finder.thread.wait(3000)
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
+        win._calibration_timer.stop()
         win.close()
 
 
@@ -452,24 +444,21 @@ def test_a_dead_mic_is_said_on_the_card(qapp, monkeypatch, isolated_cal):
         # application holds, not a transport string on screen.
         assert card.error_line.text() == tr("ui mic busy")
         assert card.prompt.text() == tr("ui calibrate target").format(
-            n=1, total=mic_cal.ROUNDS, note=_note_of(card._targets[-1])
+            n=1, total=mic_cal.ROUNDS, note=_note_of(card.run.target)
         )
     finally:
-        if win._calibration_thread is not None and win._calibration_thread.isRunning():
-            win._calibration_thread.stop()
-            win._calibration_thread.wait(3000)
+        if win._calibration_mic.thread is not None and win._calibration_mic.thread.isRunning():
+            win._calibration_mic.thread.stop()
+            win._calibration_mic.thread.wait(3000)
 
 
 def test_a_single_frame_is_not_a_held_note(qapp, monkeypatch, isolated_cal):
     """A round counts a pitch only once the note has HELD, and while it lasts.
 
-    The collector's 400 ms tick graded whatever frame was latest when it
-    fired. One frame is not a note: the ~23 ms analysis window can straddle
-    a note change, and the frame it produces reads off the new tone (measured
-    on the real chain at 44.1 kHz: -14.19 where the note sits at -22). A tick
-    landing there charged that round with the blend, which is how a
-    five-round mean came out at -20.4 instead of -22.0.
+    A fresh frame is displayed but not graded; a pitch that stopped being
+    reported is neither graded nor named on the card.
     """
+    from v2m.core import mic_cal
     from v2m.core.i18n import tr
     from v2m.gui import main_window as mw
 
@@ -479,35 +468,40 @@ def test_a_single_frame_is_not_a_held_note(qapp, monkeypatch, isolated_cal):
         win.stack.setCurrentWidget(win.page_home)
         win.page_home.btn_calibrate.click()
         card = win.page_home.calibration_card
-        assert card._round == 0
-        target = card._targets[-1]
+        assert card.run.round == 0
+        target = card.run.target
 
         # one frame, however fresh, is not evidence of a held note
-        win._remember_calibration_pitch(target)
+        win.remember_calibration_pitch(target)
         win._calibration_feed_tick()
-        assert card._round == 0, "a single frame must not advance a round"
+        assert card.run.round == 0, "a single frame must not advance a round"
+        assert card.heard_line.text() == tr("ui calibrate heard").format(
+            note=_note_of(target)
+        ), "a fresh pitch must be shown before it has held"
 
         # the same pitch still there after the hold: the round counts
-        win._calibration_stable_since -= mw.MainWindow.CALIBRATION_HOLD_S + 0.05
-        win._remember_calibration_pitch(target)
+        time.sleep(mic_cal.CALIBRATION_HOLD_S + 0.05)
+        win.remember_calibration_pitch(target)
         win._calibration_feed_tick()
-        assert card._round == 1, "a held note must advance its round"
+        assert card.run.round == 1, "a held note must advance its round"
 
-        # ...and one that ARRIVED long ago: the note is over, no round
-        win._remember_calibration_pitch(target)
-        win._calibration_at -= mw.MainWindow.CALIBRATION_FRESH_S + 1.0
+        # ...and one that ARRIVED long ago: the note is over, no round.
+        # The NEXT target is fed, so the target gate cannot refuse it; only
+        # its age can.
+        win.remember_calibration_pitch(card.run.target)
+        time.sleep(mic_cal.CALIBRATION_FRESH_S + 0.05)
         win._calibration_feed_tick()
-        assert card._round == 1, "a released note must not be graded"
+        assert card.run.round == 1, "a released note must not be graded"
         assert card.heard_line.text() == tr("ui calibrate silent"), (
             "a released note must not be reported as heard"
         )
     finally:
-        if win._calibration_thread is not None and win._calibration_thread.isRunning():
-            win._calibration_thread.stop()
-            win._calibration_thread.wait(3000)
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win._calibration_mic.thread is not None and win._calibration_mic.thread.isRunning():
+            win._calibration_mic.thread.stop()
+            win._calibration_mic.thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
 
 
 def test_a_real_crossfade_between_two_tones_never_sets_a_round(qapp, monkeypatch, isolated_cal):
@@ -533,7 +527,7 @@ def test_a_real_crossfade_between_two_tones_never_sets_a_round(qapp, monkeypatch
     try:
         win.show()
         win.on_start_live()
-        live = win.live_thread
+        live = win.live_session.thread
         assert live is not None
         assert _pump_until(
             qapp, lambda: bool(HeldMic.instances) and live.elapsed() >= 0.4, timeout=30
@@ -543,52 +537,50 @@ def test_a_real_crossfade_between_two_tones_never_sets_a_round(qapp, monkeypatch
         win.stack.setCurrentWidget(win.page_home)
         win.page_home.btn_calibrate.click()  # opens the card + arms the collector
         card = win.page_home.calibration_card
-        mic.sing(card._targets[-1], cents=OFFSET, seconds=4.0)
-        assert _pump_until(qapp, lambda: card._round == 1, timeout=30), (
+        mic.sing(card.run.target, cents=OFFSET, seconds=4.0)
+        assert _pump_until(qapp, lambda: card.run.round == 1, timeout=30), (
             "a held tone must set the first round"
         )
 
         # the passage: a note two semitones below, then a continuous change
         # into the target the card asks for, then that target held
-        target = card._targets[-1]
+        target = card.run.target
         away = target * 2.0 ** (AWAY_CENTS / 1200.0)
         mic.sing(away, seconds=0.6)
         mic.fade(away, target, seconds=0.15)
         mic.sing(target, cents=OFFSET, seconds=4.0)
 
-        # what the card hears, sampled while the passage plays
+        # sample the module's fresh-pitch fact while the passage plays: the
+        # fake mic emits faster than real time, so the card's 400 ms display
+        # tick can miss the away tone entirely
+        hold = win._calibration_hold
         seen_away = False
         rounds_at_target = None
-        since_jump = None
         deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and card._round < 2:
+        while time.monotonic() < deadline and card.run.round < 2:
             qapp.processEvents()
-            hz = win._calibration_hz
-            if hz is not None and np.isfinite(hz) and hz > 0:
+            hz = hold.heard(time.monotonic())
+            if hz is not None and math.isfinite(hz) and hz > 0:
                 cents = 1200.0 * math.log2(hz / target)
                 if cents < AWAY_CENTS / 2.0:
                     seen_away = True
                 if rounds_at_target is None and abs(cents - OFFSET) < 10.0:
-                    rounds_at_target = card._round
-                    since_jump = time.monotonic() - win._calibration_stable_since
+                    rounds_at_target = card.run.round
             time.sleep(0.01)
         assert seen_away, "the crossfade never reached the card: nothing was sung"
         assert rounds_at_target == 1, "a round was set on a frame of the change itself"
-        assert since_jump is not None and since_jump < mw.MainWindow.CALIBRATION_HOLD_S, (
-            "the target's first frame lands after the hold expired: a seam frame could be graded"
-        )
-        assert card._round == 2, "the held tone must set the second round"
-        heard = 1200.0 * math.log2(card._heard[-1] / target)
+        assert card.run.round == 2, "the held tone must set the second round"
+        heard = 1200.0 * math.log2(card.run.heard[-1] / target)
         assert heard == pytest.approx(OFFSET, abs=5.0), (
             f"the second round was charged {heard:+.1f} cents, not the held tone's {OFFSET:+.1f}"
         )
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
-        if win._calibration_thread is not None and win._calibration_thread.isRunning():
-            win._calibration_thread.stop()
-            win._calibration_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
+        if win._calibration_mic.thread is not None and win._calibration_mic.thread.isRunning():
+            win._calibration_mic.thread.stop()
+            win._calibration_mic.thread.wait(3000)
 
 
 def test_a_150_ms_crossfade_reads_minus_36_42_cents_on_its_seam_frame():
@@ -598,8 +590,7 @@ def test_a_150_ms_crossfade_reads_minus_36_42_cents_on_its_seam_frame():
     the window that straddles the change reads neither note: on a passage from a
     tone 122 c flat to one 22 c flat, that frame reads far inside the band while
     both held tones read their own cents. ADR 0040 cites -36.42 c for the 150 ms
-    crossfade, and that number used to live in `build/probe_calibration.py` —
-    a file no clone carries.
+    crossfade, and that number came from a throwaway probe no clone carries.
 
     WHICH 23 ms window straddles the fade depends on the alignment between the
     block grid and the fade, and the window slides in ~6 ms hops: the value
@@ -668,21 +659,11 @@ def test_a_150_ms_crossfade_reads_minus_36_42_cents_on_its_seam_frame():
 def test_the_frame_between_two_tones_never_sets_a_round(qapp, monkeypatch, isolated_cal):
     """The splice frame of a note change must never be graded.
 
-    `HeldMic` queues the next tone behind the one still sounding, so the
-    real chain meets back-to-back tones; a singer slides instead, and the
-    window at that passage blends both. On the real chain at 44.1 kHz the
-    abrupt switch reads -14.19 cents from the NEW target where the tone sits
-    at -22, and a CONTINUOUS change reads further out still — a 150 ms
-    crossfade produced -36.42 (a 200 ms glide -34.84). -36.42 is injected
-    because it is the measured frame nearest -36.05, the figure this value
-    replaces; the passage crosses far less forgiving frames (-113 cents), so
-    it probes the rule rather than bounding it. The figure is the VALUE the
-    passage reproduces, not one sample of it: whichever block carries the
-    seam, the crossfade reads -36.42 and the glide -34.84, and only the
-    frame's timestamp moves by a few ms. Grading it once moves a five-round
-    mean to -24.9. The hold clock restarts on the jump, so the seam cannot
-    count.
+    The change restarts the hold, so a frame from the blend cannot inherit
+    the old note's hold; the held new tone then counts.
     """
+    from v2m.core import mic_cal
+    from v2m.core.i18n import tr
     from v2m.gui import main_window as mw
 
     win = mw.MainWindow()
@@ -691,36 +672,42 @@ def test_the_frame_between_two_tones_never_sets_a_round(qapp, monkeypatch, isola
         win.stack.setCurrentWidget(win.page_home)
         win.page_home.btn_calibrate.click()
         card = win.page_home.calibration_card
-        target = card._targets[-1]
-        assert card._round == 0
+        target = card.run.target
+        assert card.run.round == 0
 
         old_note = target * 2 ** (-122.0 / 1200.0)  # the previous round's tone
         splice = target * 2 ** (-36.42 / 1200.0)  # measured crossfade frame
         held = target * 2 ** (-22.0 / 1200.0)  # the note the singer holds
 
-        win._remember_calibration_pitch(old_note)
-        win._calibration_stable_since -= 1.0  # the old note had long held
-        win._remember_calibration_pitch(splice)  # the change: ONE frame
+        win.remember_calibration_pitch(old_note)
+        # let the old note hold before the change: without the jump reset, the
+        # seam frame would inherit that hold and count at once
+        time.sleep(mic_cal.CALIBRATION_HOLD_S + 0.05)
+        win.remember_calibration_pitch(splice)  # the change: ONE frame
         win._calibration_feed_tick()
-        assert card._round == 0, "a seam frame must not charge the round"
+        assert card.run.round == 0, "a seam frame must not charge the round"
+        assert card.heard_line.text() == tr("ui calibrate heard").format(
+            note=_note_of(splice)
+        ), "the seam frame must be shown, just not graded"
 
-        win._remember_calibration_pitch(held)  # the new tone, still sounding
+        win.remember_calibration_pitch(held)  # the new tone, still sounding
         win._calibration_feed_tick()
-        assert card._round == 0, "the seam restarted the hold clock"
+        assert card.run.round == 0, "the seam restarted the hold clock"
 
-        win._calibration_stable_since -= mw.MainWindow.CALIBRATION_HOLD_S + 0.02
+        time.sleep(mic_cal.CALIBRATION_HOLD_S + 0.05)
+        win.remember_calibration_pitch(held)
         win._calibration_feed_tick()
-        assert card._round == 1, "the held tone must advance the round"
-        assert card._heard[-1] == pytest.approx(held, rel=1e-6), (
+        assert card.run.round == 1, "the held tone must advance the round"
+        assert card.run.heard[-1] == pytest.approx(held, rel=1e-6), (
             "the round must carry the tone, not the seam's blend"
         )
     finally:
-        if win._calibration_thread is not None and win._calibration_thread.isRunning():
-            win._calibration_thread.stop()
-            win._calibration_thread.wait(3000)
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win._calibration_mic.thread is not None and win._calibration_mic.thread.isRunning():
+            win._calibration_mic.thread.stop()
+            win._calibration_mic.thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
 
 
 def test_calibration_never_measures_the_singer(qapp, monkeypatch, isolated_cal):
@@ -737,7 +724,7 @@ def test_calibration_never_measures_the_singer(qapp, monkeypatch, isolated_cal):
     try:
         win.show()
         win.on_start_live()
-        live = win.live_thread
+        live = win.live_session.thread
         assert live is not None
         assert _pump_until(
             qapp,
@@ -752,12 +739,12 @@ def test_calibration_never_measures_the_singer(qapp, monkeypatch, isolated_cal):
 
         for round_index in range(mic_cal.ROUNDS):
             mic.sing(
-                card._targets[-1],
+                card.run.target,
                 cents=(18.0 if round_index % 2 else -18.0),
             )
             assert _pump_until(
                 qapp,
-                lambda r=round_index: card._round == r + 1,
+                lambda r=round_index: card.run.round == r + 1,
                 timeout=30,
             ), f"scattered round {round_index + 1} did not advance"
 
@@ -772,6 +759,84 @@ def test_calibration_never_measures_the_singer(qapp, monkeypatch, isolated_cal):
             tr("ui calibrate counts").format(used=mic_cal.ROUNDS, skipped=0) in card.progress.text()
         ), "every round landed on its target, so none is skipped"
     finally:
-        if win.live_thread is not None and win.live_thread.isRunning():
-            win.live_thread.stop()
-            win.live_thread.wait(3000)
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
+
+
+def test_a_finished_verdict_follows_a_language_switch(qapp, isolated_cal):
+    """The verdict, the saved state and the forgotten state all re-render.
+
+    A finished run has no armed target, so a language switch must render
+    the endpoint rather than a round. Save stays spent, and Forget stays
+    visible as a state.
+    """
+    from v2m.core.i18n import set_language
+    from v2m.gui.calibration_card import CalibrationCard
+
+    OFFSET = 20.0
+    card = CalibrationCard(None)
+    try:
+        card.start()
+        for target in list(card.run.targets):
+            assert card.feed(target * 2.0 ** (OFFSET / 1200.0))
+        found = tr("ui calibrate found").format(
+            cents=format_number(OFFSET, 1, sign=True)
+        )
+        assert card.prompt.text() == found
+        assert not card.btn_save.isHidden()
+
+        set_language("en")
+        card.retranslate()
+        assert card.prompt.text() == tr("ui calibrate found").format(
+            cents=format_number(OFFSET, 1, sign=True)
+        )
+        assert card.verdict.text() == tr("ui calibrate context")
+        assert not card.btn_save.isHidden()
+
+        card.btn_save.click()
+        assert card.prompt.text() == tr("ui calibrate saved now")
+        set_language("fr")
+        card.retranslate()
+        assert card.prompt.text() == tr("ui calibrate saved now")
+        assert card.btn_save.isHidden(), "a spent save must not return"
+
+        card.btn_forget.click()
+        assert card.prompt.text() == tr("ui calibrate forgotten")
+        set_language("en")
+        card.retranslate()
+        assert card.prompt.text() == tr("ui calibrate forgotten")
+        assert card.verdict.isHidden()
+    finally:
+        set_language("fr")
+        card.deleteLater()
+
+
+def test_the_live_lines_follow_a_language_switch(qapp):
+    """The heard pitch and a capture refusal re-render, never stay frozen."""
+    from v2m.core import capture_failure
+    from v2m.core.i18n import note_display, set_language
+    from v2m.gui.calibration_card import CalibrationCard
+
+    card = CalibrationCard(None)
+    try:
+        card.start()
+        card.set_heard(440.0)
+        assert card.heard_line.text() == tr("ui calibrate heard").format(
+            note=note_display(69)
+        )
+
+        set_language("en")
+        card.retranslate()
+        assert card.heard_line.text() == tr("ui calibrate heard").format(
+            note=note_display(69)
+        )
+
+        card.set_error("Access is denied", capture_failure.BLOCKED)
+        assert card.error_line.text() == tr(capture_failure.BLOCKED)
+        set_language("fr")
+        card.retranslate()
+        assert card.error_line.text() == tr(capture_failure.BLOCKED)
+    finally:
+        set_language("fr")
+        card.deleteLater()

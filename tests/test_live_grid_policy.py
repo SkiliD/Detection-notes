@@ -1,4 +1,4 @@
-"""The live grid policy has ONE owner: LiveTake (core.live_session).
+"""The live grid policy has ONE owner: `core.live_grid.publish`.
 
 The policy is "estimate an approximate BPM from the notes so far, keep the
 take's BeatGrid, label the notes' figures on it". During the LiveTake
@@ -8,12 +8,13 @@ list) and the GUI tick (a third BeatGrid(estimate_bpm_live(...)) rebuilt
 on every note-count change). Identical outcomes today, but three owners
 ready to drift — and O(n) relabels per note close.
 
-The design pinned here: LiveTake writes the grid (property `grid`), labels
-the figures BEFORE emitting `note_closed`, and publishes the grid ON the
-event — the METER included, detected from the closed notes' attack
-strengths and carried inside the same grid. Adapters (CLI and GUI) consume
-a ready-labeled note and a ready grid, and never call the policy entry
-points themselves.
+The design pinned here: `live_grid.publish` decides the grid in ONE call
+(BPM, meter from the attack strengths, figures labeled on it, the closing
+note snapped) and returns it in one `LiveGridPublish`; `LiveTake` keeps
+the returned grid on its `grid` property and publishes it ON the
+event — the METER included, carried inside the same grid. Adapters (CLI and
+GUI) consume a ready-labeled note and a ready grid, and never call the
+policy entry points themselves.
 
 The adapter test fails on the pre-dedup code (`_on_event` called
 `estimate_bpm_live` itself); the publication tests fail on the draft where
@@ -24,9 +25,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from v2m.core import live_session
-from v2m.core.liveseg import LiveNote
+from v2m.core import live_grid, live_session
+from v2m.core.grid import BeatGrid
 from v2m.core.live_session import LiveEvent
+from v2m.core.liveseg import LiveNote
 
 
 class FakeCapture:
@@ -76,6 +78,37 @@ class StubStream:
 
     def elapsed_notes(self):
         return len(self.seg.notes)
+
+
+def test_publish_returns_the_callers_grid_when_the_tempo_does_not_read():
+    """One note has no gap to measure: the publication keeps the given grid."""
+    current = BeatGrid(None)
+    note = LiveNote(0.0, 0.3, 69)
+    published = live_grid.publish([note], 0.3, current=current)
+    assert published.grid is current
+    assert published.note is note
+    assert published.snapped == 0
+    assert published.time_s == 0.3
+
+
+def test_publish_of_an_empty_note_list_keeps_the_placeholder():
+    current = BeatGrid(None)
+    published = live_grid.publish([], 0.0, current=current)
+    assert published.grid is current
+    assert published.note is None
+    assert published.snapped == 0
+
+
+def test_publish_labels_the_figures_on_the_grid_it_builds():
+    notes = [
+        LiveNote(0.0, 0.45, 69),
+        LiveNote(0.5, 0.95, 71),
+        LiveNote(1.0, 1.45, 72),
+        LiveNote(1.5, 2.0, 69),
+    ]
+    published = live_grid.publish(notes, 2.0, current=BeatGrid(None))
+    assert published.grid.bpm == 120.0
+    assert notes[-1].figure == "noire"
 
 
 def test_livetake_labels_figures_and_publishes_the_grid(monkeypatch):

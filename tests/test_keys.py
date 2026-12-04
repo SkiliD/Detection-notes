@@ -1,7 +1,21 @@
 """Key tests: known scales -> expected candidates."""
 
+import pytest
+
 from v2m.core.intonation import summarize
-from v2m.core.keys import detect_key, pitch_class_histogram, scale_pitch_classes, snap_to_key
+from v2m.core.keys import (
+    CLOSE_KEY_MARGIN,
+    KeyCandidate,
+    KeyResult,
+    detect_key,
+    key_is_close,
+    key_is_thin,
+    key_margin,
+    pitch_class_histogram,
+    runner_up,
+    scale_pitch_classes,
+    snap_to_key,
+)
 from v2m.core.notes import Note
 
 
@@ -18,7 +32,7 @@ def test_c_major_scale():
     # C major scale, C insisted on (long tonic + dominant)
     midis = [60, 62, 64, 65, 67, 69, 71, 72]
     durs = [0.6, 0.25, 0.25, 0.25, 0.5, 0.25, 0.25, 0.6]
-    notes = _notes_from_midis(list(zip(midis, durs)))
+    notes = _notes_from_midis(list(zip(midis, durs, strict=True)))
     res = detect_key(notes)
     assert res.best.tonic == "C"
     assert res.best.mode == "major"
@@ -29,7 +43,7 @@ def test_a_minor():
     # A minor scale, A insisted on
     midis = [57, 59, 60, 62, 64, 65, 67, 69]
     durs = [0.6, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.6]
-    notes = _notes_from_midis(list(zip(midis, durs)))
+    notes = _notes_from_midis(list(zip(midis, durs, strict=True)))
     res = detect_key(notes)
     assert res.best.tonic == "A"
     assert res.best.mode == "minor"
@@ -45,6 +59,70 @@ def test_alternatives_present():
     assert scores == sorted(scores, reverse=True)
 
 
+def test_the_runner_up_is_the_best_score_wherever_it_sits():
+    """An unsorted alternatives list must not fake a negative gap."""
+    key = KeyResult(
+        KeyCandidate("F", "minor", 0.60),
+        [KeyCandidate("C", "major", 0.55), KeyCandidate("F", "major", 0.58)],
+    )
+    assert runner_up(key) is not None and runner_up(key).label == "F major"
+    assert key_margin(key) == pytest.approx(0.02, abs=5e-6)
+    assert key_is_close(key)
+
+
+def test_a_near_tie_exposes_its_margin_and_names_its_runner_up():
+    """A 0.02 call is a tie, not a verdict.
+
+    The named F major/F minor take came out 0.0203 apart (measured on the
+    exported reports); showing only the winner would present that tie as a
+    reading. A clear call keeps the runner-up out of the displayed line.
+    """
+    close = KeyResult(
+        KeyCandidate("F", "minor", 0.6011),
+        [KeyCandidate("F", "major", 0.5808), KeyCandidate("C", "major", 0.41)],
+    )
+    assert key_margin(close) == pytest.approx(0.0203)
+    assert key_is_close(close) is True
+
+    clear = KeyResult(
+        KeyCandidate("C", "major", 0.91), [KeyCandidate("A", "minor", 0.74)]
+    )
+    assert key_is_close(clear) is False
+
+    alone = KeyResult(KeyCandidate("C", "major", 0.0), [])
+    assert (key_margin(alone), key_is_close(alone)) == (0.0, False)
+
+
+def test_a_key_from_four_pitch_classes_is_thin():
+    """Four bins cannot identify a 12-value profile: the display must say so.
+
+    The corpus cell is A-C-D-E, read A minor with a margin over 0.06; a wide
+    margin over four histogram bins is not evidence of a key, so the call is
+    qualified rather than suppressed (no ground-truth keys exist).
+    """
+    notes = _notes_from_midis([(57, 0.5), (60, 0.5), (62, 0.5), (64, 0.5)])
+    res = detect_key(notes)
+    assert res.best.label == "A minor"
+    assert res.n_pitch_classes == 4
+    assert key_is_thin(res)
+    assert key_margin(res) > CLOSE_KEY_MARGIN
+
+
+def test_thin_evidence_is_measured_not_guessed():
+    """The detector records its evidence; an unmeasured result stays silent."""
+    scale = _notes_from_midis([(midi, 0.3) for midi in (60, 62, 64, 65, 67, 69, 71)])
+    full = detect_key(scale)
+    assert full.n_pitch_classes == 7
+    assert not key_is_thin(full)
+
+    empty = detect_key([])
+    assert empty.n_pitch_classes == 0
+    assert key_is_thin(empty)
+
+    # a caller that never measured the evidence says nothing
+    assert not key_is_thin(KeyResult(KeyCandidate("C", "major", 0.9), []))
+
+
 def test_histogram_weighted_by_duration():
     notes = [
         Note(start=0, end=1.0, midi=60, confidence=0.9),  # C
@@ -57,6 +135,7 @@ def test_histogram_weighted_by_duration():
 def test_empty_notes():
     res = detect_key([])
     assert res.best.score == 0.0
+    assert (res.n_pitch_classes, res.alternatives) == (0, [])
 
 
 # ---------------------------------------------------------------------------

@@ -10,17 +10,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 
-
 # --------------------------------------------------------------------------- #
 # core.metronome: the scheduling
 # --------------------------------------------------------------------------- #
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 def test_click_shape_and_length():
@@ -126,12 +118,12 @@ def test_click_writer_carries_a_click_longer_than_the_block(qapp):
 
 
 # --------------------------------------------------------------------------- #
-# gui.widgets.TuningMeter: the cents offset
+# gui.meters.TuningMeter: the cents offset
 # --------------------------------------------------------------------------- #
 
 
 def test_tuning_meter_clamps_and_ignores_nan(qapp):
-    from v2m.gui.widgets import TuningMeter
+    from v2m.gui.meters import TuningMeter
 
     m = TuningMeter()
     m.set_cents(120.0)
@@ -146,7 +138,7 @@ def test_tuning_meter_clamps_and_ignores_nan(qapp):
 
 
 def test_live_indicator_publishes_cents(qapp):
-    from v2m.gui.widgets import LiveIndicator
+    from v2m.gui.meters import LiveIndicator
 
     ind = LiveIndicator()
     ind.update_note(60.2, 265.0)   # +20 cents above C4
@@ -162,8 +154,12 @@ def test_live_indicator_publishes_cents(qapp):
 
 
 def test_tuning_color_scale(qapp):
+    from v2m.gui.meters import TuningMeter
     from v2m.gui.widgets import (
-        AMBER_COLOR, MATCH_COLOR, MISMATCH_COLOR, TuningMeter, tuning_color,
+        AMBER_COLOR,
+        MATCH_COLOR,
+        MISMATCH_COLOR,
+        tuning_color,
     )
 
     assert tuning_color(0.0) == MATCH_COLOR
@@ -191,9 +187,11 @@ def test_recent_midi_answers_now_not_note_average():
     seg = LiveNoteSegmenter()
     t = 0.0
     for _ in range(40):                     # 0.4 s settled on A4
-        seg.push(t, float(midi_to_hz(69))); t += 0.01
+        seg.push(t, float(midi_to_hz(69)))
+        t += 0.01
     for _ in range(15):                     # the singer corrects to A4+40 cents
-        seg.push(t, float(midi_to_hz(69)) * 2 ** (40 / 1200)); t += 0.01
+        seg.push(t, float(midi_to_hz(69)) * 2 ** (40 / 1200))
+        t += 0.01
     recent = seg.recent_midi()
     cur = seg.current()
     assert recent is not None and cur is not None
@@ -219,9 +217,9 @@ def test_metronome_beats_follow_published_grid_meter(qapp):
         metro = win.metronome
         assert metro is not None
         try:
-            win._sync_metronome_to_take(BeatGrid(150.0, Meter(3, 4)))
+            win.live_session.apply_grid(BeatGrid(150.0, Meter(3, 4)))
             assert metro.beats_per_measure == 3
-            win._sync_metronome_to_take(BeatGrid(120.0, Meter(4, 4)))
+            win.live_session.apply_grid(BeatGrid(120.0, Meter(4, 4)))
             assert metro.beats_per_measure == 4
         finally:
             win.page_live.chk_metronome.setChecked(False)
@@ -230,7 +228,7 @@ def test_metronome_beats_follow_published_grid_meter(qapp):
 
 
 def test_accuracy_history_running_mean_and_reset(qapp):
-    from v2m.gui.widgets import AccuracyHistory
+    from v2m.core.accuracy import AccuracyHistory
 
     h = AccuracyHistory()
     h.add(60, 20.0)
@@ -248,7 +246,7 @@ def test_accuracy_history_running_mean_and_reset(qapp):
 
 
 def test_accuracy_history_keeps_repeated_note_points(qapp):
-    from v2m.gui.widgets import AccuracyHistory
+    from v2m.core.accuracy import AccuracyHistory
 
     h = AccuracyHistory()
     h.add(60, 10.0, onset=0.2)
@@ -259,7 +257,7 @@ def test_accuracy_history_keeps_repeated_note_points(qapp):
 
 
 def test_accuracy_plot_points_names_and_paint(qapp):
-    from v2m.gui.widgets import AccuracyPlot
+    from v2m.gui.meters import AccuracyPlot
 
     plot = AccuracyPlot()
     assert plot._points == []  # empty state before any take
@@ -279,8 +277,8 @@ def test_live_accuracy_line_and_plot_agree(qapp):
 
     win = mw.MainWindow()
     try:
-        win._on_live_note((60.1, 262.0))
-        win._on_live_note((62.4, 295.0))
+        win.page_live.on_note((60.1, 262.0))
+        win.page_live.on_note((62.4, 295.0))
         items = list(win.page_live.accuracy.means.items())
         assert win.page_live.accuracy_plot._points == items
         assert len(win.page_live.accuracy_plot._points) == 2
@@ -292,7 +290,7 @@ def test_live_accuracy_line_and_plot_agree(qapp):
 
 def test_accuracy_plot_click_emits_note_onset(qapp):
     """Clicking a point emits its note's onset; a click off the points, none."""
-    from v2m.gui.widgets import AccuracyPlot
+    from v2m.gui.meters import AccuracyPlot
 
     class _Pos:
         def __init__(self, x):
@@ -332,8 +330,8 @@ def test_accuracy_point_click_seeks_results_roll(qapp):
 
     win = mw.MainWindow()
     try:
-        win._accuracy_plot_target = "results"
-        win._on_accuracy_point_clicked(0.5)
+        win.live.accuracy_target = "results"
+        win.live_session.seek(0.5)
         assert win.stack.currentWidget() is win.page_results
     finally:
         win.close()

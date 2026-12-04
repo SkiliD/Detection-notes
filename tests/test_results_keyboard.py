@@ -16,18 +16,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtCore import QEvent, QItemSelection, QItemSelectionModel, Qt
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtTest import QTest
 
 from v2m.core.audio_io import SR
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture(autouse=True)
@@ -66,8 +59,8 @@ def _window():
     win = mw.MainWindow()
     result = _result()
     win.result = result
-    win._signal_cache = {result.source: np.ones(2 * SR, dtype=np.float32)}
-    win._show_result(result)
+    win.cache_signal(result.source, np.ones(2 * SR, dtype=np.float32))
+    win.show_result(result)
     win.page_results.tools_toggle.setChecked(True)
     return win
 
@@ -121,6 +114,76 @@ def test_shift_extends_the_table_selection_as_one_range(qapp):
 
         assert sorted({i.row() for i in table.selectedIndexes()}) == [0, 1, 2]
         assert roll._selection == [0, 1, 2]
+    finally:
+        win.close()
+
+
+def test_a_roll_gesture_leaves_the_table_cursor_on_the_moving_end(qapp):
+    """After a roll Shift+Left, the table's current row is the new cursor.
+
+    Selecting the rows one by one fires the table's selection handler while
+    its current row is still the old one; the page must restore the gesture's
+    cursor afterwards, or the next arrow starts from the wrong end.
+    """
+    win = _window()
+    try:
+        table = win.page_results.results._notes_table
+        roll = win.page_results.piano
+        model = table.model()
+        selection = table.selectionModel()
+        assert model is not None and selection is not None
+        selection.setCurrentIndex(
+            model.index(1, 0), QItemSelectionModel.SelectionFlag.NoUpdate
+        )
+        selection.select(
+            QItemSelection(model.index(1, 0), model.index(2, 0)),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        assert roll._selection_cursor == 1  # the table pushed the setup cursor
+
+        _press(roll, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
+
+        assert roll._selection == [0, 1, 2]
+        assert roll._selection_cursor == 0
+        assert table.currentRow() == 0
+
+        _press(roll, Qt.Key.Key_Right)
+        assert roll._selection == [1]
+        assert table.currentRow() == 1
+    finally:
+        win.close()
+
+
+def test_shift_back_from_a_multi_note_range_keeps_the_far_edge(qapp):
+    """The table's reference rule reaches the roll: 3–5 Shift+Up is 2–5.
+
+    With rows 1–2 selected and the cursor on 1, Shift+Up keeps row 2 and adds
+    0; the roll must show the same three rows and its cursor must be 0, so the
+    next arrow continues from 0 instead of the old far edge.
+    """
+    win = _window()
+    try:
+        table = win.page_results.results._notes_table
+        roll = win.page_results.piano
+        model = table.model()
+        selection = table.selectionModel()
+        assert model is not None and selection is not None
+        selection.setCurrentIndex(
+            model.index(1, 0), QItemSelectionModel.SelectionFlag.NoUpdate
+        )
+        selection.select(
+            QItemSelection(model.index(1, 0), model.index(2, 0)),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+
+        _press(table, Qt.Key.Key_Up, Qt.KeyboardModifier.ShiftModifier)
+
+        assert sorted({i.row() for i in table.selectedIndexes()}) == [0, 1, 2]
+        assert table.currentRow() == 0
+        assert roll._selection == [0, 1, 2]
+        assert roll._selection_cursor == 0
     finally:
         win.close()
 
@@ -493,7 +556,7 @@ def test_audition_playback_completion_hides_readout(qapp, monkeypatch):
         assert not win.page_results.label_note_audition.isHidden()
 
         monkeypatch.setattr(win.playback, "_t0", None)
-        win._on_play_tick()
+        win._play_timer.timeout.emit()
 
         assert win.page_results.label_note_audition.isHidden()
         assert win.page_results.btn_stop_audition.isHidden()
@@ -543,13 +606,10 @@ def test_the_audition_readout_outlives_the_clip_length(qapp, monkeypatch):
 def test_a_seek_after_an_audition_reads_the_take_not_the_slice(qapp, monkeypatch):
     """An audition leaves its short slice in the session; a double-click
     still plays from the clicked position, the take's source preserved."""
-    from v2m.core.playback import NotePlayer
-
     win = _window()
     try:
         played = _sounding_probe(monkeypatch, win)
         assert win.result is not None
-        win.player = NotePlayer(win.result.notes, sr=SR)
         table = win.page_results.results._notes_table
         table.setCurrentCell(1, 0)
         _press(table, Qt.Key.Key_Space)  # real set_sources: the 0.3 s slice
@@ -558,7 +618,7 @@ def test_a_seek_after_an_audition_reads_the_take_not_the_slice(qapp, monkeypatch
         win.on_seek(1.0)  # the take is 1.5 s
 
         assert win.page_results.label_note_audition.isHidden()
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
         assert played["mode"] == "voice"  # the source the user was hearing
         assert played["t"] == pytest.approx(1.0)
     finally:
@@ -567,13 +627,10 @@ def test_a_seek_after_an_audition_reads_the_take_not_the_slice(qapp, monkeypatch
 
 def test_a_seek_at_the_take_end_resolves_sounding_audio(qapp, monkeypatch):
     """The end starts nothing — and leaves nothing sounding or shown."""
-    from v2m.core.playback import NotePlayer
-
     win = _window()
     try:
         played = _sounding_probe(monkeypatch, win)
         assert win.result is not None
-        win.player = NotePlayer(win.result.notes, sr=SR)
         table = win.page_results.results._notes_table
         table.setCurrentCell(0, 0)
         _press(table, Qt.Key.Key_Space)
@@ -583,7 +640,7 @@ def test_a_seek_at_the_take_end_resolves_sounding_audio(qapp, monkeypatch):
 
         assert win.page_results.label_note_audition.isHidden()
         assert win.page_results.btn_stop_audition.isHidden()
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
         assert not win.playback.playing
         assert played["t"] == 0.0  # the audition's own start, no restart
     finally:
@@ -602,7 +659,7 @@ def test_a_failed_audition_shows_no_readout(qapp, monkeypatch):
 
         assert win.page_results.label_note_audition.isHidden()
         assert win.page_results.btn_stop_audition.isHidden()
-        assert win._auditions.active_identity is None
+        assert win.auditions.active_identity is None
     finally:
         win.close()
 
@@ -622,11 +679,11 @@ def test_a_separated_roll_selection_reaches_the_table(qapp):
         qapp.processEvents()
 
         page._on_roll_selection([0, 2])
-        assert page._selected_note_indices() == [0, 2]
+        assert page.selected_note_indices() == [0, 2]
         assert page.piano._selection == [0, 2], "the roll renders the same set"
 
         page._on_roll_selection([])
-        assert page._selected_note_indices() == []
+        assert page.selected_note_indices() == []
         assert page.piano._selection == []
     finally:
         win.close()

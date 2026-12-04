@@ -148,7 +148,8 @@ def _parser_flags() -> set[str]:
     for script in ("score_accuracy.py", "profile_analysis.py", "confirm_s_sweep.py",
                    "liveseg_sweep.py",
                    "guide_capture.py", "reinterpret.py", "replay_takes.py",
-                   "engine_drift_watch.py", "compare_takes.py"):
+                   "engine_drift_watch.py", "compare_takes.py",
+                   "key_signature_corpus.py"):
         text = (REPO / "scripts" / script).read_text(encoding="utf-8")
         flags.update(FLAG.findall(text))
     return flags - INTERNAL_FLAGS - SHORT_ALIASES - {"-h"}
@@ -196,13 +197,70 @@ def test_documented_flags_exist_in_cli_and_vice_versa():
     )
 
 
+def _subcommands() -> set[str]:
+    """Every subcommand `build_parser` exposes, by name."""
+    from v2m.cli import build_parser
+
+    parser = build_parser()
+    names: set[str] = set()
+    group = parser._subparsers
+    if group is not None:
+        for action in group._group_actions:
+            names |= set(getattr(action, "choices", None) or {})
+    return names
+
+
+def _commands_without_prose(text: str, commands: set[str]) -> list[str]:
+    """The subcommands a README never EXPLAINS — a line in an example is not prose.
+
+    `v2m weekly` in a fenced block only proves the command exists; the reader
+    needs a sentence saying what it aggregates, what it deletes and what
+    `--pdf` costs. A backticked `` `analyze` `` counts: the READMEs name the
+    command alone when the surrounding sentence already said `v2m`.
+    """
+    prose = re.sub(r"```.*?```", "", text, flags=re.S)
+    return sorted(
+        name
+        for name in commands
+        if not re.search(rf"\bv2m\s+{re.escape(name)}\b|`{re.escape(name)}`", prose)
+    )
+
+
+def test_every_subcommand_is_explained_in_the_prose_of_both_readmes():
+    """The INVERSE net: a subcommand the READMEs never explain is invisible.
+
+    The flag net above only proves a documented flag EXISTS; it says nothing
+    about a subcommand that landed with no sentence at all — `weekly`
+    aggregated, purged and engraved a PDF while neither README named it.
+    """
+    commands = _subcommands()
+    assert len(commands) >= 4, f"the net read no subcommand at all: {sorted(commands)}"
+    missing: dict[str, list[str]] = {}
+    for name in ("README.md", "README.fr.md"):
+        text = (REPO / name).read_text(encoding="utf-8")
+        missing[name] = _commands_without_prose(text, commands)
+    assert not any(missing.values()), (
+        f"subcommands with no section of their own : {missing} — one sentence "
+        "each, in BOTH READMEs"
+    )
+
+
+def test_the_subcommand_net_refuses_a_name_that_is_not_there():
+    """The detector's own bite: an example line is not a section."""
+    text = "```bash\nv2m weekly\n```\n\n`analyze` accepts `--pdf`.\n"
+    assert _commands_without_prose(text, {"analyze", "weekly", "frobnicate"}) == [
+        "frobnicate",
+        "weekly",
+    ]
+
+
 def _script_flags() -> set[str]:
     """The flags the diagnostic scripts define themselves."""
     flags: set[str] = set()
     for script in ("score_accuracy.py", "profile_analysis.py", "confirm_s_sweep.py",
                    "liveseg_sweep.py",
                    "guide_capture.py", "reinterpret.py", "replay_takes.py",
-                   "compare_takes.py"):
+                   "compare_takes.py", "key_signature_corpus.py"):
         text = (REPO / "scripts" / script).read_text(encoding="utf-8")
         flags.update(FLAG.findall(text))
     return flags

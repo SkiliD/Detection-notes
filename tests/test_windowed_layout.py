@@ -28,13 +28,6 @@ from PyQt6.QtWidgets import QScrollArea
 from v2m.core.audio_io import SR
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def _result():
     from v2m.core.notes import Note
     from v2m.core.pipeline import AnalysisResult
@@ -57,8 +50,8 @@ def win(qapp):
     window = mw.MainWindow()
     result = _result()
     window.result = result
-    window._signal_cache = {result.source: np.ones(2 * SR, dtype=np.float32)}
-    window._show_result(result)
+    window.cache_signal(result.source, np.ones(2 * SR, dtype=np.float32))
+    window.show_result(result)
     window.show()
     for _ in range(4):
         qapp.processEvents()
@@ -201,7 +194,7 @@ def test_no_page_demands_a_tall_window(win, qapp):
         page = _page(win, name)
         _settle(qapp)
         assert page.minimumSizeHint().height() <= 300, name
-        assert isinstance(page.scroll, QScrollArea), name
+        assert isinstance(page.scroll_area, QScrollArea), name
 
 
 def test_live_primary_view_keeps_the_roll_and_details_remain_reachable(win, qapp):
@@ -216,12 +209,13 @@ def test_live_primary_view_keeps_the_roll_and_details_remain_reachable(win, qapp
     assert page.details_panel.isHidden()
     for widget in (page.btn_stop_live, page.box_monitor):
         assert widget.isVisible(), type(widget).__name__
-        top = widget.mapTo(page.scroll.viewport(), QPoint(0, 0))
-        assert top.y() >= -1 and top.y() + widget.height() <= page.scroll.viewport().height() + 1, (
+        top = widget.mapTo(page.scroll_area.viewport(), QPoint(0, 0))
+        bottom = top.y() + widget.height()
+        assert top.y() >= -1 and bottom <= page.scroll_area.viewport().height() + 1, (
             type(widget).__name__,
             top.y(),
             widget.height(),
-            page.scroll.viewport().height(),
+            page.scroll_area.viewport().height(),
         )
     # the roll is shown with the take, at its readable floor, above the
     # disclosure — never folded into it
@@ -232,20 +226,20 @@ def test_live_primary_view_keeps_the_roll_and_details_remain_reachable(win, qapp
     page.details_toggle.click()
     _settle(qapp)
     assert not page.details_panel.isHidden()
-    assert page.scroll.verticalScrollBar().maximum() > 0
+    assert page.scroll_area.verticalScrollBar().maximum() > 0
     # Opening details must not fold the take's views away. The panel is taller
     # than a 560 px window — its check box and slider now stand at the 24 px
     # hit-area floor instead of their text height — so the very bottom of the
     # scroll is the panel, not the roll. REACHABLE is what the arrangement
     # promises: each view scrolls into sight and lands inside the viewport.
-    bar = page.scroll.verticalScrollBar()
-    content = page.scroll.widget()
+    bar = page.scroll_area.verticalScrollBar()
+    content = page.scroll_area.widget()
     for widget in (page.piano_live, page.staff_live, page.piano_live_keys):
         # `ensureWidgetVisible` counts a half-seen widget as visible and does
         # nothing here, so the scroll is set from the widget's own position.
         bar.setValue(min(bar.maximum(), max(0, widget.mapTo(content, QPoint(0, 0)).y() - 4)))
         _settle(qapp)
-        viewport = page.scroll.viewport()
+        viewport = page.scroll_area.viewport()
         top = widget.mapTo(viewport, QPoint(0, 0))
         assert top.y() >= -1 and top.y() + widget.height() <= viewport.height() + 1, (
             type(widget).__name__,
@@ -267,16 +261,16 @@ def test_every_stacked_page_keeps_its_bottom_reachable(win, qapp):
     for name, (top_name, bottom_name) in probes.items():
         page = _page(win, name)
         _settle(qapp)
-        content = page.scroll.widget()
+        content = page.scroll_area.widget()
         bottom = getattr(page, bottom_name)
         if bottom.isHidden():
             bottom = getattr(page, top_name)
         inside = bottom.mapTo(content, QPoint(0, 0)).y() + bottom.height()
         assert inside <= content.height() + 1, f"{name}: content clips its bottom"
-        bar = page.scroll.verticalScrollBar()
+        bar = page.scroll_area.verticalScrollBar()
         bar.setValue(bar.maximum())
         _settle(qapp)
-        viewport = page.scroll.viewport()
+        viewport = page.scroll_area.viewport()
         top = bottom.mapTo(viewport, QPoint(0, 0))
         assert top.y() >= -1 and top.y() + bottom.height() <= viewport.height() + 1, (
             f"{name}: {bottom_name} is unreachable after scrolling"
@@ -314,7 +308,7 @@ def test_the_scroll_surfaces_paint_the_app_background(win, qapp):
     for name in ("home", "live", "finder"):
         page = _page(win, name)
         _settle(qapp)
-        pixel = page.scroll.viewport().grab().toImage().pixelColor(3, 3)
+        pixel = page.scroll_area.viewport().grab().toImage().pixelColor(3, 3)
         actual = f"{pixel.red():02x}{pixel.green():02x}{pixel.blue():02x}"
         assert actual == BG_APP.lstrip("#"), f"{name}: viewport paints {actual}"
 
@@ -452,6 +446,183 @@ def test_the_results_controls_never_leave_their_column(win, qapp):
             )
 
 
+def _assert_label_shows_its_whole_line(label, expected: str, surface: str) -> None:
+    """The label is tall enough for the full line at its current width.
+
+    A word-wrapped QLabel that is handed less height than it asks for paints
+    only the first lines: `text()` stays complete while the window cuts the
+    sentence. Check the geometry Qt will actually paint, and require the
+    string to be wider than the label so the assertion is not vacuous.
+    """
+    label.ensurePolished()
+    assert label.isVisible(), f"{surface} is not shown at all"
+    assert label.text() == expected, surface
+    assert label.wordWrap(), f"{surface} cannot wrap its long line"
+    assert label.width() > 0 and label.height() > 0, surface
+    needed = label.heightForWidth(label.width())
+    assert needed > 0, surface
+    assert label.height() >= needed, (
+        f"{surface} clips its line: {label.height()} px for {needed} px needed"
+    )
+    assert label.minimumSizeHint().width() <= label.width(), (
+        f"{surface} clips a word horizontally"
+    )
+    assert label.fontMetrics().horizontalAdvance(expected) > label.width(), (
+        f"{surface} is already one line; this fixture no longer exercises wrapping"
+    )
+
+
+def _assert_inside(label, container, surface: str) -> None:
+    """The label's whole rectangle lies inside its visible container."""
+    top = label.mapTo(container, QPoint(0, 0))
+    assert top.x() >= 0 and top.x() + label.width() <= container.width(), (
+        f"{surface} clips its label horizontally: "
+        f"label={top.x()}..{top.x() + label.width()}, container={container.width()}"
+    )
+    assert top.y() >= 0 and top.y() + label.height() <= container.height(), (
+        f"{surface} clips its label vertically: "
+        f"label={top.y()}..{top.y() + label.height()}, container={container.height()}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    ((1280, 900), (900, 560)),
+    ids=("1280x900", "900x560"),
+)
+def test_a_long_key_line_is_never_clipped_in_the_summary_facts_or_status(
+    win, qapp, monkeypatch, width: int, height: int
+):
+    """A key line that outgrows today's wording stays whole on all three surfaces.
+
+    The fixture doubles whatever `key_fact_text` composes, so a later qualifier
+    lengthens the checked text too instead of leaving the test pinned to the
+    old sentence. The summary wraps in its card, the facts value wraps in the
+    details column, and the status bar must grow to as many lines as the line
+    needs rather than clipping it at the right edge.
+    """
+    from types import SimpleNamespace
+
+    from v2m.core.i18n import format_number, key_fact_text, tr
+    from v2m.core.keys import KeyCandidate, KeyResult
+    from v2m.core.notes import Note
+    from v2m.core.pipeline import AnalysisResult
+    from v2m.gui import main_window as mw
+    from v2m.gui import panels, results_page, widgets
+    from v2m.gui.live_outcome import LiveOutcome
+    from v2m.gui.qt_stubs import status_bar
+    from v2m.gui.widgets import WrappingStatusBar
+
+    def doubled_key_fact_text(key) -> str:
+        once = key_fact_text(key)
+        return f"{once} — {once}"
+
+    # One GUI seam per module: these are the three writers of the displayed
+    # key line, and the production path must show the same string on each.
+    for module in (mw, panels, results_page):
+        monkeypatch.setattr(module, "key_fact_text", doubled_key_fact_text)
+
+    result = AnalysisResult(
+        source="live",
+        duration_s=1.5,
+        notes=[Note(0.1, 0.4, 60, 0.9), Note(0.5, 0.8, 64, 0.9)],
+        tempo=SimpleNamespace(bpm=120.0),
+        key=KeyResult(
+            KeyCandidate("F#", "minor", 0.74),
+            [KeyCandidate("F#", "major", 0.71)],
+            n_pitch_classes=4,
+        ),
+        pitch=None,
+    )
+    win.publish_live_reading(
+        LiveOutcome(
+            result=result,
+            detached=result,
+            signal=np.zeros(32, dtype=np.float32),
+            duration_s=1.5,
+        )
+    )
+    # The app installs this sheet at startup; keep the measured fonts and
+    # paddings the same here instead of measuring a bare Qt default.
+    win.setStyleSheet(widgets.theme_stylesheet())
+    _resize(win, qapp, width, height)
+    page = _page(win, "results")
+    page.details_toggle.setChecked(True)
+    _settle(qapp)
+
+    long_key = doubled_key_fact_text(result.key)
+    expected_status = tr("ui status live ready").format(
+        bpm=120, key=long_key, n=len(result.notes)
+    )
+    summary = page.label_summary
+    facts = page.results._values["key key"]
+    status = status_bar(win)
+    assert isinstance(status, WrappingStatusBar), (
+        "the status bar clipped its one-line message again"
+    )
+    # The base slot must stay empty: a native temp message is exactly the
+    # clipped copy this bar exists to suppress.
+    from PyQt6.QtWidgets import QStatusBar
+
+    assert QStatusBar.currentMessage(status) == ""
+    assert status.currentMessage() == expected_status
+    status_label = status.message_label
+
+    _assert_label_shows_its_whole_line(
+        summary,
+        tr("ui summary facts").format(
+            notes=len(result.notes),
+            duration=format_number(result.duration_s, 1),
+            tempo="120 BPM",
+            key=long_key,
+        ),
+        "summary",
+    )
+    # The summary card must not clip the label it lays out. The card scrolls
+    # its own content, so bring its top into view before measuring it.
+    page.right_scroll.verticalScrollBar().setValue(0)
+    _settle(qapp)
+    _assert_inside(summary, page.summary_card, "summary card")
+    _assert_inside(summary, page.right_scroll.viewport(), "summary column")
+
+    _assert_label_shows_its_whole_line(facts, long_key, "facts panel")
+    # The facts value sits below the collapsed details header: scroll the
+    # details pane to it, then prove its WHOLE rectangle is in the viewport.
+    details = page.details_scroll
+    details_bar = details.verticalScrollBar()
+    facts_in_content = facts.mapTo(details.widget(), QPoint(0, 0))
+    details_bar.setValue(
+        min(details_bar.maximum(), max(0, facts_in_content.y() - 4))
+    )
+    _settle(qapp)
+    _assert_inside(facts, page.results, "facts panel")
+    _assert_inside(facts, details.viewport(), "facts viewport")
+
+    _assert_label_shows_its_whole_line(status_label, expected_status, "status bar")
+    assert status.isVisible(), "the status bar is hidden"
+    # A label tall enough inside a bar that did not grow would still be cut by
+    # the bar itself: its whole rectangle must sit inside the bar's rectangle.
+    _assert_inside(status_label, status, "status bar")
+
+
+def test_the_wrapping_status_bar_still_honours_a_timeout(qapp):
+    """The label replaces the native slot, so its timer must clear it too."""
+    from PyQt6.QtTest import QTest
+
+    from v2m.gui.widgets import WrappingStatusBar
+
+    bar = WrappingStatusBar()
+    try:
+        bar.showMessage("a timed message", 10)
+        assert bar.currentMessage() == "a timed message"
+        assert bar.message_label.text() == "a timed message"
+        QTest.qWait(80)
+        assert bar.currentMessage() == ""
+        assert bar.message_label.text() == ""
+    finally:
+        bar.deleteLater()
+
+
 def test_results_details_table_remains_readable_at_compact_heights(win, qapp):
     """Opening diagnostics must leave a real viewport for their note rows.
 
@@ -474,7 +645,7 @@ def test_results_details_table_remains_readable_at_compact_heights(win, qapp):
         pitch=None,
     )
     win.result = result
-    win._show_result(result)
+    win.show_result(result)
     win.stack.setCurrentWidget(page)
 
     for width, height in ((900, 560), (1280, 780), (1920, 1000)):

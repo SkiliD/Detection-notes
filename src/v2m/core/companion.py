@@ -2,8 +2,11 @@
 
 `web/` runs the live half in the browser and cannot run pYIN (librosa and numba
 are desktop-only), so the page has no tempo, no meter, no key, no notation. This
-module is the OPT-IN bridge: `v2m serve` listens on loopback, and a page that
-the user has allowed posts a file to `/analyze` when the companion is running.
+module is the OPT-IN bridge: `v2m serve` listens on loopback and answers a client
+that posts a file to `/analyze`. The SHIPPED page has no client for it (2026-11-23):
+the routes are an integration surface for a script, or for a page someone writes
+against them deliberately, and a page client of our own would need its own design
+(what the page does with a desktop reading) before it can be promised.
 
 Why it looks the way it does (ADR 0042, and the browser study it records):
 
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
@@ -276,16 +280,28 @@ def _exported_reading(document) -> "AnalysisResult":
     track, a grid needs the tempo). `reading_diff.compare_readings` reads
     exactly these fields through `getattr`, so an absent one is "unavailable",
     never "clean".
+
+    The shared `reading_document` rule decides what a row is, so this route
+    and the take archive cannot disagree on a confidence-less or zero-length
+    note. The adapter keeps the route's own refusal (`BadCompare("exported")`)
+    and still refuses an EMPTY exported reading: the page exported no note to
+    compare, which is a request the route cannot answer.
     """
     from .pipeline import AnalysisResult
+    from .reading_document import InvalidReading, read_reading_document
 
     if not isinstance(document, dict):
         raise BadCompare("exported")
-    notes = _note_objects(document.get("notes"), lambda: BadCompare("exported"))
+    try:
+        reading = read_reading_document(document)
+    except InvalidReading:
+        raise BadCompare("exported") from None
+    if not reading.notes:
+        raise BadCompare("exported")
     return AnalysisResult(
         source="exported",
-        duration_s=max(note.end for note in notes),
-        notes=notes,
+        duration_s=reading.duration_s,
+        notes=list(reading.notes),
         tempo=None,
         key=None,
     )
@@ -403,8 +419,17 @@ class CompanionServer(ThreadingHTTPServer):
 class CompanionHandler(BaseHTTPRequestHandler):
     """`GET /health`, the three POST routes, and a preflight that answers honestly."""
 
-    server_version = f"v2m/{__version__}"
+    # The NAME only: `/health` already answers the version to whoever needs it,
+    # and a response header is a fingerprint a page never asked for.
+    server_version = "v2m"
     sys_version = ""  # no interpreter banner: the page has no use for it
+    # A client that announces a body and never sends it must not hold a thread
+    # forever: the socket times out instead of blocking inside `rfile.read`.
+    timeout = 30
+
+    def version_string(self) -> str:
+        """`Server: v2m` exactly — the base class joins name and version with a space."""
+        return self.server_version
     protocol_version = "HTTP/1.1"
     server: CompanionServer
 
@@ -421,10 +446,25 @@ class CompanionHandler(BaseHTTPRequestHandler):
             # answer granted to one origin for another.
             self.send_header("Vary", "Origin")
 
+    def _log_failure(self, route: str, error: BaseException) -> None:
+        """One line to stderr for a failure that is OURS, not the payload's.
+
+        `log_message` is silenced on purpose — a page polling `/health` must not
+        fill the console — so a 500 answered its code and left no trace at all.
+        The body stays a code (the page translates); this line is what a bug
+        report can quote.
+        """
+        print(
+            f"v2m serve: {route} failed: {type(error).__name__}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self._cors()
         self.end_headers()
@@ -438,23 +478,41 @@ class CompanionHandler(BaseHTTPRequestHandler):
         self._json(403, {"error": "origin"})
         return True
 
+    def _host_refused(self) -> bool:
+        """403 for a `Host` that is not loopback — DNS-rebinding defense in depth.
+
+        The Origin check stops a foreign PAGE, but a browser whose DNS was
+        rebound onto this port sends a foreign `Host` while claiming a
+        loopback origin; the Host header is checked on its own.
+        """
+        raw = (self.headers.get("Host") or "").strip().lower()
+        if raw.startswith("["):  # "[::1]:8765"
+            host = raw[1 : raw.index("]")] if "]" in raw else ""
+        else:
+            host = raw.split(":")[0]
+        if host in LOOPBACK_HOSTS:
+            return False
+        self._json(403, {"error": "host"})
+        return True
+
     # --- routes -----------------------------------------------------------
 
     def do_OPTIONS(self) -> None:
         # Only a preflighted origin reaches here; answering 204 keeps the
         # browser from guessing which methods exist.
-        if self._origin_refused():
+        if self._host_refused() or self._origin_refused():
             return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", "0")
         self._cors()
         self.end_headers()
 
     def do_GET(self) -> None:
-        if self._origin_refused():
+        if self._host_refused() or self._origin_refused():
             return
         if self.path.split("?")[0] == "/health":
             self._json(200, health())
@@ -465,7 +523,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": "path"})
 
     def do_POST(self) -> None:
-        if self._origin_refused():
+        if self._host_refused() or self._origin_refused():
             return
         path = self.path.split("?")[0]
         if path == "/health":
@@ -513,7 +571,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
         except BadRender as error:
             self._json(400, {"error": error.code})
             return
-        except Exception:  # noqa: BLE001 - one bad request must not kill the server
+        except Exception as error:  # noqa: BLE001 - one bad request must not kill the server
+            self._log_failure("/render", error)
             self._json(500, {"error": "internal"})
             return
         self._json(200, answer)
@@ -535,7 +594,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
         except BadCompare as error:
             self._json(400, {"error": error.code})
             return
-        except Exception:  # noqa: BLE001 - one bad request must not kill the server
+        except Exception as error:  # noqa: BLE001 - one bad request must not kill the server
+            self._log_failure("/compare", error)
             self._json(500, {"error": "internal"})
             return
         finally:
@@ -557,7 +617,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._json(400, {"error": "audio"})
             return
-        except Exception:  # noqa: BLE001 - one bad take must not kill the server
+        except Exception as error:  # noqa: BLE001 - one bad take must not kill the server
+            self._log_failure("/analyze", error)
             self._json(500, {"error": "internal"})
             return
         finally:

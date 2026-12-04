@@ -29,6 +29,12 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B"]
 
+# `i18n.py` is a DATA table: one translated sentence per line, no code. Wrapping
+# a sentence would separate the key from the text a translator edits, so its
+# long lines are the entries themselves; every other file holds 100 columns.
+[tool.ruff.lint.per-file-ignores]
+"src/v2m/core/i18n.py" = ["E501"]
+
 [tool.pyright]
 include = ["src"]
 pythonVersion = "3.12"

@@ -74,13 +74,22 @@ CATALOGUE = (
     Figure("noire pointée", "quarter", 1.5, "soupir pointée", dots=1, weight=1.06),
     Figure("croche pointée", "eighth", 0.75, "demi-soupir pointée", dots=1, weight=1.06),
     Figure("double-croche pointée", "16th", 0.375, "quart de soupir pointée", dots=1, weight=1.06),
-    Figure("noire double-pointée", "quarter", 1.75, "soupir double-pointée", dots=2, weight=10.0),
-    Figure("croche double-pointée", "eighth", 0.875, "demi-soupir double-pointée", dots=2, weight=10.0),
+    Figure(
+        "noire double-pointée", "quarter", 1.75, "soupir double-pointée",
+        dots=2, weight=10.0,
+    ),
+    Figure(
+        "croche double-pointée", "eighth", 0.875, "demi-soupir double-pointée",
+        dots=2, weight=10.0,
+    ),
     Figure("triolet de ronde", "whole", 4.0 * 2 / 3, "pause", tuplet=(3, 2), weight=1.10),
     Figure("triolet de blanche", "half", 2.0 * 2 / 3, "demi-pause", tuplet=(3, 2), weight=1.10),
     Figure("triolet de noire", "quarter", 1.0 * 2 / 3, "soupir", tuplet=(3, 2), weight=1.10),
     Figure("triolet de croche", "eighth", 0.5 * 2 / 3, "demi-soupir", tuplet=(3, 2), weight=1.10),
-    Figure("triolet de double-croche", "16th", 0.25 * 2 / 3, "quart de soupir", tuplet=(3, 2), weight=1.10),
+    Figure(
+        "triolet de double-croche", "16th", 0.25 * 2 / 3, "quart de soupir",
+        tuplet=(3, 2), weight=1.10,
+    ),
     Figure("trente-deuxième", "32nd", 0.125, "seizième de soupir", export_only=True),
 )
 

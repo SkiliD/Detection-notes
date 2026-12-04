@@ -1,15 +1,15 @@
 """Notation tests: pitch spelling, key signatures, durations, layout."""
 
-from v2m.core.liveseg import LiveNote
 from v2m.core.grid import BeatGrid, Meter
+from v2m.core.keys import KeyCandidate, KeyResult
+from v2m.core.liveseg import LiveNote
+from v2m.core.music import key_fifths, spell
 from v2m.core.notation import (
     accidental_needed,
-    key_fifths,
     key_signature,
     layout_staff,
     notated_duration,
     notated_rest_duration,
-    spell,
 )
 from v2m.core.notes import Note
 
@@ -86,6 +86,18 @@ def test_key_fifths_from_labels_and_modes():
     assert key_fifths("E minor") == 1
     assert key_fifths("D minor") == -1
     assert key_fifths("C minor") == -3
+    assert key_fifths("F minor") == -4
+    # a detector name no signature engraves: the enharmonic flat key it reads
+    assert key_fifths("D# major") == -3
+    assert key_fifths("G# major") == -4
+    assert key_fifths("A# major") == -2
+    assert key_fifths("Eb major") == -3
+
+
+def test_key_fifths_unwraps_a_detected_key():
+    """A KeyResult is what a caller HAS; reading it as C major was silent."""
+    assert key_fifths(KeyResult(KeyCandidate("C", "minor", 0.9), [])) == -3
+    assert key_fifths(KeyCandidate("F", "minor", 0.9)) == -4
 
 
 def test_key_signature_steps_follow_the_engraving_order():

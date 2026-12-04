@@ -37,13 +37,6 @@ from v2m.core import audio_io
 from v2m.core.replay import _fake_input_stream, replay_take
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PyQt6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 def _save_sung_wav(tmp_path: Path) -> Path:
     """A short take on disk, exactly what the GUI export would write."""
     import soundfile as sf
@@ -120,7 +113,7 @@ def test_the_worker_replays_and_archives_the_breakdown(qapp, tmp_path, monkeypat
     """Take replayed at rest: the `<stem>.live_vs_final.json` sidecar exists."""
     from types import SimpleNamespace
 
-    from v2m.gui.replay_worker import ReplayWorker
+    from v2m.gui.workers import ReplayWorker
 
     monkeypatch.setattr(audio_io, "sd", SimpleNamespace(InputStream=FakeMic))
     wav = _save_sung_wav(tmp_path)
@@ -149,7 +142,7 @@ def test_a_cancelled_worker_archives_nothing(qapp, tmp_path, monkeypatch):
     """`stop()` before execution: no sidecar, no done signal."""
     from types import SimpleNamespace
 
-    from v2m.gui.replay_worker import ReplayWorker
+    from v2m.gui.workers import ReplayWorker
 
     monkeypatch.setattr(audio_io, "sd", SimpleNamespace(InputStream=FakeMic))
     wav = _save_sung_wav(tmp_path)

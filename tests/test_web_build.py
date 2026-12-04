@@ -261,6 +261,8 @@ WEB_CONTROL_EDGES = (
     ("control-edge", "paper"),
     ("control-edge", "night"),
     ("plate", "paper"),
+    ("plate", "slider-track"),
+    ("paper", "plate"),
     ("copper", "paper"),
     ("copper", "night"),
 )
@@ -628,6 +630,37 @@ def test_the_playing_row_never_takes_the_page_away_from_the_roll():
     ), "the follow policy left the module that owns the view's decisions"
 
 
+def test_every_html_fallback_matches_the_french_catalog():
+    # The page ships French defaults in the markup so the first paint is never
+    # key names, then app.js replaces them from strings.json. Two owners drift:
+    # pin the defaults to the catalog, or a page can read one sentence before
+    # hydration and another after it.
+    strings = json.loads((WEB / "strings.json").read_text(encoding="utf-8"))
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    pairs = re.findall(r'data-i18n="([^"]+)"[^>]*>([^<]*)</', html)
+    assert pairs, "the page no longer carries translatable defaults"
+    for key, text in pairs:
+        assert key in strings["fr"], f"{key} has no French catalog entry"
+        assert text == strings["fr"][key], f"{key}: the HTML default drifted from strings.json"
+
+
+def test_the_browser_tab_follows_the_page_language():
+    # The tab is part of the page: a French title over an English sheet is the
+    # same kind of half-translated surface as an untranslated button, and the
+    # static fallback must still name the French page before JS runs.
+    strings = json.loads((WEB / "strings.json").read_text(encoding="utf-8"))
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    app = (WEB / "app.js").read_text(encoding="utf-8")
+    for language in ("fr", "en"):
+        assert strings[language]["page_title"].startswith(strings[language]["title"])
+    assert f"<title>{strings['fr']['page_title']}</title>" in html
+    language_body = app[app.index("function applyLanguage()") :]
+    language_body = language_body[: language_body.index("\n}\n")]
+    assert 'document.title = t("page_title");' in language_body, (
+        "the language switch leaves the browser tab in the old language"
+    )
+
+
 def test_the_tutorial_opens_the_demo_from_its_first_step():
     # Step one says "sing" — which a newcomer cannot do before hearing anything,
     # and the demo button lives a whole section below. So the step carries its
@@ -657,7 +690,9 @@ def test_the_tutorial_opens_the_demo_from_its_first_step():
     handler = handler[: handler.index("\n}\n")]
     assert "details.guide\").open = false" in handler, "the sheet stays open over the example"
     assert "toggleDemo()" in handler, "the entrance does not start the same demo"
-    assert "if (looping) return" in handler, "a second click would stop a take that is sounding"
+    assert "if (take.looping) return" in handler, (
+        "a second click would stop a take that is sounding"
+    )
 
     strings = json.loads((WEB / "strings.json").read_text(encoding="utf-8"))
     for language in ("fr", "en"):
@@ -851,10 +886,10 @@ def test_the_page_opens_on_a_complete_tutorial():
     for language in ("fr", "en"):
         for key in ("guide_title", "guide_note", *(f"guide_{i}" for i in range(1, 6))):
             assert strings[language].get(key), f"{language}: {key} is missing or empty"
-    # A tutorial nobody can find is a tutorial nobody reads: the summary names
-    # the steps, so a reader knows what opening it costs.
-    assert "cinq" in strings["fr"]["guide_title"]
-    assert "five" in strings["en"]["guide_title"]
+    # The summary names the block, not a numbered promise: a reader knows
+    # what opening it costs without counting steps first.
+    assert strings["fr"]["guide_title"] == "Prise en main"
+    assert strings["en"]["guide_title"] == "Getting started"
 
 
 def test_the_notes_scroll_region_is_reachable_by_keyboard():
@@ -881,7 +916,12 @@ def test_every_web_control_offers_a_24_px_target():
     assert re.search(r"height:\s*24px", slider), "the balance slider is not a 24 px target"
     assert "background: transparent" in slider, "the track must move inside the target, not fill it"
     for track in ('::-webkit-slider-runnable-track', '::-moz-range-track'):
-        assert re.search(r"height:\s*6px", _web_rule(f'.balance-row input[type="range"]{track}'))
+        track_rule = _web_rule(f'.balance-row input[type="range"]{track}')
+        assert re.search(r"height:\s*6px", track_rule)
+        assert "var(--slider-track)" in track_rule, "the flat track lost its fill"
+        assert "inset 0 0 0 1px var(--control-edge)" in track_rule, (
+            "the flat track fades into the page: its extent needs the control-edge line"
+        )
     reset = _web_rule(".balance-reset")
     assert re.search(r"min-height:\s*24px", reset), "the reset link is not a 24 px target"
 
@@ -1215,7 +1255,7 @@ def test_the_demo_test_reads_the_chain_at_the_pages_own_gate():
     # VALUE is pinned against audio_io.GATE_RMS by the one-source test, and what
     # is checked here is the import itself.
     imports = {
-        "app.js": 'import { GATE_RMS } from "./constants.js";',
+        "take.js": 'import { GATE_RMS } from "./constants.js";',
         "test/segmenter.test.mjs": 'import { GATE_RMS } from "../constants.js";',
     }
     for name, line in imports.items():
@@ -1245,7 +1285,7 @@ def test_the_language_and_the_listen_mode_are_remembered_between_visits():
     assert "remember(MODE_KEY, mode)" in app
     # Both resume gestures (Space and a click in the roll) must ask the SAME
     # decision, or the remembered mode would resume on one and not the other.
-    assert app.count("resumeMode({ stored: lastMode, hasVoice:") == 2
+    assert app.count("resumeMode({ stored: take.mode, hasVoice:") == 2
 
 
 def test_the_balance_has_a_one_gesture_reset():
