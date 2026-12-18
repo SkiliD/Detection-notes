@@ -19,29 +19,31 @@
 // is its own test, skipped with the measured reason where no device exists.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { audioCounts, markAudio, stopWatchingAudio, watchAudio } from "./audio.mjs";
-import { audioState, chooseFile, startBrowser, sleep } from "./browser.mjs";
+import { audioState, chooseFile, startBrowser, sleep, workDir } from "./browser.mjs";
 import { hold, press } from "./keys.mjs";
 
 const WEB = fileURLToPath(new URL("..", import.meta.url));
 const TAKE = fileURLToPath(new URL("../../tests/data/parity.wav", import.meta.url));
+const PARITY_ROWS = 6;
 const STRINGS = JSON.parse(await readFile(join(WEB, "strings.json"), "utf8")).fr;
 
 /**
  * The controls Tab reaches before any take: the disabled ones are SKIPPED.
  *
- * The tutorial's summary is a stop of its own; its buttons are behind the
- * closed sheet and can never take focus while it is closed. The notes table is
- * hidden until it holds rows, so the chain ends at the demo. What a browser
- * does AFTER the last control (a stop on the document, or straight back to the
- * first control) is its own business, so this chain stops there.
+ * The masthead now carries three words — the theme, the language and Help —
+ * and the tutorial waits below the notes and behind Help. CLOSED, the sheet is
+ * `display: none`, so neither its title nor its buttons can take focus: Help is
+ * the only entrance, and the chain ends on the demo. The notes table is hidden
+ * until it holds rows. What a browser does AFTER the last control (a stop on
+ * the document, or straight back to the first control) is its own business, so
+ * this chain stops there.
  */
-const FOCUS_EMPTY = ["theme", "lang", "summary", "record", "file", "demo"];
+const FOCUS_EMPTY = ["theme", "lang", "help", "record", "file", "demo", "companion"];
 
 /**
  * The same walk once a take exists, from the file input onwards.
@@ -50,11 +52,13 @@ const FOCUS_EMPTY = ["theme", "lang", "summary", "record", "file", "demo"];
  * is the page's seek surface, and a control promised by a hint must be
  * reachable without a mouse. Then the listening and export row joins the
  * chain, in the order a reader needs it: hear the take, hear voice and piano,
- * export MIDI, export the archive, balance, reset — the table last, because it
- * is a reading surface, not an action.
+ * export MIDI, export the archive, balance, reset — the table next, because it
+ * is a reading surface, not an action. The tutorial is not a stop until Help
+ * opens it.
  */
 const FOCUS_TAKE = [
   "demo",
+  "companion",
   "roll",
   "listen",
   "voice",
@@ -174,7 +178,7 @@ async function activateAndDownload(driver, id, key, folder, extension) {
   return { name: names[0], bytes: await readFile(join(folder, names[0])) };
 }
 
-const work = await mkdtemp(join(tmpdir(), "v2m-keyboard-"));
+const work = await workDir("v2m-keyboard-");
 let driver = null;
 
 async function page() {
@@ -233,16 +237,20 @@ test("the file, the take and the exports are reachable by Tab, Enter and Space",
   });
 
   let rows = 0;
-  for (let waited = 0; waited < 20000 && rows !== 5; waited += 200) {
+  for (let waited = 0; waited < 20000 && rows !== PARITY_ROWS; waited += 200) {
     rows = await page_.evaluate("document.querySelectorAll('#rows tr').length");
-    if (rows !== 5) await sleep(200);
+    if (rows !== PARITY_ROWS) await sleep(200);
   }
-  assert.equal(rows, 5, `the chosen file produced ${rows} rows, not 5`);
+  assert.equal(rows, PARITY_ROWS, `the chosen file produced ${rows} rows, not ${PARITY_ROWS}`);
   assert.equal(await status(page_), STRINGS.ready, "the page never said the file was read");
   const names = await page_.evaluate(
     "Array.from(document.querySelectorAll('#rows tr td:nth-child(4)')).map((cell) => cell.textContent.trim())",
   );
-  assert.deepEqual(names, ["C4", "E4", "E4", "D4", "G4"], "the keyboard-chosen take is not the phrase");
+  assert.deepEqual(
+    names,
+    ["C4", "E4", "E4", "D4", "G4", "C2"],
+    "the keyboard-chosen take is not the phrase",
+  );
 
   // 3. The chain a take opens, from the file input on.
   await page_.evaluate("document.querySelector('#file').focus()");
@@ -283,12 +291,12 @@ test("the file, the take and the exports are reachable by Tab, Enter and Space",
 
 test("Space starts the take once, and never while a control owns the key", async (t) => {
   const page_ = await page();
-  if ((await page_.evaluate("document.querySelectorAll('#rows tr').length")) !== 5) {
+  if ((await page_.evaluate("document.querySelectorAll('#rows tr').length")) !== PARITY_ROWS) {
     // This test does not depend on the walk above; it needs a take, and the
     // demo takes no key of its own.
     await chooseFile(page_, TAKE, async () => {
       const rows = await page_.evaluate("document.querySelectorAll('#rows tr').length");
-      return rows === 5;
+      return rows === PARITY_ROWS;
     });
   }
 
@@ -321,9 +329,9 @@ test("Space starts the take once, and never while a control owns the key", async
   assert.match(await page_.evaluate("document.querySelector('#listen').textContent"), /arrêter/i);
   await press(page_, "Space");
   assert.equal(
-    await waitForStatus(page_, STRINGS.stopped, 3000),
-    STRINGS.stopped,
-    "the second Space did not stop the take",
+    await waitForStatus(page_, STRINGS.listened, 3000),
+    STRINGS.listened,
+    "the second Space did not end the listen",
   );
   assert.equal((await clock(page_)).shown, false, "the clock stayed after the take stopped");
 
@@ -338,18 +346,18 @@ test("Space starts the take once, and never while a control owns the key", async
   );
   await press(page_, "Space");
   assert.equal(
-    await waitForStatus(page_, STRINGS.stopped, 3000),
-    STRINGS.stopped,
-    "Space with nothing focused did not stop the take",
+    await waitForStatus(page_, STRINGS.listened, 3000),
+    STRINGS.listened,
+    "Space with nothing focused did not end the listen",
   );
 });
 
 test("the roll is a Tab stop whose arrows seek, and says the second", async (t) => {
   const page_ = await page();
-  if ((await page_.evaluate("document.querySelectorAll('#rows tr').length")) !== 5) {
+  if ((await page_.evaluate("document.querySelectorAll('#rows tr').length")) !== PARITY_ROWS) {
     await chooseFile(page_, TAKE, async () => {
       const rows = await page_.evaluate("document.querySelectorAll('#rows tr').length");
-      return rows === 5;
+      return rows === PARITY_ROWS;
     });
   }
   if ((await audioState(page_)) !== "running") {
@@ -359,12 +367,14 @@ test("the roll is a Tab stop whose arrows seek, and says the second", async (t) 
     return;
   }
 
-  // The roll follows the transport's last button — a hint that promises a
-  // gesture must leave that gesture on the keyboard's path.
-  await page_.evaluate("document.querySelector('#demo').focus()");
+  // The roll follows the transport's last control — the opt-in companion
+  // checkbox — a hint that promises a gesture must leave that gesture on the
+  // keyboard's path.
+  await page_.evaluate("document.querySelector('#companion').focus()");
+  assert.equal(await focused(page_), "companion");
   await press(page_, "Tab");
   await sleep(80);
-  assert.equal(await focused(page_), "roll", "Tab from Démonstration did not land on the roll");
+  assert.equal(await focused(page_), "roll", "Tab from the companion checkbox did not land on the roll");
 
   const idle = await seekSurface(page_);
   assert.equal(idle.role, "slider", "the roll is not announced as a seek slider");
@@ -462,4 +472,94 @@ test("the roll is a Tab stop whose arrows seek, and says the second", async (t) 
 
   const said = page_.notes().filter((note) => /^(thrown|error)/.test(note));
   assert.deepEqual(said, [], `the page reported errors: ${said.join(" | ")}`);
+});
+
+test("Help is the only entrance, and the open sheet closes on its title and its foot", async () => {
+  // Closed, the sheet is `display: none`: no "Prise en main" line at the foot
+  // and no summary in the Tab chain. Opened from Help, the title sits with the
+  // steps and the foot carries the same close, so both leave the reader at the
+  // bottom of the page.
+  const page_ = await page();
+  if ((await page_.evaluate("document.querySelectorAll('#rows tr').length")) !== PARITY_ROWS) {
+    await chooseFile(page_, TAKE, async () => {
+      const rows = await page_.evaluate("document.querySelectorAll('#rows tr').length");
+      return rows === PARITY_ROWS;
+    });
+  }
+  const closed = await page_.evaluate(`(() => {
+    const sheet = document.querySelector("#guide");
+    return {
+      box: sheet.querySelector("summary").getBoundingClientRect().height,
+      display: getComputedStyle(sheet).display,
+      open: sheet.open,
+    };
+  })()`);
+  assert.equal(closed.open, false, "the tutorial starts open");
+  assert.equal(closed.display, "none", "the closed tutorial still shows a line at the foot");
+  assert.equal(closed.box, 0, "the closed tutorial's title still has a box");
+
+  await page_.evaluate("document.querySelector('#help').focus()");
+  await press(page_, "Enter");
+  await sleep(250);
+  const opened = await page_.evaluate(`(() => ({
+    display: getComputedStyle(document.querySelector("#guide")).display,
+    focus: document.activeElement.tagName.toLowerCase(),
+    open: document.querySelector("#guide").open,
+    scroll: window.scrollY,
+  }))()`);
+  assert.equal(opened.open, true, "Enter on Help did not open the sheet");
+  assert.notEqual(opened.display, "none", "the open sheet is still hidden");
+  assert.equal(opened.focus, "summary", "the keyboard did not land on the sheet's title");
+  assert.ok(opened.scroll > 0, "opening the sheet did not scroll to it");
+
+  const title = await page_.evaluate(`(() => {
+    const summary = document.querySelector("#guide > summary");
+    const style = getComputedStyle(summary);
+    return {
+      height: summary.getBoundingClientRect().height,
+      outline: style.outlineStyle,
+      width: style.outlineWidth,
+    };
+  })()`);
+  assert.ok(title.height >= 24, `the title's target is ${title.height} px`);
+  assert.equal(title.outline, "solid", "the focused title draws no ring");
+  assert.equal(title.width, "2px", "the title's ring is not 2 px");
+
+  // Space is the key a focused title invites, and the browser already toggles
+  // the details with it: the page's playback shortcut must leave it alone.
+  const beforeSpace = await status(page_);
+  await press(page_, "Space");
+  await sleep(250);
+  const closedAgain = await page_.evaluate(`(() => ({
+    display: getComputedStyle(document.querySelector("#guide")).display,
+    focus: document.activeElement.id || document.activeElement.tagName.toLowerCase(),
+    open: document.querySelector("#guide").open,
+    scroll: window.scrollY,
+  }))()`);
+  assert.equal(closedAgain.open, false, "Space on the title did not close the sheet");
+  assert.equal(closedAgain.display, "none", "the closed sheet still shows its line");
+  assert.equal(
+    closedAgain.focus,
+    "notes-table",
+    "the title's close dropped the keyboard, or sent it back to the page top",
+  );
+  assert.ok(closedAgain.scroll > 0, "closing the sheet scrolled back to the top");
+  assert.equal(await status(page_), beforeSpace, "Space on the title moved the take");
+
+  // A reader on the last step closes from the sheet's own foot.
+  await page_.evaluate("document.querySelector('#help').focus()");
+  await press(page_, "Enter");
+  await sleep(250);
+  await page_.evaluate("document.querySelector('#guide-close').focus()");
+  assert.equal(await focused(page_), "guide-close", "the foot close is not a Tab stop");
+  await press(page_, "Enter");
+  await sleep(250);
+  const footClosed = await page_.evaluate(`(() => ({
+    display: getComputedStyle(document.querySelector("#guide")).display,
+    focus: document.activeElement.id || document.activeElement.tagName.toLowerCase(),
+    open: document.querySelector("#guide").open,
+  }))()`);
+  assert.equal(footClosed.open, false, "the foot close left the sheet open");
+  assert.equal(footClosed.display, "none", "the foot's close skipped the hiding");
+  assert.equal(footClosed.focus, "notes-table", "the foot close dropped the keyboard");
 });

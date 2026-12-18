@@ -330,8 +330,10 @@ def build_score_xml(
     # `n_slots` steps — the same unit `measure_seconds` is built from.
     slots_per_measure = meter.n_slots
 
-    max_end = max((n.end for n in notes), default=0.0)
-    total_measures = max(1, int(max_end / measure_s + 0.999))
+    # the count is the grid's own ceiling rule; a second spelling of the
+    # rounding can tip to the next integer where the exact one is a whole
+    # measure, and the report publishes the other count
+    total_measures = max(1, grid.measures(notes))
 
     fifths = key_fifths(key) if key else 0
     key_label = key.best.label if key else None

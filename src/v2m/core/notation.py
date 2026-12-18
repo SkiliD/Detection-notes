@@ -46,6 +46,8 @@ class StaffNote:
 # 16th ("quart de soupir") falls back to an eighth shape: a 70+ ms gap is
 # rarely a clean 16th anyway, and the engraving stays readable.
 REST_SHAPES = ("pause", "demi-pause", "soupir", "demi-soupir")
+REST_JOIN_TOL_S = 0.02  # a rest ending this close before a note joins that note
+MIN_DRAWABLE_SEAM_BEATS = 0.25  # a silence needs this much grid space to be drawn
 
 
 @dataclass(frozen=True)
@@ -157,8 +159,6 @@ def layout_staff(
     instead of glued to the previous note.
     """
     fifths = key_fifths(key)
-    beats_per_measure = grid.measure_beats
-    slot_quarters = grid.slot_beats
     rest_list = sorted(rests, key=lambda r: r.start) if rests else []
 
     out: list[StaffNote] = []
@@ -170,45 +170,31 @@ def layout_staff(
         if positions is not None and i < len(positions):
             on_grid = True
             measure_no, beat_no = positions[i]
-            onset = (measure_no - 1) * beats_per_measure + (beat_no - 1) * slot_quarters
+            onset = (measure_no - 1) * grid.measure_beats + (beat_no - 1) * grid.slot_beats
         else:
             on_grid = False
             onset = cursor
-        while ri < len(rest_list) and rest_list[ri].end <= note.start + 0.02:
+        while ri < len(rest_list) and rest_list[ri].end <= note.start + REST_JOIN_TOL_S:
             r = rest_list[ri]
             ri += 1
             w_rest = notated_rest_duration(r, grid)
             if on_grid:
-                if onset - cursor >= 0.25:  # a drawable seam exists
-                    silences.append(
-                        _place_rest(r, w_rest, cursor, beats_per_measure, slot_quarters)
-                    )
+                if onset - cursor >= MIN_DRAWABLE_SEAM_BEATS:  # a drawable seam exists
+                    silences.append(_place_rest(r, w_rest, cursor, grid))
             else:
-                silences.append(
-                    _place_rest(r, w_rest, cursor, beats_per_measure, slot_quarters)
-                )
+                silences.append(_place_rest(r, w_rest, cursor, grid))
                 cursor += w_rest.beats
                 onset = cursor
         cursor = onset + written.beats
-        out.append(
-            _place(note, written, onset, beats_per_measure, slot_quarters, fifths)
-        )
+        out.append(_place(note, written, onset, grid, fifths))
 
     if preview is not None:
         written = notated_duration(preview, grid)
         out.append(
-            _place(
-                preview,
-                written,
-                cursor,
-                beats_per_measure,
-                slot_quarters,
-                fifths,
-                preview=True,
-            )
+            _place(preview, written, cursor, grid, fifths, preview=True)
         )
 
-    measures = max(1, int(out[-1].onset // beats_per_measure) + 1) if out else 0
+    measures = max(1, grid.place_beats(out[-1].onset)[0]) if out else 0
     key_tonic = None
     key_mode = None
     if isinstance(key, str):
@@ -223,8 +209,8 @@ def layout_staff(
         notes=out,
         rests=silences,
         measures=measures,
-        beats_per_measure=beats_per_measure,
-        slot_quarters=slot_quarters,
+        beats_per_measure=grid.measure_beats,
+        slot_quarters=grid.slot_beats,
         fifths=fifths,
         meter_label=grid.meter.label,
         key_tonic=key_tonic,
@@ -232,9 +218,8 @@ def layout_staff(
     )
 
 
-def _place_rest(rest, written, onset, beats_per_measure, slot_quarters) -> StaffRest:
-    measure = int(onset // beats_per_measure) + 1
-    beat = (onset - (measure - 1) * beats_per_measure) / slot_quarters + 1.0
+def _place_rest(rest, written, onset, grid: BeatGrid) -> StaffRest:
+    measure, beat = grid.place_beats(onset)
     shape = getattr(rest, "figure", None)
     return StaffRest(
         onset=onset,
@@ -246,10 +231,9 @@ def _place_rest(rest, written, onset, beats_per_measure, slot_quarters) -> Staff
     )
 
 
-def _place(note, written, onset, beats_per_measure, slot_quarters, fifths, preview=False):
+def _place(note, written, onset, grid: BeatGrid, fifths, preview=False):
     pitch = spell(int(note.midi), fifths)
-    measure = int(onset // beats_per_measure) + 1
-    beat = (onset - (measure - 1) * beats_per_measure) / slot_quarters + 1.0
+    measure, beat = grid.place_beats(onset)
     return StaffNote(
         step=pitch.step,
         alter=pitch.alter,

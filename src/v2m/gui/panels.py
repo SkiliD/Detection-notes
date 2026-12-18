@@ -11,6 +11,7 @@ from ..core.chords import chord_is_close, chord_runner_up
 from ..core.continuity import coherence_report
 from ..core.figures import figures_summary
 from ..core.i18n import (
+    agreed_count,
     chord_fact_text,
     format_number,
     key_fact_text,
@@ -20,6 +21,7 @@ from ..core.i18n import (
     tr_figure,
     tr_key_label,
 )
+from ..core.intonation import reported_tuning_offset_st
 from ..core.intonation import summarize as summarize_intonation
 from . import widgets
 from .qt_stubs import plot_item
@@ -41,7 +43,11 @@ class WaveformView(pg.PlotWidget):
     MAX_POINTS = 50_000  # plenty at screen resolution
 
     def __init__(self, parent=None):
-        super().__init__(parent, axisItems={"bottom": SecondAxis(orientation="bottom")})
+        super().__init__(
+            parent,
+            axisItems={"bottom": SecondAxis(orientation="bottom")},
+            enableMenu=False,
+        )
         self.setBackground(widgets.BG_APP)
         ink_plot(self)
         plot_item(self).hideAxis("left")
@@ -109,14 +115,16 @@ class ResultsPanel(pg.LayoutWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._title = pg.QtWidgets.QLabel("")
-        self._title.setStyleSheet(f"font-size: 14pt; color: {widgets.TEXT}; padding-bottom: 6px;")
+        self._title.setStyleSheet(
+            f"font-size: {widgets.TYPE_SECTION:g}pt; color: {widgets.TEXT}; "
+            "padding-bottom: 6px;"
+        )
         self.addWidget(self._title, row=0, col=0, colspan=2)
         # empty state: a centered invitation shown before any analysis
         self._waiting = pg.QtWidgets.QLabel("")
         self._waiting.setAlignment(pg.QtCore.Qt.AlignmentFlag.AlignCenter)
         self._waiting.setStyleSheet(
-            f"color: {widgets.TEXT_DIM}; font-size: 10pt; font-style: italic;"
-            f"background: {widgets.BG_SUNKEN}; border: none; border-radius: 2px; padding: 12px;"
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_BODY:g}pt;"
         )
         self._waiting.setVisible(False)
         self.addWidget(self._waiting, row=len(self.SLOT_KEYS) + 3, col=0, colspan=2)
@@ -146,9 +154,7 @@ class ResultsPanel(pg.LayoutWidget):
         self._lbl_explain = pg.QtWidgets.QLabel("")
         self._lbl_explain.setWordWrap(True)
         self._lbl_explain.setStyleSheet(
-            f"color: {widgets.TEXT_DIM}; font-size: 8pt; font-style: italic;"
-            f"background: {widgets.BG_SUNKEN}; border: none;"
-            "border-radius: 2px; padding: 8px;"
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
         )
         self._lbl_explain.setVisible(False)
         self.addWidget(self._lbl_explain, row=r + 2, col=0, colspan=2)
@@ -163,9 +169,7 @@ class ResultsPanel(pg.LayoutWidget):
             pg.QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self._lbl_diff.setStyleSheet(
-            f"color: {widgets.TEXT_DIM}; font-size: 8pt;"
-            f"background: {widgets.BG_SUNKEN}; border: none;"
-            "border-radius: 2px; padding: 8px;"
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
         )
         self._lbl_diff.setVisible(False)
         self.addWidget(self._lbl_diff, row=r + 3, col=0, colspan=2)
@@ -271,8 +275,7 @@ class ResultsPanel(pg.LayoutWidget):
         )
         alts = (
             ", ".join(
-                f"{tr_key_label(a.label)} {format_number(a.score, 2)}"
-                for a in res.key.alternatives
+                f"{tr_key_label(a.label)} {format_number(a.score, 2)}" for a in res.key.alternatives
             )
             if res.key and res.key.alternatives
             else "—"
@@ -295,21 +298,24 @@ class ResultsPanel(pg.LayoutWidget):
             self._values["key chord"].setText("—")
 
         self._values["key notes count"].setText(str(len(res.notes)))
-        # The GLOBAL tuning offset (cents) the analysis absorbed, with a
+        # The GLOBAL tuning offset (cents) the analysis measured, with a
         # one-line intonation advice for the singer. |offset| <= 10 c is
         # dead-on (a professional reads ±5-10); 10-25 c is a mild pull to
         # correct at the next take; beyond 25 c the take sits noticeably
-        # off — and beyond the ±35 st*100 cap it was treated as a
-        # transposition, not intonation, so nothing was absorbed.
+        # off. At the semitone cut (or beyond the ±0.35 st / 35 cent bound)
+        # the offset is ambiguous: it is reported, never absorbed, so the line
+        # says so instead of giving a misleading direction.
         cents = getattr(res, "tuning_offset_cents", None)
         if cents is None:
-            cents = round(100.0 * getattr(res, "tuning_offset_st", 0.0), 1)
+            cents = round(100.0 * reported_tuning_offset_st(res), 1)
         if cents is None:
             self._values["key tuning offset"].setText("—")
         else:
             c = float(cents)
+            ambiguous = bool(getattr(res, "tuning_offset_ambiguous", False))
+            advice = tr("ui tuning ambiguous") if ambiguous else tuning_advice(c)
             self._values["key tuning offset"].setText(
-                f"{format_number(c, 1, sign=True)} c — {tuning_advice(c)}"
+                f"{format_number(c, 1, sign=True)} c — {advice}"
             )
         # The take's per-note intonation report: the SAME `intonation.
         # summarize` the JSON block carries, through the SAME rendering the
@@ -339,11 +345,20 @@ class ResultsPanel(pg.LayoutWidget):
             n_suspects = len(block["suspects"])
             if n_suspects:
                 self._values["key coherence"].setText(
-                    tr("ui coherence suspects").format(n=n_suspects, checked=checked)
+                    tr("ui coherence suspects").format(
+                        suspects=agreed_count(n_suspects, "unit suspect one", "unit suspect many"),
+                        checked=agreed_count(
+                            checked, "unit audited note one", "unit audited note many"
+                        ),
+                    )
                 )
             else:
                 self._values["key coherence"].setText(
-                    tr("ui coherence clean").format(checked=checked)
+                    tr("ui coherence clean").format(
+                        checked=agreed_count(
+                            checked, "unit audited note one", "unit audited note many"
+                        )
+                    )
                 )
 
         # Per-note table (note names follow the UI language)

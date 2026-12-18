@@ -156,30 +156,35 @@ class PianoView(pg.QtWidgets.QWidget):
         self.update()
 
     def paintEvent(self, ev) -> None:  # noqa: N802 (Qt naming)
-        from PyQt6.QtGui import QColor, QPainter, QPen
+        from PyQt6.QtGui import QColor, QFontMetricsF, QPainter, QPen
 
         p = QPainter(self)
         w, h = self.width(), self.height()
         n_white = len(self._whites)
         ww = w / n_white
-        # label a white key with its own name whenever it is wide enough
-        show_names = ww >= 16.0
+        # label a white key with its own name whenever the caption name FITS:
+        # the labels take the caption step, so the widest one sets the floor
+        f = p.font()
+        f.setPointSizeF(widgets.TYPE_CAPTION)
+        show_names = ww >= QFontMetricsF(f).horizontalAdvance("Sol4") + 4.0
         # white keys
         for i in range(n_white):
             midi = self._white_midi(i)
             x = i * ww
             key_on = midi in self._active
-            p.fillRect(
-                int(x),
-                0,
-                int(ww) - 1,
-                h,
+            face = (
                 QColor(*self._active_colors[midi])
                 if midi in self._active_colors
                 else QColor(widgets.ACCENT)
                 if key_on
-                else QColor(widgets.KEY_WHITE),
+                else QColor(widgets.KEY_WHITE)
             )
+            p.fillRect(int(x), 0, int(ww) - 1, h, face)
+            if key_on:
+                # A lit key is drawn INSET, not just recoloured: a darker band
+                # under its top edge reads as the key held down, the way the
+                # roll's sounding bars carry a shadowed outline.
+                p.fillRect(int(x) + 1, 1, max(1, int(ww) - 3), 3, face.darker(175))
             p.setPen(
                 QPen(
                     QColor(widgets.ACCENT)
@@ -196,17 +201,17 @@ class PianoView(pg.QtWidgets.QWidget):
             if self._has_black_after(midi):
                 x = (i + 1) * ww - bw / 2
                 key_on = midi + 1 in self._active
-                p.fillRect(
-                    int(x),
-                    0,
-                    int(bw),
-                    int(bh),
+                face = (
                     QColor(*self._active_colors[midi + 1])
                     if midi + 1 in self._active_colors
                     else QColor(widgets.ACCENT_SOFT)
                     if key_on
-                    else QColor(widgets.KEY_BLACK),
+                    else QColor(widgets.KEY_BLACK)
                 )
+                p.fillRect(int(x), 0, int(bw), int(bh), face)
+                if key_on:
+                    # The same inset as the white keys, one pixel shallower.
+                    p.fillRect(int(x) + 1, 1, max(1, int(bw) - 2), 2, face.darker(160))
                 # an outline keeps the ebony keys an OBJECT on the dark
                 # theme, where their fill is all but the page's own color
                 p.setPen(
@@ -220,8 +225,6 @@ class PianoView(pg.QtWidgets.QWidget):
                 p.drawRect(int(x), 0, int(bw), int(bh))
         # note names on the white keys (all of them when they fit, else the Cs)
         p.setPen(QColor(widgets.KEY_LABEL))
-        f = p.font()
-        f.setPointSize(7)
         p.setFont(f)
         for i in range(n_white):
             midi = self._white_midi(i)

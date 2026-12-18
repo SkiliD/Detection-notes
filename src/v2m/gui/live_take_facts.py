@@ -26,6 +26,7 @@ from ..core.music import hz_to_midi
 
 if TYPE_CHECKING:
     from ..core.pipeline import AnalysisResult
+    from .live_outcome import LiveOutcome
 
 
 @dataclass(frozen=True)
@@ -149,7 +150,8 @@ class LiveRenderState:
     prior take can survive — including the take's first completed reading,
     kept unchanged for export. The tests fake a mid-take state by building
     THIS object instead of driving the whole window; `win.live` IS this
-    object, so a field rename is one edit, not nine aliases.
+    object, so a field rename is one edit, not nine aliases. A finished
+    reading enters through `publish_reading`, one step for its four facts.
     """
 
     def __init__(self) -> None:
@@ -172,6 +174,21 @@ class LiveRenderState:
         # hands over to the silence watch. One swap per take re-arms both.
         self.low_watch = LowLevelWatch()  # before the take: ui live low mic
         self.silence_watch = SilenceWatch()  # during the take: ui live silence
+
+    def publish_reading(self, outcome: LiveOutcome) -> None:
+        """Install a finished reading's four facts as ONE step.
+
+        The facts belong together: a reader that saw the new signal beside
+        the previous take's baseline would export the wrong audio. The audio
+        is copied, so a later buffer reuse cannot move what the singer first
+        sang; `outcome.detached` already is a copy of the reading.
+        """
+        self.signal = outcome.signal
+        self.automatic_signal = (
+            outcome.signal.copy() if outcome.signal is not None else None
+        )
+        self.automatic_result = outcome.detached
+        self.accuracy_target = "results"
 
     def push_pitch(self, t: float, hz: float, span_s: float) -> bool:
         """Append one pitch frame in MIDI, then trim the scrolling window.

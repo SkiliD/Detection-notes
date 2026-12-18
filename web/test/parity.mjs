@@ -63,6 +63,8 @@ export function assertParity(document, golden) {
     end: note.end_s,
     midi: note.midi,
     name: note.name,
+    articulated: Boolean(note.articulated),
+    strength: Number(note.strength ?? 0),
   }));
 
   assert.equal(
@@ -89,7 +91,25 @@ export function assertParity(document, golden) {
         `${document.sample_rate_hz} Hz: page ${note.start.toFixed(3)}–${note.end.toFixed(3)} s, ` +
         `desktop ${target.start.toFixed(3)}–${target.end.toFixed(3)} s`,
     );
+    assert.equal(
+      note.articulated,
+      target.articulated,
+      `note ${index + 1} (${note.name}) is ${note.articulated ? "" : "not "}articulated ` +
+        `on the page, and ${target.articulated ? "" : "not "}articulated on the desktop`,
+    );
+    assert.ok(
+      Math.abs(note.strength - target.strength) <= 0.02,
+      `note ${index + 1} (${note.name}) strength ${note.strength.toFixed(3)} vs ` +
+        `${target.strength.toFixed(3)} on the desktop`,
+    );
   });
+  // The phrase ends on a C2, the one note the live low-pitch re-read exists
+  // for. Losing it would leave the adaptive branch unexercised in every
+  // browser while the C4-C5 notes above still matched.
+  assert.ok(
+    expected.some((note) => note.midi === 36 && note.end - note.start > 0.3),
+    `the desktop reading lost its low C2 at ${document.sample_rate_hz} Hz: the adaptive branch is no longer exercised`,
+  );
   // The reading must cover the file, not a prefix of it: a chain that stopped
   // early would still pass every bound above on the notes it did read.
   assert.ok(

@@ -1134,12 +1134,15 @@ WIDGET_OWNERS = {
     "gui/panels.py": "shared widget library (waveform, results panel, error banner)",
     "gui/meters.py": "shared widget library (accuracy, tuning, level, live readout)",
     "gui/staff.py": "shared staff view (vector, no music font)",
+    "gui/take_preview.py": "home preview painting (curve and mini roll)",
+    "gui/home_views.py": "home arrangements and views (masthead, rows, week, footer)",
     # the Page modules: widgets + behavior in one place
     "gui/results_page.py": "results Page module",
     "gui/live_page.py": "live Page module",
     "gui/finder_page.py": "finder Page module",
     # page modules own their screen widgets and behavior
     "gui/home_page.py": "home Page module",
+    "gui/settings_dialog.py": "home page's settings and diagnostics dialog",
     "gui/calibration_card.py": "home page's calibration card (in-page guided flow)",
     # the composition window: the stack, the central widget, the banner
     "gui/main_window.py": "window composition (stack, central, banner)",

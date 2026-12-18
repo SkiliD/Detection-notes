@@ -27,6 +27,7 @@
      "low": null,
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.0,
     "in_tune_share": 0.0,
     "mean_cents": 30.0,
@@ -75,6 +76,7 @@
      "low": null,
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.0,
     "in_tune_share": 1.0,
     "mean_cents": 7.0,
@@ -137,6 +139,7 @@
      "low": null,
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.5,
     "in_tune_share": 0.0,
     "mean_cents": 0.0,
@@ -203,6 +206,7 @@
      "low": null,
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.56,
     "in_tune_share": 0.0,
     "mean_cents": -2.2,
@@ -287,6 +291,7 @@
      },
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.33,
     "in_tune_share": 0.33,
     "mean_cents": 0.0,
@@ -327,6 +332,7 @@
      "low": null,
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.0,
     "in_tune_share": 0.0,
     "mean_cents": 12.0,
@@ -367,6 +373,7 @@
      "low": null,
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.0,
     "in_tune_share": 1.0,
     "mean_cents": 10.0,
@@ -383,6 +390,7 @@
     "abs_mean_cents": null,
     "by_position": null,
     "by_register": null,
+    "drift": null,
     "flat_share": null,
     "in_tune_share": null,
     "mean_cents": null,
@@ -423,6 +431,7 @@
      "low": null,
      "mid": null
     },
+    "drift": null,
     "flat_share": 0.0,
     "in_tune_share": 0.0,
     "mean_cents": 20.0,

@@ -3,12 +3,14 @@
 // `web/test/yin.json` proves the ARITHMETIC at the analysis rate (22 050 Hz,
 // a 512/256 frame). A device never runs there: the live settings are
 // DURATIONS (ADR 0009), so 44.1 kHz opens a 1024/512 frame and 48 kHz a
-// 1115/557 one — and 1115 is NOT a power of two, so the difference function's
+// 1115/557 one, with a 46.44 ms re-read below 100 Hz — and 1115 is NOT a power
+// of two, so the difference function's
 // autocorrelation is zero-padded to a 4096-point radix-2 transform. A port
 // that kept the analysis-rate window, or that assumed a power-of-two frame,
 // would pass the 22 050 Hz fixture and still misread every real capture.
-// `web/test/yin-rates.json` freezes both geometries with the frames the REAL
-// Python estimator reads on the same excerpt.
+// `web/test/yin-rates.json` freezes both geometries, the 46.44 ms low-pitch
+// re-read included, with the frames the REAL Python estimator reads on the
+// same excerpt.
 //
 // The fixture stores no audio. Both sides upsample the same float32 excerpt of
 // `demo.wav` by linear interpolation, so the two engines read identical
@@ -30,7 +32,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { FMIN } from "../constants.js";
-import { HOP_MS, WINDOW_MS, YinBlock } from "../yin.js";
+import {
+  HOP_MS,
+  LOW_PITCH_HZ,
+  LOW_PITCH_WINDOW_MS,
+  WINDOW_MS,
+  YinBlock,
+} from "../yin.js";
 import { readPcm16Mono } from "./wav.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./yin-rates.json", import.meta.url));
@@ -77,10 +85,23 @@ for (const rate of fixture.rates) {
       rate.hop,
       `the ${rate.sr} Hz hop no longer follows HOP_MS`,
     );
+    assert.equal(rate.low_hz, LOW_PITCH_HZ, `the ${rate.sr} Hz low band moved`);
+    assert.equal(
+      Math.max(64, Math.round((rate.sr * LOW_PITCH_WINDOW_MS) / 1000)),
+      rate.long_window,
+      `the ${rate.sr} Hz re-read no longer follows LOW_PITCH_WINDOW_MS`,
+    );
 
     let fftSize = 1;
     while (fftSize < 2 * rate.window) fftSize <<= 1;
     assert.equal(fftSize, rate.fft_size, "the difference function's transform size moved");
+    let longFftSize = 1;
+    while (longFftSize < 2 * rate.long_window) longFftSize <<= 1;
+    assert.equal(
+      longFftSize,
+      rate.long_fft_size,
+      "the re-read's difference function transform size moved",
+    );
     assert.ok(rate.tau_min > 0 && rate.tau_max > rate.tau_min, "the lag span is empty");
   });
 
@@ -107,7 +128,12 @@ for (const rate of fixture.rates) {
     const upsampled = upsampleLinear(excerpt, fixture.source.sr, rate.sr);
     assert.equal(upsampled.length, rate.samples, "the two sides built different signals");
 
-    const yin = new YinBlock(rate.sr, { window: rate.window, hop: rate.hop });
+    const yin = new YinBlock(rate.sr, {
+      window: rate.window,
+      hop: rate.hop,
+      longWindow: rate.long_window,
+      lowHz: rate.low_hz,
+    });
     const frames = yin.pushWithQuality(upsampled).map((frame) => [
       frame.t,
       Number.isFinite(frame.hz) ? frame.hz : null,
@@ -164,7 +190,7 @@ test("the excerpt reaches the low end of the lag search", () => {
         crossing = true;
         break;
       }
-      if (hz > 100) seenShort = true;
+      if (hz > rate.low_hz) seenShort = true;
     }
     assert.ok(
       crossing,
@@ -183,6 +209,10 @@ test("one capture rate opens a window that is not a power of two", () => {
     assert.ok(
       rate.fft_size > 2 * rate.window,
       `${rate.sr} Hz: the transform no longer pads past the window`,
+    );
+    assert.ok(
+      rate.long_fft_size > 2 * rate.long_window,
+      `${rate.sr} Hz: the re-read's transform no longer pads past its window`,
     );
   }
 });

@@ -111,18 +111,23 @@ def test_the_exported_coherence_csv_round_trips_through_the_aggregator(
     read = takes[0].suspects
     assert len(read) == len(block["suspects"])
     for got, want in zip(read, block["suspects"], strict=True):
-        assert got["midi"] == want["midi"]
-        assert got["inner_range_st"] == pytest.approx(want["inner_range_st"], abs=0.01)
-        assert got["secondary_plateau_s"] == pytest.approx(want["secondary_plateau_s"], abs=0.01)
+        assert got.note_index == want["note_index"]
+        assert got.start_s == pytest.approx(want["start_s"])
+        assert got.duration_s == pytest.approx(want["duration_s"])
+        assert got.midi == want["midi"]
+        assert got.inner_range_st == pytest.approx(want["inner_range_st"], abs=0.01)
+        assert got.secondary_plateau_s == pytest.approx(want["secondary_plateau_s"], abs=0.01)
         # the PUBLISHED plateau (time, pitch, signed interval) crosses too
-        assert got["secondary_plateau_start_s"] == pytest.approx(
+        assert got.secondary_plateau_start_s == pytest.approx(
             want["secondary_plateau_start_s"], abs=0.02
         )
-        assert got["secondary_plateau_offset_st"] == pytest.approx(
+        assert got.secondary_plateau_offset_st == pytest.approx(
             want["secondary_plateau_offset_st"], abs=0.02
         )
     text = coh.render(takes)
-    assert "20260926" in text and "suspects 1" in text
+    assert "20260926" in text
+    assert "1 note contrôlée" in text
+    assert "1 suspect" in text
 
 
 # --------------------------------------------------------------------------- #

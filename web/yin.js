@@ -10,13 +10,33 @@
 // The measurements, the traps and the reasons live in pitch.py; this file
 // carries only what the port needs to reproduce them.
 
-import { FMAX, FMIN, HOP_MS, MIN_PITCH_QUALITY, WINDOW_MS } from "./constants.js";
+import {
+  FMAX,
+  FMIN,
+  HOP_MS,
+  LOW_PITCH_HZ,
+  LOW_PITCH_WINDOW_MS,
+  MIN_PITCH_QUALITY,
+  WINDOW_MS,
+  YIN_DIP_MIN,
+  YIN_DIP_REJECT,
+  YIN_EPS,
+  YIN_SILENCE_PEAK,
+} from "./constants.js";
 import { autocorrelation } from "./fft.js";
 
 // The bounds and the frame geometry are declared once, in the generated
 // `constants.js`; re-exported here because this is the module their readers
 // already import (the segmenter and the two fixture tests).
-export { FMAX, FMIN, HOP_MS, MIN_PITCH_QUALITY, WINDOW_MS };
+export {
+  FMAX,
+  FMIN,
+  HOP_MS,
+  LOW_PITCH_HZ,
+  LOW_PITCH_WINDOW_MS,
+  MIN_PITCH_QUALITY,
+  WINDOW_MS,
+};
 
 /**
  * One frame's pitch, or NaN. `quality` is d'(tau*) — 0 = perfectly periodic.
@@ -27,7 +47,7 @@ export function yinPitch(frame, sr, { fmin = FMIN, fmax = FMAX } = {}) {
   const width = x.length;
   let peak = 0;
   for (let i = 0; i < width; i++) peak = Math.max(peak, Math.abs(x[i]));
-  if (peak < 1e-4) return { hz: NaN, quality: NaN };
+  if (peak < YIN_SILENCE_PEAK) return { hz: NaN, quality: NaN };
 
   const tauMin = Math.max(2, Math.trunc(sr / fmax));
   const tauMax = Math.min(width - 1, Math.trunc(sr / fmin));
@@ -49,14 +69,14 @@ export function yinPitch(frame, sr, { fmin = FMIN, fmax = FMAX } = {}) {
       (width - tau);
     running += difference[tau];
     const mean = running / tau;
-    dPrime[tau - 1] = difference[tau] / (mean === 0 ? 1e-12 : mean);
+    dPrime[tau - 1] = difference[tau] / (mean === 0 ? YIN_EPS : mean);
   }
 
-  // The FIRST dip under 0.15 that is not still descending: a later dip is a
-  // multiple of the period, and picking it halves the pitch.
+  // The FIRST dip under YIN_DIP_MIN that is not still descending: a later dip
+  // is a multiple of the period, and picking it halves the pitch.
   let best = -1;
   for (let index = tauMin - 1; index < tauMax - 1; index++) {
-    if (dPrime[index] < 0.15) {
+    if (dPrime[index] < YIN_DIP_MIN) {
       if (index + 1 < dPrime.length && dPrime[index] > dPrime[index + 1]) continue;
       best = index;
       break;
@@ -68,7 +88,7 @@ export function yinPitch(frame, sr, { fmin = FMIN, fmax = FMAX } = {}) {
     let arg = 0;
     for (let i = 1; i < region.length; i++) if (region[i] < region[arg]) arg = i;
     best = tauMin - 1 + arg;
-    if (dPrime[best] > 0.6) return { hz: NaN, quality: NaN };
+    if (dPrime[best] > YIN_DIP_REJECT) return { hz: NaN, quality: NaN };
   }
 
   const quality = dPrime[best];
@@ -78,7 +98,7 @@ export function yinPitch(frame, sr, { fmin = FMIN, fmax = FMAX } = {}) {
     const middle = dPrime[best];
     const right = dPrime[best + 1];
     const denominator = 2.0 * (left + right - 2.0 * middle);
-    if (Math.abs(denominator) > 1e-12) tau += (left - right) / denominator;
+    if (Math.abs(denominator) > YIN_EPS) tau += (left - right) / denominator;
   }
   return { hz: sr / tau, quality };
 }
@@ -88,12 +108,19 @@ export function yinPitch(frame, sr, { fmin = FMIN, fmax = FMAX } = {}) {
  *
  * `offset` must move with the trim: without it the frame clock restarts near
  * 0 and the segmenter never reaches its confirmation window.
+ *
+ * `longWindow` + `lowHz` mirror the desktop's live low-pitch re-read: a
+ * finite frame below `lowHz` is measured again over the last `longWindow`
+ * samples ending at this frame's end. Past-only, so frame times and the hop
+ * do not move; a frame at the very start falls back to the short window.
  */
 export class YinBlock {
-  constructor(sr, { window = 1024, hop = 256 } = {}) {
+  constructor(sr, { window = 1024, hop = 256, longWindow = null, lowHz = null } = {}) {
     this.sr = sr;
     this.window = window;
     this.hop = hop;
+    this.longWindow = longWindow && longWindow > window ? Math.trunc(longWindow) : null;
+    this.lowHz = lowHz === null ? null : Number(lowHz);
     this.buffer = new Float64Array(0);
     this.pos = 0;
     this.offset = 0;
@@ -114,8 +141,17 @@ export class YinBlock {
     while (this.pos + this.window <= this.buffer.length) {
       const frame = this.buffer.subarray(this.pos, this.pos + this.window);
       const t = (this.offset + this.pos + this.window / 2) / this.sr;
-      const { hz: measured, quality } = yinPitch(frame, this.sr);
-      let hz = measured;
+      let { hz, quality } = yinPitch(frame, this.sr);
+      if (this.longWindow !== null && this.lowHz !== null && Number.isFinite(hz) && hz < this.lowHz) {
+        const start = this.pos + this.window - this.longWindow;
+        if (start >= 0) {
+          const longer = yinPitch(this.buffer.subarray(start, this.pos + this.window), this.sr);
+          if (Number.isFinite(longer.hz)) {
+            hz = longer.hz;
+            quality = longer.quality;
+          }
+        }
+      }
       const periodic = Number.isFinite(hz) && quality <= MIN_PITCH_QUALITY;
       // A single unpitched frame inside a periodic run is still a frame of
       // that run: the neighbour rule the desktop applies, unchanged.
@@ -124,7 +160,8 @@ export class YinBlock {
       out.push({ t, hz, quality });
       this.pos += this.hop;
     }
-    const cut = Math.max(0, this.pos - this.window);
+    const keep = Math.max(this.window, (this.longWindow ?? this.window) - this.window);
+    const cut = Math.max(0, this.pos - keep);
     if (cut) {
       this.buffer = this.buffer.slice(cut);
       this.pos -= cut;

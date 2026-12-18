@@ -123,7 +123,7 @@ test("notes.json carries the measurements AND the settings behind them", () => {
   const document = notesDocument({
     notes: [
       { start: 0.25, end: 0.75, midi: 62, strength: 0.7, dev: 0.08 },
-      { start: 0.8, end: 1.2, midi: 64, dev: null, voiceDoubt: true },
+      { start: 0.8, end: 1.2, midi: 64, dev: null, voiceDoubt: true, articulated: true },
     ],
     sr: 44100,
     seconds: 1.5,
@@ -145,6 +145,8 @@ test("notes.json carries the measurements AND the settings behind them", () => {
   );
   assert.equal(second.cents, null, "an unmeasured note must not export a zero");
   assert.equal(second.voice_doubt, true);
+  assert.equal(first.articulated, false);
+  assert.equal(second.articulated, true, "the archive lost the attack flag");
 });
 
 test("a deflated entry carries raw DEFLATE and the CRC of the original", async () => {

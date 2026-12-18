@@ -122,6 +122,43 @@ def test_pressed_keys_are_lit_directly(qapp):
     assert pv._active == set()
 
 
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_a_lit_key_is_drawn_inset(qapp, theme):
+    """A sounding key reads as HELD DOWN, not as a colour swatch.
+
+    The fill alone gave a flat copper rectangle among the ivory keys; the
+    darker band under the top edge is the key's own shadow, so the live note
+    looks pressed into the case. The band is derived from the lit face, not
+    from a fixed grey, so both palettes keep the same shape.
+    """
+    from v2m.gui import widgets
+
+    original = widgets.current_theme()
+    widgets.set_theme(theme)
+    try:
+        pv = PianoView(min_midi=48, max_midi=84)
+        pv.set_pressed({60})
+        pv.resize(616, 100)  # 22 white keys of 28 px: exact columns
+        image = pv.grab().toImage()
+    finally:
+        widgets.set_theme(original)
+
+    def luma(x: int, y: int) -> float:
+        pixel = image.pixelColor(x, y)
+        return 0.2126 * pixel.red() + 0.7152 * pixel.green() + 0.0722 * pixel.blue()
+
+    # C4 is the 8th white key; its left part clears the C# drawn over it.
+    lit_x = 7 * 28 + 10
+    assert luma(lit_x, 2) < luma(lit_x, 12) * 0.8, (
+        f"{theme}: the lit key draws no inset band"
+    )
+    # E4 is unlit, and no black key covers it there: one flat ivory.
+    plain_x = 9 * 28 + 14
+    assert abs(luma(plain_x, 2) - luma(plain_x, 12)) < 6, (
+        f"{theme}: an unlit key carries the lit key's band"
+    )
+
+
 def test_the_pitch_axis_names_every_labelled_row_in_both_notations(qapp):
     """The ordinate carries both names of a note, current language first.
 

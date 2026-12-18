@@ -55,7 +55,12 @@ class CalibrationCard(QWidget):
         self._error: str | None = None
         self._error_key = ""
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
+        root.setContentsMargins(
+            widgets.SPACE_SECTION,
+            widgets.SPACE_RELATED,
+            widgets.SPACE_SECTION,
+            widgets.SPACE_RELATED,
+        )
         self.prompt = QLabel("")
         self.prompt.setWordWrap(True)
         root.addWidget(self.prompt)
@@ -108,12 +113,18 @@ class CalibrationCard(QWidget):
             f"background: {widgets.BG_SUNKEN}; border: 1px solid {widgets.BORDER};"
             " border-radius: 2px;"
         )
-        self.prompt.setStyleSheet(f"color: {widgets.TEXT}; font-size: 10pt;")
+        self.prompt.setStyleSheet(
+            f"color: {widgets.TEXT}; font-size: {widgets.TYPE_BODY:g}pt;"
+        )
         self.progress.setStyleSheet(f"color: {widgets.TEXT_DIM};")
         self.heard_line.setStyleSheet(f"color: {widgets.TEXT_DIM};")
-        self.label_driver_effects.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_driver_effects.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.error_line.setStyleSheet(f"color: {widgets.TEXT};")
-        self.verdict.setStyleSheet(f"color: {widgets.TEXT}; font-size: 10pt;")
+        self.verdict.setStyleSheet(
+            f"color: {widgets.TEXT}; font-size: {widgets.TYPE_BODY:g}pt;"
+        )
         self.btn_stop.setStyleSheet(action_button_style(primary=False))
         self.btn_save.setStyleSheet(action_button_style(primary=True))
         self.btn_forget.setStyleSheet(action_button_style(primary=False))

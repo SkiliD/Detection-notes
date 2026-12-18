@@ -9,6 +9,7 @@ whenever its pitch settles — which is the end of the glide into it.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -52,6 +53,15 @@ SPLIT_FRAME_S = 256 / 22_050
 # 512 / 256 at 22 050 Hz (harness, sweep, audit) and 1024 / 512 at 44 100 Hz.
 WINDOW_MS = 23.22
 HOP_MS = 11.61
+# The live window is short so fast quavers stay separate, but a 23 ms frame
+# contains only ~1.5 periods at C2: YIN's low reads then ride the noise and
+# drift by more than a semitone. A frame whose candidate is below 100 Hz is
+# re-read on 46.44 ms (two short windows), which holds ~3 periods. The long
+# frame ENDS where the short one ends, so it uses only past samples: the hop
+# stays 11.61 ms and no frame time or output latency moves. A same-centre
+# re-read would need one hop of look-ahead for no measured pitch gain.
+LOW_PITCH_HZ = 100.0
+LOW_PITCH_WINDOW_MS = 2.0 * WINDOW_MS
 # How close the voiced pitch must be to the plateau to count as the SAME
 # note re-attacked. Measured on the harness: a re-attacked vowel comes back
 # within 0.1 st of the plateau; the first voiced frame after a hand-over
@@ -86,6 +96,7 @@ WEAK_PEEK_SLICES = 16  # recent level window for the median reference (~185 ms)
 # while a breath's attack can sit 0.2 s before the phrase it precedes —
 # dating the note at the breath would pull every phrase start early.
 STAGE_MAX_S = 0.10
+PREVIEW_MIN_S = 0.05  # the active-note preview never ends before its start + this
 # A live note's plateau periodicity, measured by YIN's own score (0 = perfect
 # period, 1 = noise): frames enter on `MIN_PITCH_QUALITY` 0.35, so a median
 # above 0.6 x that bound is a note that passed by a thin margin. Publishing
@@ -134,8 +145,9 @@ class LivePitchStream:
     2048 samples, the live display cannot — measured on a synthetic voice,
     eighth notes at 150 BPM came out as 3/8 with a 2048-sample window (the
     tracker averaged two notes into one) and 7/8 with the short one. Short
-    windows cost more frames per second but each is 16x cheaper, and the low
-    end holds (a 55 Hz tone is read the same at every window).
+    windows cost more frames per second but each is 16x cheaper; the low end
+    is stable because a candidate below 100 Hz is re-read over 46 ms (ADR
+    0048), not because the short window holds it.
 
     It is expressed in TIME, never in samples (ADR 0009): the same DURATION
     at every capture rate, so the settings measured at 22 050 Hz still hold
@@ -157,6 +169,7 @@ class LivePitchStream:
         # duration, converted by the ONE place that knows the rate
         self.window = max(64, int(round(sr * window_ms / 1000.0)))
         self.hop = max(64, int(round(sr * hop_ms / 1000.0)))
+        self.long_window = max(64, int(round(sr * LOW_PITCH_WINDOW_MS / 1000.0)))
         self.frame_s = self.hop / sr
         self.yin: "YinBlock | None" = None
         self.attacks = AttackTracker()
@@ -164,6 +177,13 @@ class LivePitchStream:
         self._attack_pending = False
         self._pending_strength = 0.0
         self._recent_levels: list[float] = []
+        # The weak-frame witness needs the frame's own hop slice, which can
+        # begin in the PREVIOUS capture block when the window is longer than
+        # the block (1115 > 1024 at 48 kHz): clamping to the current block
+        # picked a few samples at its edge and called a steady bass weak,
+        # fragmenting one note into five. Keep one window + hop of history.
+        self._level_audio = np.zeros(0, dtype=np.float64)
+        self._level_start = 0
 
     def feed(self, block: np.ndarray, t: float) -> tuple[float, list[tuple[float, float]]]:
         """Feed one captured block; return (level, frames pushed).
@@ -175,8 +195,18 @@ class LivePitchStream:
 
         yin = self.yin
         if yin is None:
-            yin = self.yin = YinBlock(self.sr, window=self.window, hop=self.hop)
+            yin = self.yin = YinBlock(
+                self.sr,
+                window=self.window,
+                hop=self.hop,
+                long_window=self.long_window,
+                low_hz=LOW_PITCH_HZ,
+            )
         x = np.asarray(block, dtype=np.float64)
+        block_start = int(round(t * self.sr)) - len(x)
+        if not len(self._level_audio):
+            self._level_start = block_start
+        self._level_audio = np.concatenate([self._level_audio, x])
         rms = AttackTracker.level(x)
         # The gate is ONE policy for the displayed level and the voice
         # evidence: a block under `gate_rms` is silence for BOTH (the level
@@ -202,16 +232,16 @@ class LivePitchStream:
             # tracker to see — the hop slice is the finer grain the seam
             # lives at (~11.6 ms vs the 46 ms block).
             weak = False
-            if hz == hz and hz > 0:
-                # absolute sample of the frame center, minus the block's own
-                # start (t is the block's END time) — slicing x, not the
-                # trimmed internal buffer, keeps the mapping trivial
+            # not NaN, not +-inf (the JS port's Number.isFinite agrees)
+            if math.isfinite(hz) and hz > 0:
+                # absolute sample of the frame center, then the frame's own
+                # hop slice from the stream's history: it can cross a block
+                # boundary, so a current-block slice would clamp and lie
                 center = int(round(ft * self.sr))
-                block_start = int(round(t * self.sr)) - len(x)
-                i0 = center - self.window // 2 - block_start
-                lo, hi = max(0, i0), min(len(x), i0 + self.hop)
+                i0 = center - self.window // 2 - self._level_start
+                lo, hi = max(0, i0), min(len(self._level_audio), i0 + self.hop)
                 if hi > lo:
-                    lvl = float(np.sqrt(np.mean(x[lo:hi] ** 2)))
+                    lvl = float(np.sqrt(np.mean(self._level_audio[lo:hi] ** 2)))
                     self._recent_levels.append(lvl)
                     del self._recent_levels[:-WEAK_PEEK_SLICES]
                     if len(self._recent_levels) >= 3:
@@ -228,6 +258,11 @@ class LivePitchStream:
             self._attack_pending = False
             self._pending_strength = 0.0
             frames.append((ft, hz))
+        keep = self.window + self.hop
+        if len(self._level_audio) > keep:
+            drop = len(self._level_audio) - keep
+            self._level_audio = self._level_audio[drop:]
+            self._level_start += drop
         return rms, frames
 
     def elapsed_notes(self) -> int:
@@ -319,71 +354,89 @@ class LiveNoteSegmenter:
         misses because the dip straddled two capture blocks.
         """
         self.last_frame_t = t
-        event = ""
         if attack:
             self.attacks.append(t)
             del self.attacks[:-MAX_ATTACKS]
-        voiced = hz == hz and hz > 0  # not NaN
+        voiced = math.isfinite(hz) and hz > 0  # not NaN, not +-inf (same rule as the JS port)
         if not voiced:
-            # An attack can land on a MUTE frame: the consonant of the
-            # re-attacked note, or its release gap when the level tracker
-            # fires there. A note must not swallow it — stage it until the
-            # next voiced frame, which is the re-attacked note itself.
-            if attack and self.state == "ACTIVE":
-                self._staged_attack = t
-                self._staged_strength = strength
-            elif attack and self.state == "IDLE":
-                # The flag also lands on mute frames BEFORE the note is even
-                # pending (the tracker fires at block time, the first pitch
-                # frame of the block is still in the gap): without staging,
-                # the accent evidence died here and a whole melody read
-                # strength 0.0 — meter blind. The next voiced frame consumes
-                # it (within STAGE_MAX_S) and dates the note at the consonant.
-                self._staged_attack = t
-                self._staged_strength = strength
-            # remember the break: when voicing returns on the SAME pitch
-            # after a SHORT mute run, it is a re-articulation, not a hold
-            # (see SPLIT_FRAMES)
-            if self.state == "ACTIVE":
-                if not self._voiced_break:
-                    self._break_cut_t = self.last_voiced_t
-                self._voiced_break = True
-            # the mute run cuts a PENDING window: whatever was in it stopped
-            # sounding. A hand-over's pending that keeps its pre-burst frames
-            # confirms a fragment dated at the OLD pitch (the cleaned median
-            # lags the burst), duplicating the previous note (measured: one
-            # fragment per hand-over of the voice-accuracy grave/haute
-            # lines). After the burst the window refills from the return. An
-            # attack the window was opened WITH — a same-pitch split's cut,
-            # or the consonant that fired while pending — must survive the
-            # cut: it is staged here and dates the refilled window (dropping
-            # it un-dated the re-attacked note and the flush merge glued it
-            # back into the held note: ta-ta-ta-ta read as three).
-            elif self.state == "PENDING":
-                if self.pending_attack is not None:
-                    self._staged_attack = self.pending_attack
-                    self._staged_strength = self.pending_strength
-                elif attack:
-                    # a fresh attack on the mute frame that cuts the window:
-                    # fresher than nothing, same articulation
-                    self._staged_attack = t
-                    self._staged_strength = strength
-                self._reset_pending()
-            if self.state == "ACTIVE" and self.last_voiced_t is not None:
-                if t - self.last_voiced_t >= MIN_GAP_HOLD_S:
-                    # a mute run this long is a re-take (or a phrase gap),
-                    # not a frame dropout: the note ends at its last voiced
-                    # frame. Without this, a SOFT re-phonation of the SAME
-                    # pitch — no pitch change, sub-threshold level dip — was
-                    # absorbed into one endless note (aa-aa-aa case).
-                    self._close_note(self.last_voiced_t)
-                    event = "off"
-            return event
-
+            return self._push_mute(t, attack, strength)
         self.last_hz = hz
         raw_midi = float(hz_to_midi(hz))
         m = self._clean(raw_midi)
+        event = self._resolve_attack(t, raw_midi, m, attack, strength)
+        # a dispatch event overwrites the resolution's, exactly as the single
+        # `event` variable did before the split
+        event = self._dispatch(t, raw_midi, m, attack, strength, weak, quality) or event
+        self.last_voiced_t = t
+        return event
 
+    # ------------------------------------------------------------------
+    def _push_mute(self, t: float, attack: bool, strength: float) -> str:
+        """One mute frame: stage the attack, mark the break, cut a pending
+        window, close the note when the mute run is long enough."""
+        event = ""
+        # An attack can land on a MUTE frame: the consonant of the
+        # re-attacked note, or its release gap when the level tracker
+        # fires there. A note must not swallow it — stage it until the
+        # next voiced frame, which is the re-attacked note itself.
+        if attack and self.state == "ACTIVE":
+            self._staged_attack = t
+            self._staged_strength = strength
+        elif attack and self.state == "IDLE":
+            # The flag also lands on mute frames BEFORE the note is even
+            # pending (the tracker fires at block time, the first pitch
+            # frame of the block is still in the gap): without staging,
+            # the accent evidence died here and a whole melody read
+            # strength 0.0 — meter blind. The next voiced frame consumes
+            # it (within STAGE_MAX_S) and dates the note at the consonant.
+            self._staged_attack = t
+            self._staged_strength = strength
+        # remember the break: when voicing returns on the SAME pitch
+        # after a SHORT mute run, it is a re-articulation, not a hold
+        # (see SPLIT_FRAMES)
+        if self.state == "ACTIVE":
+            if not self._voiced_break:
+                self._break_cut_t = self.last_voiced_t
+            self._voiced_break = True
+        # the mute run cuts a PENDING window: whatever was in it stopped
+        # sounding. A hand-over's pending that keeps its pre-burst frames
+        # confirms a fragment dated at the OLD pitch (the cleaned median
+        # lags the burst), duplicating the previous note (measured: one
+        # fragment per hand-over of the voice-accuracy grave/haute
+        # lines). After the burst the window refills from the return. An
+        # attack the window was opened WITH — a same-pitch split's cut,
+        # or the consonant that fired while pending — must survive the
+        # cut: it is staged here and dates the refilled window (dropping
+        # it un-dated the re-attacked note and the flush merge glued it
+        # back into the held note: ta-ta-ta-ta read as three).
+        elif self.state == "PENDING":
+            if self.pending_attack is not None:
+                self._staged_attack = self.pending_attack
+                self._staged_strength = self.pending_strength
+            elif attack:
+                # a fresh attack on the mute frame that cuts the window:
+                # fresher than nothing, same articulation
+                self._staged_attack = t
+                self._staged_strength = strength
+            self._reset_pending()
+        if self.state == "ACTIVE" and self.last_voiced_t is not None:
+            if t - self.last_voiced_t >= MIN_GAP_HOLD_S:
+                # a mute run this long is a re-take (or a phrase gap),
+                # not a frame dropout: the note ends at its last voiced
+                # frame. Without this, a SOFT re-phonation of the SAME
+                # pitch — no pitch change, sub-threshold level dip — was
+                # absorbed into one endless note (aa-aa-aa case).
+                self._close_note(self.last_voiced_t)
+                event = "off"
+        return event
+
+    # ------------------------------------------------------------------
+    def _resolve_attack(
+        self, t: float, raw_midi: float, m: float, attack: bool, strength: float
+    ) -> str:
+        """Resolve a voiced-frame attack (direct, staged, or stale) against
+        the ACTIVE/IDLE states; returns the event it produced ("off" or "")."""
+        event = ""
         if (
             attack
             and self.state == "ACTIVE"
@@ -454,6 +507,22 @@ class LiveNoteSegmenter:
             self._staged_attack = None
             self._staged_strength = 0.0
 
+        return event
+
+    # ------------------------------------------------------------------
+    def _dispatch(
+        self,
+        t: float,
+        raw_midi: float,
+        m: float,
+        attack: bool,
+        strength: float,
+        weak: bool,
+        quality: float,
+    ) -> str:
+        """State dispatch on a voiced frame: ACTIVE holds/splits/closes,
+        IDLE may open a pending, PENDING extends and confirms it."""
+        event = ""
         if self.state == "ACTIVE":
             ref = float(np.median(self.note_midis))
             confirmed = self.note_pitch if self.note_pitch is not None else ref
@@ -503,7 +572,10 @@ class LiveNoteSegmenter:
             # a weak frame is sub-plateau sound: it does not OPEN a note (a
             # soft onset only starts the pending once the level is real); the
             # confirmation test would reject its window anyway.
-            if not weak:
+            # A detected attack is its own evidence and must not be lost to a
+            # weak level slice: at an onset the slice can sit before the
+            # energy arrives. Starting the note here keeps its accent.
+            if not weak or attack:
                 self._start_pending(t, m, t if attack else None, strength)
         elif self.state == "PENDING":
             # a glide is FOLLOWED, never restarted: the pending window
@@ -536,7 +608,6 @@ class LiveNoteSegmenter:
                 # a hand-over's return is the NEXT note's pitch.
                 self.note_pitch = float(np.median([mm for _, mm in window]))
                 event = "on"
-        self.last_voiced_t = t
         return event
 
     # ------------------------------------------------------------------
@@ -788,7 +859,7 @@ class LiveNoteSegmenter:
             return None
         return LiveNote(
             start=self.note_start,
-            end=max(t, self.note_start + 0.05),
+            end=max(t, self.note_start + PREVIEW_MIN_S),
             midi=midi,
         )
 

@@ -75,8 +75,8 @@ def test_recorded_take_passes_verify_and_coherence(
         stem = Path(written["stem"])
         # the audio box delivered: the WAV exists, and verify_take accepts it
         assert stem.with_suffix(".wav").exists(), "la case audio n'a rien écrit"
-        ok, lines = verify_take(stem.parent / stem.name)
-        assert ok, f"prise incohérente : {lines}"
+        verdict = verify_take(stem.parent / stem.name)
+        assert verdict.ok, f"prise incohérente : {verdict.lines()}"
 
         # the report's coherence block: a clean four-note melody hides nothing
         rep = json.loads(stem.with_suffix(".json").read_text(encoding="utf-8"))

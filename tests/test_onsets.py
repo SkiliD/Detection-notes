@@ -97,6 +97,67 @@ def test_distant_noise_preserves_soft_consonants_on_a_continuous_voice(seed):
     assert [note.start for note in notes[1:]] == pytest.approx(targets, abs=0.12)
 
 
+def test_the_attack_context_reads_yin_only_on_the_flank_frames(monkeypatch):
+    """The context reads YIN on the frames its flanks cover, and nowhere else.
+
+    The per-frame scalar YIN over the whole take is the reference result;
+    the context must match it while asking `_yin_frames` for the flank frames
+    alone (on chant.wav the flanks cover 36.8 % of the 5 ms grid).
+    """
+    from v2m.core import onsets, pitch
+
+    truth = sequence([60, 62, 64, 65], dur_s=0.5, start_s=0.2)
+    y = np.asarray(synthesize(truth, consonant_s=CONSONANT), dtype=np.float64)
+    duration = len(y) / SR
+    times = np.array([0.03, 0.2, 0.72, 1.25, duration - 0.05])
+
+    width = max(4, int(onsets.VOICE_WINDOW_S * SR))
+    hop = max(1, int(onsets.VOICE_HOP_S * SR))
+    padded = np.pad(y, (width // 2, width // 2))
+    frame_times = np.arange(0, len(y), hop) / SR
+    voiced_all = np.zeros(len(frame_times), dtype=bool)
+    for index, start in enumerate(range(0, len(y), hop)):
+        frame = padded[start : start + width]
+        if float(np.sqrt(np.mean(frame**2))) < onsets.MIN_RMS:
+            continue
+        quality: dict = {}
+        hz = pitch.yin_pitch(frame, SR, quality_out=quality)
+        voiced_all[index] = (
+            np.isfinite(hz) and quality.get("quality", 1.0) < pitch.MIN_PITCH_QUALITY
+        )
+    expected = np.zeros(len(times), dtype=bool)
+    covered = np.zeros(len(frame_times), dtype=bool)
+    for index, t in enumerate(times):
+        for lo, hi in (
+            (t - onsets.VOICE_CONTEXT_OUTER_S, t - onsets.VOICE_CONTEXT_INNER_S),
+            (t + onsets.VOICE_CONTEXT_INNER_S, t + onsets.VOICE_CONTEXT_OUTER_S),
+        ):
+            mask = (frame_times >= lo) & (frame_times <= hi)
+            covered |= mask
+            if expected[index]:
+                continue
+            flank = voiced_all[mask]
+            if len(flank) and float(flank.mean()) >= onsets.VOICE_CONTEXT_SHARE:
+                expected[index] = True
+    assert expected.any() and not expected.all()
+
+    read_columns: list[int] = []
+    real_yin_frames = pitch._yin_frames
+
+    def counting(frames, sr, *args, **kwargs):
+        read_columns.append(frames.shape[1])
+        return real_yin_frames(frames, sr, *args, **kwargs)
+
+    monkeypatch.setattr(pitch, "_yin_frames", counting)
+    got = onsets._voiced_attack_context(y, SR, times)
+    assert np.array_equal(got, expected)
+    assert sum(read_columns) == int(covered.sum()) < len(frame_times)
+
+    read_columns.clear()
+    assert not onsets._voiced_attack_context(y, SR, np.zeros(0)).any()
+    assert read_columns == []
+
+
 def test_strengths_are_normalized_and_ordered():
     truth = sequence([60, 62, 64, 65], dur_s=0.5, start_s=0.2)
     attacks = detect_attacks(synthesize(truth, consonant_s=CONSONANT), SR)

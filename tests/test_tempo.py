@@ -1,12 +1,16 @@
 """Tempo tests: clicks at a known BPM -> the right detected BPM."""
 
+from types import SimpleNamespace
+
 import numpy as np
 from conftest import SR
 
 from v2m.core.tempo import (
     _REFINE_CACHE,
+    TempoResult,
     detect_tempo,
     refine_bpm_with_onsets,
+    refine_for_notes,
 )
 
 
@@ -88,3 +92,61 @@ def test_bpm_in_range():
     y = click_track(72.0, dur_s=15.0)
     res = detect_tempo(y, SR, bpm_range=(60.0, 180.0))
     assert 60.0 <= res.bpm <= 180.0
+
+
+def test_fallback_bpm_rescales_the_beat_times(monkeypatch):
+    # beat_track answers 240 bpm with beats every 0.25 s; the /2 fallback
+    # accepts 120 — the returned beats must be spaced at 0.5 s, not 0.25
+    import librosa
+
+    monkeypatch.setattr(
+        librosa.onset, "onset_strength", lambda y, sr: np.zeros(100), raising=True
+    )
+    monkeypatch.setattr(
+        librosa.beat,
+        "beat_track",
+        lambda onset_envelope, sr, start_bpm, tightness: (
+            np.array([240.0]),
+            np.arange(8),  # frames -> beat times via frames_to_time below
+        ),
+        raising=True,
+    )
+    monkeypatch.setattr(
+        librosa, "frames_to_time", lambda frames, sr: np.asarray(frames, dtype=float) * 0.25
+    )
+    y = np.zeros(SR, dtype=np.float32)
+    res = detect_tempo(y, SR, bpm_range=(60.0, 180.0))
+    assert res.bpm == 120.0
+    assert np.allclose(res.beats, np.arange(8) * 0.5)
+
+
+def _plain_notes(starts, strengths=None):
+    """Note-shaped stubs: the tempo policy reads the start and the accent."""
+    weights = list(strengths) if strengths is not None else [0.0] * len(starts)
+    return [SimpleNamespace(start=s, strength=w) for s, w in zip(starts, weights, strict=True)]
+
+
+def test_refine_for_notes_keeps_the_beats_on_the_published_bpm():
+    """One fact: the beats are rebuilt from the bpm the result publishes."""
+    tempo = TempoResult(bpm=117.5, beats=np.array([0.0]))
+    refined = refine_for_notes(_plain_notes([0.0, 0.5, 1.0, 1.5]), tempo, 2.0)
+    assert refined is not None
+    assert abs(refined.bpm - 120.0) <= 0.05
+    assert np.allclose(np.diff(refined.beats), 60.0 / refined.bpm)
+    assert refined.beats[0] == 0.0
+
+
+def test_refine_for_notes_corrects_a_dotted_pulse_after_the_refine():
+    """A strong/weak alternation every 0.4 s is a dotted beat: x1.5."""
+    starts = [i * 0.4 for i in range(7)]
+    strengths = [0.9 if i % 2 == 0 else 0.1 for i in range(7)]
+    tempo = TempoResult(bpm=100.0, beats=np.array([0.0]))
+    refined = refine_for_notes(_plain_notes(starts, strengths), tempo, 3.0)
+    assert refined is not None
+    assert abs(refined.bpm - 150.0) <= 0.01
+    assert np.allclose(np.diff(refined.beats), 60.0 / refined.bpm)
+
+
+def test_refine_for_notes_leaves_a_short_reading_alone():
+    tempo = TempoResult(bpm=117.5, beats=np.array([0.05]))
+    assert refine_for_notes(_plain_notes([0.0, 0.5]), tempo, 1.0) is tempo

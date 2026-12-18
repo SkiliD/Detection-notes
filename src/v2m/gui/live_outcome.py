@@ -21,17 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..core.pipeline import AnalysisResult
-from .analysis_workflow import WorkflowPhase
-
-# The phases whose analysis owns the DSP: a replay's real-time pass costs the
-# same drain as a capture and starves the queued work it would compete with.
-REPLAY_BLOCKING_PHASES = frozenset(
-    {
-        WorkflowPhase.SPLICE_ANALYSIS,
-        WorkflowPhase.FULL_REANALYSIS,
-        WorkflowPhase.REPLACEMENT_DECISION,
-    }
-)
+from .analysis_workflow import WORKFLOW_BUSY_PHASES, WorkflowPhase
 
 
 @dataclass(frozen=True)
@@ -53,10 +43,10 @@ def start_gate(
 ) -> StartGate:
     """May Start open a take, and should it write the WAV?
 
-    A full reanalysis or a running capture already owns the DSP: starting a
-    second reader would starve both. A replacement take keeps the ORIGINAL
-    take's audio promise (the live page's box belongs to the next take, not to
-    this repair); a fresh take reads that box.
+    A file analysis, a full reanalysis or a running capture already owns the
+    DSP: starting a second reader would starve both. A replacement take keeps
+    the ORIGINAL take's audio promise (the live page's box belongs to the next
+    take, not to this repair); a fresh take reads that box.
     """
     replacing = phase is WorkflowPhase.REPLACEMENT_CAPTURE
     proceed = (
@@ -102,5 +92,5 @@ def finished_outcome(result: AnalysisResult, signal_bytes: bytes | None) -> Live
 
 
 def replay_blocked(phase: WorkflowPhase, *, signal_thread_running: bool) -> bool:
-    """Whether a running analysis owns the DSP and a replay must wait."""
-    return phase in REPLAY_BLOCKING_PHASES or signal_thread_running
+    """Whether the workflow owns the DSP or the page, so a replay must wait."""
+    return phase in WORKFLOW_BUSY_PHASES or signal_thread_running

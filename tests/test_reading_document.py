@@ -251,3 +251,64 @@ def test_compare_take_files_names_a_document_with_one_bad_row_as_unreadable(tmp_
     )
     assert compare_take_files(good, bad_path) is None
     assert compare_take_files(good, good) is not None
+
+
+# --- the document keeps its caller rows for the phrase adapter ---------------
+
+
+def test_rows_are_the_callers_dicts_in_document_order():
+    first = _row(start_s=0.9, end_s=1.3, midi=62, figure="N")
+    second = _row(start_s=0.2, end_s=0.6, midi=60)
+    document = read_reading_document(_payload([first, second]))
+    assert document.rows == (first, second)
+    assert document.rows[0] is first
+    assert [note.start for note in document.notes] == [0.9, 0.2]
+
+
+def test_phrase_reads_the_validated_rows_without_a_second_notes_read():
+    class Tracked(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.notes_reads = 0
+
+        def get(self, key, default=None):
+            if key == "notes":
+                self.notes_reads += 1
+            return super().get(key, default)
+
+        def __getitem__(self, key):
+            if key == "notes":
+                self.notes_reads += 1
+            return super().__getitem__(key)
+
+    a = Tracked(_payload([_row(start_s=0.2, midi=62)]))
+    b = _payload([_row(start_s=0.2, midi=62)])
+    comparison = compare_reports(a, b)
+    assert a.notes_reads == 1
+    assert comparison.notes_a == [_row(start_s=0.2, midi=62)]
+
+
+def test_a_refused_side_keeps_its_lines_out_of_the_comparison():
+    good = _payload([_row(start_s=0.2, midi=60), _row(start_s=1.0, end_s=1.4, midi=62)])
+    bad = _payload([_row(midi=128)])
+    comparison = compare_reports(bad, good)
+    assert comparison.notes_a == []
+    assert comparison.notes_b == good["notes"]
+    assert comparison.bpm_a == DEFAULT_BPM
+    assert comparison.bpm_b == DEFAULT_BPM
+
+
+# --- the shared field rules are a stdlib leaf ---------------------------------
+
+
+def test_the_leaf_owns_the_row_rule_and_reading_document_reexports_it():
+    from v2m.core.reading_rules import InvalidReading as RulesError
+    from v2m.core.reading_rules import note_row
+
+    assert RulesError is InvalidReading
+    row = note_row({"start_s": 0, "end_s": 1, "midi": 60})
+    assert (row.start_s, row.end_s, row.midi) == (0.0, 1.0, 60)
+    assert row.confidence == 0.0 and row.strength == 0.0
+    with pytest.raises(RulesError) as exc:
+        note_row({"start_s": True, "end_s": 1, "midi": 60})
+    assert exc.value.field == "start_s"

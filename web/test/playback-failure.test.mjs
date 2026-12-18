@@ -27,15 +27,15 @@ const WEB = fileURLToPath(new URL("..", import.meta.url));
 const TAKE = fileURLToPath(new URL("../../tests/data/parity.wav", import.meta.url));
 const STRINGS = JSON.parse(await readFile(join(WEB, "strings.json"), "utf8")).fr;
 
-/** The five-note take, read and tabled before the output is asked for. */
+/** The six-note take, read and tabled before the output is asked for. */
 async function loadParity(driver) {
   await chooseFile(
     driver,
     TAKE,
-    async () => (await driver.evaluate("document.querySelectorAll('#rows tr').length")) === 5,
+    async () => (await driver.evaluate("document.querySelectorAll('#rows tr').length")) === 6,
     // The helper's one clean document for a stalled decode is what a just-closed
     // browser's held output device needs; the retried load still has to table
-    // all five notes.
+    // all six notes.
     { timeoutMs: 12000 },
   );
 }

@@ -68,6 +68,51 @@ def test_the_state_is_swapped_whole():
     assert second.pitch_t is not first.pitch_t
 
 
+def test_a_finished_reading_enters_through_one_verb():
+    """The four reading facts are installed together, and the audio is copied.
+
+    A reader must never see the new signal beside the previous take's
+    baseline: one call moves all four fields.
+    """
+    from v2m.gui.live_outcome import LiveOutcome
+
+    state = LiveRenderState()
+    stale = np.ones(8, dtype=np.float32)
+    state.signal = stale
+    state.automatic_signal = stale
+    state.automatic_result = object()
+
+    signal = np.zeros(4, dtype=np.float32)
+    outcome = LiveOutcome(
+        result=object(), detached=object(), signal=signal, duration_s=1.0
+    )
+
+    state.publish_reading(outcome)
+
+    assert state.signal is signal
+    assert state.automatic_signal is not signal
+    assert np.array_equal(state.automatic_signal, signal)
+    assert state.automatic_result is outcome.detached
+    assert state.accuracy_target == "results"
+
+
+def test_a_reading_without_audio_still_installs_its_facts():
+    """A silent take publishes the same four facts, with no audio to copy."""
+    from v2m.gui.live_outcome import LiveOutcome
+
+    state = LiveRenderState()
+    outcome = LiveOutcome(
+        result=object(), detached=object(), signal=None, duration_s=None
+    )
+
+    state.publish_reading(outcome)
+
+    assert state.signal is None
+    assert state.automatic_signal is None
+    assert state.automatic_result is outcome.detached
+    assert state.accuracy_target == "results"
+
+
 def test_the_state_builds_without_a_window():
     """A mid-take state is ONE line: no `MainWindow`, no `qapp`."""
     state = LiveRenderState()

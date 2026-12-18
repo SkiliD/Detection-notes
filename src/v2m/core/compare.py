@@ -39,10 +39,11 @@ cannot fabricate an absence (see its docstring for the annotated case).
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .i18n import tr
+from .i18n import agreed_count, note_count, tr
 
 if TYPE_CHECKING:
     from v2m.core.liveseg import LiveNote
@@ -182,9 +183,30 @@ def match(live_notes, final_notes, grid=None, window: float | None = None) -> li
     if not live_notes or not final_notes:
         return []
     tol = match_window(grid, window)
+    # Nearest-final search: on a start-sorted list the nearest is one of the
+    # two neighbours of the bisect point, and a tie keeps the EARLIER note —
+    # exactly what `min` over the list returns (first minimal wins). An
+    # unsorted list falls back to the linear scan, so the result is identical
+    # either way, only the cost differs (O(log n) vs O(n) per live note).
+    starts = [float(fn.start) for fn in final_notes]
+    sorted_starts = all(starts[i] <= starts[i + 1] for i in range(len(starts) - 1))
     moves: list[Move] = []
     for live in live_notes:
-        best = min(final_notes, key=lambda fn: abs(fn.start - live.start))
+        if sorted_starts:
+            ls = float(live.start)
+            i = bisect_left(starts, ls)
+            if i == 0:
+                best = final_notes[0]
+            elif i == len(starts):
+                best = final_notes[-1]
+            else:
+                best = (
+                    final_notes[i]
+                    if starts[i] - ls < ls - starts[i - 1]
+                    else final_notes[i - 1]
+                )
+        else:
+            best = min(final_notes, key=lambda fn: abs(fn.start - live.start))
         shift = float(best.start) - float(live.start)
         if best.midi == live.midi and abs(shift) <= tol:
             continue  # the same reading: not a move
@@ -206,8 +228,9 @@ def classify(
     - `contours` / `rate`: the health indicator of real-time recognition;
       read the rate next to the final count, since the ±1 family dominates
       and is not a segmentation error (47–57 % on measured takes);
-    - `off1`: the ±1 semitone rounding family (the offline pass absorbs the
-      global tuning offset BEFORE rounding, the live rounds raw — resolved
+    - `off1`: the ±1 semitone rounding family (the offline pass absorbs its
+      global tuning offset BEFORE rounding when the estimator trusts it — a
+      near-cut offset is withheld — while the live rounds raw, resolved
       toward the key's degree in every measured case);
     - `moved`: pitch changes and onset shifts beyond the tolerance — the
       merges, splits and glides the offline look-ahead read differently;
@@ -369,7 +392,11 @@ def explain(block: dict) -> list[str]:
     parsed = read_block(block)
     if parsed is None or (not parsed.live and not parsed.final):
         return []
-    lines = [tr(EXPLAIN_HEAD).format(live=parsed.live, final=parsed.final or 0)]
+    lines = [
+        tr(EXPLAIN_HEAD).format(
+            live=note_count(parsed.live or 0), final=note_count(parsed.final or 0)
+        )
+    ]
     if parsed.final == 0:
         lines.append(tr("explain empty final"))
         return lines
@@ -380,13 +407,20 @@ def explain(block: dict) -> list[str]:
     moved = parsed.moved or 0
     absorbed = parsed.absorbed or 0
     if off1:
-        lines.append(tr(EXPLAIN_OFF1).format(n=off1))
+        lines.append(agreed_count(off1, "explain off1 one", EXPLAIN_OFF1))
     if moved:
-        lines.append(tr(EXPLAIN_MOVED).format(n=moved))
+        lines.append(agreed_count(moved, "explain moved one", EXPLAIN_MOVED))
     if absorbed:
-        lines.append(tr(EXPLAIN_ABSORBED).format(n=absorbed))
+        lines.append(agreed_count(absorbed, "explain absorbed one", EXPLAIN_ABSORBED))
     contours = parsed.contours or 0
     rate = parsed.rate
     if len(lines) > 2 and contours and rate is not None:
-        lines.append(tr(EXPLAIN_MORE).format(n=contours, rate=rate * 100))
+        lines.append(
+            agreed_count(
+                contours,
+                "explain more one",
+                EXPLAIN_MORE,
+                rate=rate * 100,
+            )
+        )
     return lines

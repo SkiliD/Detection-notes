@@ -8,25 +8,53 @@ import numpy as np
 
 from .music import hz_to_midi, on_piano
 from .observation import DEFAULT_GAP_S, VoiceObservation
-from .onsets import Attacks
+from .onsets import Attacks, compute_onset_strengths
 from .pitch import PitchTrack
 
 DEFAULT_MIN_NOTE_S = 0.060  # 60 ms
 DEFAULT_SEMITONES = 0.5  # note break when |dmidi| > 0.5
 # A note whose plateau frames MOSTLY sit under this confidence rests on
-# uncertain voicing evidence. pYIN's probability is a measurement, never a
-# mask (ADR 0005): the note is still published, exported and editable — the
-# reading only says the evidence was thin, instead of letting it look as
-# sure as a well-voiced one. 0.6 is `observation.DEFAULT_MIN_CONF`, long the
-# app's own "sure enough" line (it gates nothing).
+# uncertain voicing evidence. The field is a measurement, never a mask
+# (ADR 0005): pYIN's probability on a pYIN frame, or the swallow rescue's
+# short-window d' mapped to the same scale (1 - d') on a grafted frame. The
+# note is still published, exported and editable — the reading only says
+# the evidence was thin, instead of letting it look as sure as a well-voiced
+# one. 0.6 is the app's long-standing "sure enough" line (it gates nothing;
+# ADR 0005).
 VOICE_DOUBT_CONFIDENCE = 0.60
 NEAR_MERGE_ST = 0.4  # merge segments whose medians are close
 ATTACK_TOL_S = 0.120  # an attack this close confirms a note start
 MIN_UNCONFIRMED_S = 0.120  # a note nobody attacked must last this long
+# The boundary anchor is TIGHTER than the association: an attack 90 ms from
+# the segment's start belongs to a neighbouring same-pitch repetition
+# (measured on the corpus), and anchoring on it moved the start ACROSS the
+# truth. 80 ms covers the segmenter's own lead and the attack frame; it keeps
+# the neighbouring articulation out.
+BOUNDARY_ANCHOR_TOL_S = 0.080
+# An attack below this share of the take's strongest is a vowel onset, an
+# echo or a release, not the consonant that articulates a note: the
+# consonants the anchor wants sit at 0.89-1.0 (corpus) and 1.0 (demo),
+# while the weak moves that opened spurious 0.07 s rests sat at 0.23-0.27.
+BOUNDARY_ANCHOR_MIN_STRENGTH = 0.30
 SWEEP_MIN_ST = 0.5  # travel (semitones) required to call a glide
+# tail-settle test of a short articulated segment (_is_transition): the last
+# TAIL_FRAMES frames decide — a settled note's tail spread stays under
+# TAIL_SETTLE_ST and its last frame is within TAIL_DIP_ST of the tail's max
+TAIL_FRAMES = 4
+TAIL_SETTLE_ST = 0.5
+TAIL_DIP_ST = 0.05
+# _split_rearticulated's post-cut guards: the pitch AROUND the cut and the
+# pitch AFTER it (the return window), in seconds
+CUT_AROUND_S = 0.08
+CUT_AFTER_S = 0.30
 SWEEP_THROUGH_ST = 0.4  # how far the middle may deviate from a straight path
 SWEEP_TAIL_FRAMES = 3  # hand-over window (~60 ms)
 SWEEP_TAIL_ST = 0.30  # a glide is still moving through that window
+# The reporting-only fine curve may differ from pYIN's plateau by a little
+# (parabolic interpolation, a noisy edge frame). A reading farther than this
+# from the plateau pYIN already measured is an octave/subharmonic error or a
+# neighbouring note bleeding into the window, never this plateau's tuning.
+FINE_GUARD_ST = 1.0
 # A long CONTINUOUS slide (one segment, no plateau): its head and tail
 # thirds disagree by at least this much and it never settles. Measured
 # on the truth glide corpus (0.77-1.5 s slides): 0.8-1.6 st of travel;
@@ -51,10 +79,28 @@ SLIDE_PLATEAU_MAX_S = 0.30
 # followed by a different note after a breath sits 0.12 s away.
 SLIDE_BREAK_S = 0.06
 SAME_ONSET_S = 0.100  # two onsets this close are one articulation
-# A singer's systematic offset absorbed by _measure_tuning_offset: beyond
-# this the take is TRANSPOSED (or misread), not out of tune — absorbing it
-# would re-key the melody.
+# A singer's systematic offset beyond this is not safely absorbable: the
+# take is transposed/misread or sits at the semitone cut. The measured
+# offset is still REPORTED, marked ambiguous, and the interpretation
+# withholds it — an ambiguous near-cut offset applied to the notes on the
+# other side re-keys them.
 TUNING_OFFSET_MAX_ST = 0.35
+# A take with a weighted majority of candidates beyond TUNING_OFFSET_MAX_ST
+# ON ONE SIDE is AT the semitone cut: a small tuning change flips the sign of
+# the nearest-semitone deviation, so the ordinary median is unstable there.
+# The circular branch votes among the wrapped representatives instead. The one
+# side matters: a melody whose notes scatter +0.4 and -0.4 around zero is a
+# spread, not a systematic offset, and its ordinary median is stable.
+TUNING_NEAR_CUT_SHARE = 0.5
+# An exactly even split has no majority side. It is still one mistune when
+# the candidate pitches sit within this span (a +45 c reading and its -48 c
+# representative of the SAME note); a wider split is a melody spread across
+# different notes, and its ordinary median is stable.
+TUNING_NEAR_CUT_SPREAD_ST = 0.15
+# In that branch, the prior toward 0 weighs this share of the take's total
+# (duration x confidence) weight: it picks the smallest representative when
+# the data cost is flat, never over a clear majority.
+TUNING_PRIOR_WEIGHT = 0.02
 # A pitch the key snap may pull when it sits almost exactly between two
 # semitones and neither belongs to the key (the neighbour note above or
 # below IS in it). Beyond ±0.30 the note is a chromatic shade, never a
@@ -78,12 +124,21 @@ class Note:
     confidence: float  # 0..1, mean confidence
     figure: str | None = None  # note figure (see figures.py), None if off-grid
     strength: float = 0.0  # onset accent 0..1 (local RMS vs its neighbours)
-    # signed residual pitch deviation (st, AFTER the global tuning offset:
-    # +0.4 = 40 cents sharp of its semitone). NEVER rewritten by the
-    # key-aware snap: the label a note carries and the mistune it measured
-    # are two facts, and the intonation report reads this one
+    # signed residual pitch deviation (st, after the global tuning offset
+    # was applied when unambiguous; a withheld near-cut offset leaves the
+    # full mistune here: +0.4 = 40 cents sharp of its semitone). The
+    # key-aware snap never erases it: when it moves a label it re-expresses
+    # this residual by the same lean against the new label (clipped), so the
+    # mistune it measured and the label a note carries stay two facts
     # (keys.snap_to_key).
     deviation: float = 0.0
+    # signed residual mistune measured on the high-resolution YIN curve, in
+    # semitones. This is the REPORTING measurement the intonation report
+    # prefers; `deviation` above remains the pYIN-grid measurement the labels
+    # use. None when no fine reading covered the plateau. The key snap shifts
+    # this too when it moves a label, so both stay residual against the label
+    # the note now carries.
+    fine_deviation: float | None = None
     # semitones the key-aware snap moved this note's LABEL toward its lean
     # (0.0 = the reading's own label). Kept apart from `deviation` so a
     # relabelled note stays distinguishable from a plain miss.
@@ -492,15 +547,15 @@ def _is_transition(seg: _Segment, prev, nxt, attacks: Attacks | None) -> bool:
     # vibrato's turn).
     if not _articulated_at_start(seg, attacks):
         return True
-    tail = seg.midis[-min(4, len(seg.midis)) :]
-    if float(tail[-1]) < float(np.max(tail)) - 0.05:
+    tail = seg.midis[-min(TAIL_FRAMES, len(seg.midis)) :]
+    if float(tail[-1]) < float(np.max(tail)) - TAIL_DIP_ST:
         return False  # the tail is coming back DOWN: it settled (vibrato)
     # A SETTLED tail (spread <= 0.5, last frame near the max) is a real short
     # note — the "doubles" melody segments spread exactly 0.0-0.50. A tail
     # still RISING (spread > 0.5, last frame = max) is a glide's rung. (The
     # comparison was once inverted: settled segments were absorbed as
     # transitions and 3 of 4 double-croches vanished.)
-    return float(np.max(tail) - np.min(tail)) > 0.5
+    return float(np.max(tail) - np.min(tail)) > TAIL_SETTLE_ST
 
 
 def _split_between(left: _Segment, run: list[_Segment], right: _Segment, times) -> None:
@@ -851,13 +906,17 @@ def _split_rearticulated(
                 before = before[~np.isnan(before)]
                 if before.size and abs(float(np.median(before)) - n.midi) > SWEEP_MIN_ST:
                     continue
-                around = note_midis[(note_times >= t - 0.08) & (note_times <= t + 0.08)]
+                around = note_midis[
+                    (note_times >= t - CUT_AROUND_S) & (note_times <= t + CUT_AROUND_S)
+                ]
                 around = around[~np.isnan(around)]
                 if not around.size:
                     accepted_cuts.append(t)
                     continue
                 around_ref = float(np.median(around))
-                after = note_midis[(note_times > t + 0.08) & (note_times <= min(n.end, t + 0.30))]
+                after = note_midis[
+                    (note_times > t + CUT_AROUND_S) & (note_times <= min(n.end, t + CUT_AFTER_S))
+                ]
                 after = after[~np.isnan(after)]
                 if not after.size:
                     accepted_cuts.append(t)
@@ -955,16 +1014,17 @@ def interpret(
 
     The evidence is already CLEANED and measured: `VoiceObservation.
     from_signal` owns `clean_pitch`, the attacks and the frame clock, so this
-    function only interprets what it carries — no `sr`, no `min_conf` (both
-    died with the old parameters: `sr` was never read, and the confidence
-    parameter is inert by ADR 0005).
+    function only interprets what it carries — no `sr`, no confidence
+    threshold: the observation owns the sample rate, and ADR 0005 makes
+    confidence inert.
 
     `min_note_s` / `gap_s` / `semitones` keep their defaults HERE because
     notes.py is the ONE writer of the segmentation policy.
 
-    Writing `observation.tuning_offset_st` is this pass's one side effect:
-    the take's systematic offset is measured on candidate plateaus before
-    rounding, and the caller reads it from that same observation.
+    Writing `observation.tuning_offset_st` and `tuning_offset_ambiguous` is
+    this pass's one side effect: the take's systematic offset is measured on
+    candidate plateaus before rounding, and the caller reads both from that
+    same observation; an ambiguous offset is reported, never absorbed.
     """
     track = observation.pitch
     attacks = observation.attacks
@@ -1015,10 +1075,27 @@ def interpret(
 
     # global tuning correction: a singer sits consistently a little flat or
     # sharp — one offset for the whole take, measured on the deviation to
-    # the nearest semitone, applied before rounding (otherwise every note
-    # rounds on the wrong side)
-    offset = _measure_tuning_offset([fp for _, fp in candidates])
-    observation.tuning_offset_st = offset
+    # the nearest semitone, applied before rounding when the estimator can
+    # trust it. Near the semitone cut the offset is reported as ambiguous
+    # and NOT absorbed: applying it to the notes on the other side would
+    # re-key them.
+    tuning = _measure_tuning_offset(
+        [TuningSample(fp, s.duration, s.confidence) for s, fp in candidates]
+    )
+    observation.tuning_offset_st = tuning.offset_st
+    observation.tuning_offset_ambiguous = tuning.ambiguous
+    # The reporting measurement is taken on the same candidate plateaus, but
+    # from the fine curve. A near-cut/untrusted estimate on either side is
+    # withheld so the report falls back to the pYIN-grid offset above rather
+    # than mixing two incompatible references (and never absorbing an offset
+    # the label pass refused).
+    fine_tuning = _measure_fine_tuning(candidates, track)
+    observation.tuning_offset_fine_st = (
+        fine_tuning.offset_st
+        if fine_tuning is not None and not fine_tuning.ambiguous and not tuning.ambiguous
+        else None
+    )
+    offset = 0.0 if tuning.ambiguous else tuning.offset_st
     notes: list[Note] = []
     for s, fp in candidates:
         adjusted = fp - offset
@@ -1051,7 +1128,7 @@ def interpret(
         attacks,
         hz_to_midi(track.hz),
         times,
-        tuning_offset_st=observation.tuning_offset_st,
+        tuning_offset_st=offset,
     )
 
     # temporal snap: center note starts/ends on the frame — the frame clock
@@ -1061,10 +1138,149 @@ def interpret(
     for n in merged:
         n.start = max(0.0, n.start - frame_dt / 2)
         n.end = n.end + frame_dt / 2
+    # the frame shift centered the raw segment boundaries; the attack then
+    # dates the START when it is close enough to be this note's articulation.
+    # Ends stay as the segment released them: an attack dates an onset, never
+    # a release.
+    _anchor_starts(merged, attacks)
     # LAST, and read-only: the doubt is a property of the evidence under a
     # note that already exists, so it can neither create nor remove one
     _mark_voice_doubt(merged, track)
+    # ALSO last and read-only: the high-resolution measurement is a reporting
+    # fact, never an input to segmentation or to the key snap. It runs after
+    # every split/merge so each final plateau gets its own reading.
+    _measure_fine_deviations(merged, track, observation.tuning_offset_fine_st)
+    # The accent of every note is read from the same evidence, ONCE, on the
+    # final list: an earlier pass would miss a note its own splits and merges
+    # created, and the tempo's dotted-pulse reading and meter detection would
+    # then see strength 0.0. Published here, the order is structural instead
+    # of a rule every caller must remember.
+    compute_onset_strengths(observation, merged)
     return merged
+
+
+def _plateau_fine_pitch(
+    track: PitchTrack,
+    start: float,
+    end: float,
+    *,
+    reference: float | None = None,
+    semitones: float = DEFAULT_SEMITONES,
+) -> float | None:
+    """The high-resolution pitch of one plateau, or None when unmeasured.
+
+    Only the frames inside the note's own time span are used, and pYIN's
+    transition mask still excludes ramps and hand-overs. The median is taken
+    on the MIDI scale (not Hz), trimmed around itself exactly like
+    `_Segment.pitch`, so a few edge frames cannot move the plateau.
+
+    `reference` is the coarse pitch pYIN already measured for this plateau.
+    A fine reading farther than `FINE_GUARD_ST` from it is an octave fold or a
+    neighbouring note in the 93 ms window, not a mistune, and is dropped.
+    """
+    fine = getattr(track, "fine_hz", None)
+    if fine is None or len(fine) == 0:
+        return None
+    times = track.times
+    mask = (times >= start) & (times <= end)
+    transition = getattr(track, "transition", None)
+    if transition is not None and len(transition) == len(fine):
+        stable = mask & ~transition
+        if stable.any():
+            mask = stable
+    values = fine[mask]
+    values = values[np.isfinite(values)]
+    if not values.size:
+        return None
+    pitches = hz_to_midi(values)
+    if reference is not None:
+        pitches = pitches[np.abs(pitches - reference) <= FINE_GUARD_ST]
+    if not pitches.size:
+        return None
+    median = float(np.median(pitches))
+    near = pitches[np.abs(pitches - median) <= semitones]
+    return float(np.median(near)) if near.size else median
+
+
+def _measure_fine_tuning(
+    candidates: list[tuple[_Segment, float]], track: PitchTrack
+) -> TuningOffset | None:
+    """The take's tuning offset on the fine curve, with the same estimator."""
+    samples: list[TuningSample] = []
+    for segment, pitch in candidates:
+        measured = _plateau_fine_pitch(track, segment.start, segment.end, reference=pitch)
+        if measured is not None:
+            samples.append(TuningSample(measured, segment.duration, segment.confidence))
+    if not samples:
+        return None
+    return _measure_tuning_offset(samples)
+
+
+def _measure_fine_deviations(
+    notes: list[Note], track: PitchTrack, fine_offset_st: float | None
+) -> None:
+    """Attach each final plateau's fine residual, without touching its label.
+
+    The coarse residual is the reference that keeps a 93 ms window from
+    wandering to a neighbour; the fine offset is the same reference the fine
+    tuning estimate measured. When either is missing the note keeps
+    `fine_deviation = None`, and the intonation report falls back to the
+    pYIN-grid `deviation` for that note. This pass runs BEFORE the key snap;
+    `keys.snap_to_key` shifts the fine residual by the same lean as the
+    coarse one when it moves a label, exactly as `deviation` does (ADR 0041).
+    """
+    if fine_offset_st is None:
+        return
+    for note in notes:
+        measured_label = note.midi  # still the label the measurements share
+        measured = _plateau_fine_pitch(
+            track,
+            note.start,
+            note.end,
+            reference=measured_label + note.deviation,
+        )
+        if measured is None:
+            continue
+        residual = measured - fine_offset_st - measured_label
+        note.fine_deviation = max(-0.5, min(0.5, residual))
+
+
+def _anchor_starts(notes: list[Note], attacks: Attacks | None) -> None:
+    """Move a note start onto its attack when one is close enough.
+
+    The segmenter dates a note at its first stable-pitch frame, which can
+    lead or lag the articulated onset. A strong attack within
+    BOUNDARY_ANCHOR_TOL_S of that frame is the same articulation, and the
+    note's start is dated there; the end is untouched. The tighter window
+    keeps a neighbouring same-pitch repetition's attack (90 ms away on the
+    corpus's aa-aa case) from dating this note: using it moved the start
+    across the truth and lost the note from the match. An attack below
+    BOUNDARY_ANCHOR_MIN_STRENGTH is a vowel onset or an echo, not this
+    articulation: dating a start there opens a spurious rest.
+
+    A move that would start the note before its predecessor's START or after
+    its own end is refused: the anchor refines an existing order, it never
+    invents one. A start may still precede the predecessor's RELEASE by up to
+    ~30 ms (measured on the corpus) — the detected attack can overlap the
+    release of a legato hand-over — but it never reorders the starts.
+    """
+    if attacks is None or not notes or not len(attacks.times):
+        return
+    times = np.asarray(attacks.times, dtype=float)
+    strengths = np.asarray(attacks.strengths, dtype=float)
+    previous_start = -np.inf
+    for note in notes:
+        close = (
+            (times >= note.start - BOUNDARY_ANCHOR_TOL_S)
+            & (times <= note.start + BOUNDARY_ANCHOR_TOL_S)
+            & (strengths >= BOUNDARY_ANCHOR_MIN_STRENGTH)
+        )
+        if close.any():
+            nearby = times[close]
+            start = float(nearby[np.argmin(np.abs(nearby - note.start))])
+            if previous_start <= start < note.end:
+                note.start = start
+        previous_start = note.start
 
 
 def _mark_voice_doubt(notes: list[Note], track: PitchTrack) -> None:
@@ -1090,16 +1306,117 @@ def _mark_voice_doubt(notes: list[Note], track: PitchTrack) -> None:
             n.voice_doubt = True
 
 
-def _measure_tuning_offset(pitches: list[float]) -> float:
-    """Median deviation of the take's pitches to their nearest semitone.
+@dataclass(frozen=True)
+class TuningSample:
+    """One candidate note's raw pitch and the evidence behind it.
 
-    One number for the WHOLE take (a singer's offset is systematic), clipped
-    to ±0.35 st: beyond that the take is transposed or misread, and
-    absorbing it would re-key the melody. Empty input -> 0.
+    `pitch` is float MIDI BEFORE rounding; `duration_s` and `confidence`
+    are the note's own evidence — the weights of the global estimate.
     """
-    if not pitches:
+
+    pitch: float
+    duration_s: float
+    confidence: float
+
+
+@dataclass(frozen=True)
+class TuningOffset:
+    """The take's global tuning offset and whether it may be absorbed.
+
+    `ambiguous` is True when the take sits at the semitone cut or the
+    measured offset is beyond TUNING_OFFSET_MAX_ST. `offset_st` is NEVER
+    clamped: an ambiguous value is reported for the diagnosis, and the
+    interpretation withholds it (absorbing a near-cut offset moves the
+    notes on the other side across their semitone).
+    """
+
+    offset_st: float
+    ambiguous: bool = False
+
+
+def _tuning_weight(sample: TuningSample) -> float:
+    """duration x confidence, clamped to the physical range."""
+    duration = float(sample.duration_s)
+    confidence = float(sample.confidence)
+    if not np.isfinite(duration) or not np.isfinite(confidence):
         return 0.0
-    devs = sorted(p - round(p) for p in pitches)
-    n = len(devs)
-    med = devs[n // 2] if n % 2 else 0.5 * (devs[n // 2 - 1] + devs[n // 2])
-    return max(-TUNING_OFFSET_MAX_ST, min(TUNING_OFFSET_MAX_ST, med))
+    return max(0.0, duration) * min(1.0, max(0.0, confidence))
+
+
+def _measure_tuning_offset(samples: list[TuningSample]) -> TuningOffset:
+    """Measure the take's global offset, and say when it is not absorbable.
+
+    Away from the semitone cut the ordinary median is the stable branch:
+    it keeps the take's central offset and the weights do not move it. When
+    a weighted majority of candidates sit beyond TUNING_OFFSET_MAX_ST ON ONE
+    side, the median's sign is unstable and its offset pulls the minority
+    across the cut; the circular branch unwraps the deviations around the
+    candidates and picks the smallest representative, with duration x
+    confidence weights and a prior toward 0. An exactly even split is one
+    mistune only when its candidate pitches sit within
+    TUNING_NEAR_CUT_SPREAD_ST of each other; a +0.4/-0.4 melody on two
+    different notes is a spread, not an offset. The ordinary median counts
+    every candidate; the weights decide the gate and the circular estimate.
+    The result is never clamped: beyond the bound it is marked ambiguous and
+    the interpretation does not absorb it.
+    """
+    finite = [s for s in samples if np.isfinite(s.pitch)]
+    if not finite:
+        return TuningOffset(0.0, bool(samples))
+    pitches = np.array([s.pitch for s in finite], dtype=float)
+    devs = [float(p) - round(float(p)) for p in pitches]
+    weights = np.array([_tuning_weight(s) for s in finite], dtype=float)
+    total = float(weights.sum())
+    if total <= 0.0:
+        return TuningOffset(0.0, True)
+    deviations = np.asarray(devs, dtype=float)
+    sharp = deviations > TUNING_OFFSET_MAX_ST
+    flat = deviations < -TUNING_OFFSET_MAX_ST
+    sharp_share = float(weights[sharp].sum()) / total
+    flat_share = float(weights[flat].sum()) / total
+    near_cut = max(sharp_share, flat_share) > TUNING_NEAR_CUT_SHARE
+    if (
+        not near_cut
+        and sharp_share > 0.0
+        and abs(sharp_share - flat_share) <= 1e-9
+        and sharp_share + flat_share > TUNING_NEAR_CUT_SHARE
+    ):
+        # The two near-cut sides split evenly and carry a weighted majority:
+        # it is one mistune only when the candidate pitches are one tight
+        # cluster (the +45/+52 straddle), not a +0.4/-0.4 melody spread
+        # across two different notes. A tiny central note must not break it.
+        near = (sharp | flat) & (weights > 0.0)
+        near_pitches = pitches[near]
+        if (
+            near_pitches.size
+            and float(near_pitches.max() - near_pitches.min()) <= TUNING_NEAR_CUT_SPREAD_ST + 1e-9
+        ):
+            near_cut = True
+    if near_cut:
+        return TuningOffset(_circular_tuning_offset(devs, weights), True)
+    ordered = sorted(devs)
+    n = len(ordered)
+    med = ordered[n // 2] if n % 2 else 0.5 * (ordered[n // 2 - 1] + ordered[n // 2])
+    return TuningOffset(float(med), abs(med) > TUNING_OFFSET_MAX_ST)
+
+
+def _circular_tuning_offset(devs: list[float], weights: np.ndarray) -> float:
+    """The weighted circular median near the semitone cut.
+
+    Candidates are the deviations themselves and 0 (the prior's preferred
+    point). The L1 circular cost is robust; duration x confidence weights
+    decide the side a long confident note votes for; the prior toward 0
+    picks the smaller representative when the data cost ties, and the
+    smallest |offset| among exact cost ties.
+    """
+    deviations = np.asarray(devs, dtype=float)
+    candidates = np.unique(np.concatenate([deviations, [0.0]]))
+    total = float(weights.sum())
+    costs = np.empty(len(candidates), dtype=float)
+    for i, candidate in enumerate(candidates):
+        diff = np.abs(deviations - candidate)
+        distance = np.minimum(diff, 1.0 - diff)
+        costs[i] = float(np.dot(weights, distance)) + TUNING_PRIOR_WEIGHT * total * abs(candidate)
+    close = np.isclose(costs, float(costs.min()), rtol=0.0, atol=1e-12)
+    tied = candidates[close]
+    return float(tied[np.argmin(np.abs(tied))])

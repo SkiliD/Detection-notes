@@ -26,18 +26,19 @@
 // take sounds over the first.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { audioCounts, watchAudio } from "./audio.mjs";
-import { audioState, chooseFile, sleep, startBrowser } from "./browser.mjs";
+import { audioState, chooseFile, sleep, startBrowser, workDir } from "./browser.mjs";
 import { hold, press } from "./keys.mjs";
 import { tonesWav } from "./tone.mjs";
 
 const WEB = fileURLToPath(new URL("..", import.meta.url));
-const STRINGS = JSON.parse(await readFile(join(WEB, "strings.json"), "utf8")).fr;
+const CATALOG = JSON.parse(await readFile(join(WEB, "strings.json"), "utf8"));
+const STRINGS = CATALOG.fr;
+const STRINGS_EN = CATALOG.en;
 
 // A take long enough for four different seeks to land apart: every tone
 // re-attacks after a silence, so the page reads separate notes and the roll
@@ -118,6 +119,7 @@ async function checkpoint(page) {
 }
 
 const CLOCK = /^\d+:\d{2},\d$/;
+const CLOCK_ANY = /^\d+:\d{2}[.,]\d$/;
 
 /** `m:ss,d` as seconds; the page writes a comma in French. */
 function secondsOf(text) {
@@ -126,11 +128,15 @@ function secondsOf(text) {
 }
 
 /** The second a seek sentence names, or NaN. */
-function seekSeconds(status) {
-  const prefix = STRINGS.seek_at.split("{time}")[0];
+function seekSecondsIn(status, strings) {
+  const prefix = strings.seek_at.split("{time}")[0];
   if (!status.startsWith(prefix)) return Number.NaN;
   const time = status.slice(prefix.length).trim().replace(/\.$/, "");
-  return CLOCK.test(time) ? secondsOf(time) : Number.NaN;
+  return CLOCK_ANY.test(time) ? secondsOf(time) : Number.NaN;
+}
+
+function seekSeconds(status) {
+  return seekSecondsIn(status, STRINGS);
 }
 
 /** Invariants 1 and 2, at every step of the sequence. */
@@ -160,7 +166,7 @@ function assertClock(state, label) {
   );
 }
 
-const work = await mkdtemp(join(tmpdir(), "v2m-gestures-"));
+const work = await workDir("v2m-gestures-");
 const take = join(work, "gestes.wav");
 await writeFile(take, tonesWav({ parts: PARTS }));
 
@@ -259,12 +265,46 @@ test("a legal gesture sequence keeps one graph, one source and one clock", async
     `Home left the clock at ${home.pos}, not at the take's start`,
   );
 
+  // 6b. The seek sentence survives a language switch: it names the SAME
+  // second in the other language's clock, not the generic "playing" line.
+  const homeSecond = seekSeconds(home.status);
+  assert.ok(Number.isFinite(homeSecond), `Home did not name a seek: ${home.status}`);
+  await page.evaluate("document.querySelector('#lang').click()");
+  let translated = "";
+  for (let waited = 0; waited < 3000; waited += 50) {
+    translated = await page.evaluate("document.querySelector('#status').textContent.trim()");
+    if (translated.startsWith(STRINGS_EN.seek_at.split("{time}")[0])) break;
+    await sleep(50);
+  }
+  assert.ok(
+    translated.startsWith(STRINGS_EN.seek_at.split("{time}")[0]),
+    `the seek sentence did not translate: ${translated}`,
+  );
+  const translatedSecond = seekSecondsIn(translated, STRINGS_EN);
+  assert.ok(
+    Number.isFinite(translatedSecond) && Math.abs(translatedSecond - homeSecond) <= 0.11,
+    `the translated seek names ${translatedSecond} s, not ${homeSecond} s: ${translated}`,
+  );
+  await page.evaluate("document.querySelector('#lang').click()");
+  for (let waited = 0; waited < 3000; waited += 50) {
+    if ((await page.evaluate("document.querySelector('#status').textContent.trim()")).startsWith(
+      STRINGS.seek_at.split("{time}")[0],
+    )) {
+      break;
+    }
+    await sleep(50);
+  }
+
   // 7. Space, again with nothing focused: the same press stops the take and
   //    releases every resource it opened.
   await page.evaluate("document.activeElement.blur()");
   await press(page, "Space");
   const stopped = await after("Space stops", { delta: 0 });
-  assert.equal(stopped.status, STRINGS.stopped, "Space stops: the page did not say it stopped");
+  assert.equal(
+    stopped.status,
+    STRINGS.listened,
+    "Space stops: the page did not say the listen ended",
+  );
   assert.equal(stopped.live, 0, `Space stops: ${stopped.live} sources kept sounding`);
   assert.equal(stopped.open, 0, `Space stops: ${stopped.open} audio graphs stayed open`);
   assert.equal(stopped.shown, false, "Space stops: the clock stayed on screen");

@@ -8,8 +8,8 @@
 // be missing from the artifact — and each of them is invisible from here.
 //
 // So this script reads the PUBLISHED url, over the network, exactly as a
-// visitor's browser would: the headers, the two files the page cannot work
-// without, the demo that runs the real chain, and the language switch, which
+// visitor's browser would: the headers, the entry point and words the page
+// cannot work without, the demo that runs the real chain, and the language switch, which
 // only moves once the page's own `strings.json` fetch has landed. It is run by
 // `pages.yml` right after `deploy-pages`, never by the checkout's own tests.
 import assert from "node:assert/strict";
@@ -60,9 +60,10 @@ assert.equal(typeOf(page), "text/html", `the page is served as "${typeOf(page)}"
 const markup = await page.text();
 assert.ok(markup.includes('id="demo"'), "the published markup has no demo button");
 
-// The two files the page cannot work without, read from the PUBLISHED origin
-// and at the url the page itself would resolve — which is what makes a project
-// site under `/Detection-notes/` fail here instead of in a visitor's console.
+// The entry point and the words the page cannot work without, read from the
+// PUBLISHED origin and at the url the page itself would resolve — which is what
+// makes a project site under `/Detection-notes/` fail here instead of in a
+// visitor's console. A missing imported module is caught by the driven demo.
 const script = await fetch(new URL("app.js", pageUrl));
 assert.equal(script.status, 200, "app.js is missing from the deployment");
 assert.match(

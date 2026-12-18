@@ -93,6 +93,19 @@ def test_the_detector_chord_scores_reach_the_report_untouched():
     assert reported["alternative_scores"] == [c.score for c in detected.alternatives]
 
 
+def test_an_ambiguous_tuning_offset_is_published_only_when_true():
+    """An unambiguous export stays byte-identical: no new false key."""
+    result = _result()
+    assert "tuning_offset_ambiguous" not in report_dict(result)
+
+    result.tuning_offset_st = 0.45
+    result.tuning_offset_ambiguous = True
+    reported = report_dict(result)
+
+    assert reported["tuning_offset_cents"] == 45.0
+    assert reported["tuning_offset_ambiguous"] is True
+
+
 def test_a_chord_without_alternatives_exports_an_empty_score_list():
     """No rival means no score to read, never a missing key or a fake zero."""
     result = _result()

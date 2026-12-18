@@ -1,8 +1,9 @@
 """The key snap LIVE: live notes snap as soon as they are confirmed, the way
 `keys.snap_to_key` does offline.
 
-Offline absorbs the global tuning offset BEFORE rounding, the live rounds
-its raw median: the same plateau read by two roundings is THE dominant
+Offline absorbs its global tuning offset BEFORE rounding when the estimator
+trusts it (a near-cut offset is withheld), the live rounds its raw median:
+the same plateau read by two roundings is THE dominant
 family of ±1 label gaps between the live counter and the JSON (measured
 on the real takes: 19/37, 10/24, 13/21). The live snap, applied at each
 note's close by `core.live_grid.publish` (the sole owner of the live

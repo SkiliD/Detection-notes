@@ -111,5 +111,46 @@ def test_no_plot_widget_falls_back_to_pyqtgraphs_grey():
         assert "ink_plot(" in body or "setTextPen" in body, (
             f"{name} paints pyqtgraph's default grey whatever the palette"
         )
-    home = (GUI / "home_page.py").read_text(encoding="utf-8")
-    assert "setTextPen" in home, "the coherence chart lost its themed axis numbers"
+    settings = (GUI / "settings_dialog.py").read_text(encoding="utf-8")
+    assert "setTextPen" in settings, "the coherence chart lost its themed axis numbers"
+
+
+def test_a_theme_switch_reaches_the_roll_through_its_own_verb():
+    """The roll re-inks itself from the NEW tokens: one verb, no window probe.
+
+    A roll built under the night palette keeps its old axis pen until it is
+    repainted; `retheme()` is what makes the light palette's ink reach it,
+    and it redraws the SAME notes rather than an empty grid.
+    """
+    from v2m.core.notes import Note
+    from v2m.gui.roll import PianoRoll
+
+    app = qt_app()
+    widgets.set_theme("dark")
+    app.setStyleSheet(widgets.theme_stylesheet())
+    roll = PianoRoll()
+    try:
+        roll.set_notes([Note(0.0, 0.5, 60, 0.9), Note(0.6, 1.0, 64, 0.9)])
+        widgets.set_theme("light")
+        app.setStyleSheet(widgets.theme_stylesheet())
+
+        roll.retheme()
+
+        painted = roll.getPlotItem().getAxis("left").textPen().color().name().lower()
+        assert painted == widgets.TEXT_DIM.lower(), (
+            f"the roll kept {painted}, not the light palette's {widgets.TEXT_DIM}"
+        )
+        assert len(roll._bar_items) == 2  # the same reading, not an empty grid
+    finally:
+        roll.deleteLater()
+        widgets.set_theme("dark")
+
+
+def test_the_window_never_reaches_into_a_rolls_internals():
+    """The roll repaints through its own verb; the window holds no probe."""
+    from v2m.gui import main_window
+
+    source = Path(main_window.__file__).read_text(encoding="utf-8")
+    for reach in ("_last_notes", "_live_preview", "_render_selection"):
+        assert reach not in source, f"MainWindow reaches into a roll's {reach}"
+

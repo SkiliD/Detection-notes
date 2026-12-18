@@ -24,6 +24,23 @@ const { startBrowser, servePage, sleep } = await import("./browser.mjs");
 const WEB = fileURLToPath(new URL("..", import.meta.url));
 const STRINGS = JSON.parse(await readFile(join(WEB, "strings.json"), "utf8"));
 
+/**
+ * The first non-loopback IPv4 address, preferring a private LAN over APIPA.
+ *
+ * A machine can list a Tailscale or other APIPA interface first, and a
+ * 169.254.x.x address is link-local: Chrome cannot open a page there. A
+ * private LAN address is the useful origin; if only a link-local one exists,
+ * the browser-side mapping below still gives it a working route.
+ */
+function lanAddress() {
+  const addresses = Object.values(networkInterfaces())
+    .flat()
+    .filter((entry) => entry.family === "IPv4" && !entry.internal);
+  return addresses.find((entry) => !entry.address.startsWith("169.254.")) ?? addresses[0] ?? null;
+}
+
+const LAN = lanAddress();
+
 // The three refusals a reader can act on. An unmapped name keeps the neutral
 // sentence, and the Python suite pins that fallback in the source.
 const REFUSALS = [
@@ -107,6 +124,7 @@ const brokenWorklet = `
 `;
 
 let driver = null;
+let insecureDriver = null;
 let insecureServer = null;
 
 async function page() {
@@ -114,8 +132,24 @@ async function page() {
   return driver;
 }
 
+/** A browser whose LAN URL keeps its insecure origin but routes to loopback. */
+async function insecurePage() {
+  return startBrowser({
+    root: WEB,
+    width: 1200,
+    height: 900,
+    // A firewall or system proxy can refuse an inbound connection to the
+    // machine's own LAN address, which says nothing about the secure-context
+    // guard. Keep the URL's origin and map only its transport.
+    args: LAN
+      ? [`--host-resolver-rules=MAP ${LAN.address} 127.0.0.1`, "--no-proxy-server"]
+      : [],
+  });
+}
+
 test.after(async () => {
   if (driver) await driver.close();
+  if (insecureDriver) await insecureDriver.close();
   if (insecureServer) await new Promise((done) => insecureServer.close(done));
 });
 
@@ -194,22 +228,26 @@ test("a dead output and a broken worklet name their own stage", async () => {
 
 test("a page outside a secure context says so, and the console says why", async (t) => {
   // The one refusal no stub can produce: the browser hides
-  // `navigator.mediaDevices` on plain http, so the page must be SERVED from an
-  // address that is not loopback. Chrome treats 127.0.0.1 as secure, which is
-  // exactly why every other check here can run on it.
-  const lan = Object.values(networkInterfaces())
-    .flat()
-    .find((entry) => entry.family === "IPv4" && !entry.internal);
-  if (!lan) {
-    t.skip("no non-loopback IPv4 address to serve a plain-http origin from");
+  // `navigator.mediaDevices` on plain http, so the page must have a
+  // non-loopback ORIGIN. Chrome treats 127.0.0.1 as secure, which is exactly
+  // why every other check here can run on it.
+  if (!LAN) {
+    t.skip("no non-loopback IPv4 address to use as a plain-http origin");
     return;
   }
-  const driver = await page();
-  insecureServer = await servePage(WEB, "0.0.0.0");
+  insecureDriver = await insecurePage();
+  const driver = insecureDriver;
+  insecureServer = await servePage(WEB);
   await driver.send("Page.navigate", {
-    url: `http://${lan.address}:${insecureServer.address().port}/`,
+    url: `http://${LAN.address}:${insecureServer.address().port}/`,
   });
   await loaded(driver);
+  assert.equal(await driver.evaluate("isSecureContext"), false, "the LAN origin is secure");
+  assert.equal(
+    await driver.evaluate("Boolean(navigator.mediaDevices)"),
+    false,
+    "mediaDevices is exposed on the insecure origin",
+  );
   const { status, language, said } = await sing(driver);
   assert.equal(status, STRINGS[language].error_insecure, `an insecure page reads as "${status}"`);
   assert.match(said, /capture failed \[microphone\]: insecure context:/, `no console line: ${said}`);

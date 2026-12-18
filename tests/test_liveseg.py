@@ -84,6 +84,26 @@ def test_staged_attack_keeps_its_strength():
     assert seg.notes[1].strength == pytest.approx(1.0)
 
 
+def test_an_attack_on_a_weak_voiced_frame_still_opens_the_note():
+    """The level slice can be quiet at an onset; the attack is the evidence.
+
+    With the stream's history-corrected slice, the frame carrying a note's
+    attack can be marked weak (the slice sits before the energy arrives).
+    Dropping it left the first frames for the generic pending path, so the
+    note existed but lost its articulation and its accent.
+    """
+    seg = LiveNoteSegmenter()
+    seg.push(0.0, _hz(67), attack=True, strength=0.8, weak=True)
+    t = 0.01
+    while t < 0.30:
+        seg.push(t, _hz(67))
+        t += 0.01
+    seg.flush(0.35)
+    assert len(seg.notes) == 1
+    assert seg.notes[0].articulated
+    assert seg.notes[0].strength == pytest.approx(0.8)
+
+
 def test_short_blip_ignored():
     """A 40 ms blip does not become a note."""
     seg = LiveNoteSegmenter()
@@ -176,6 +196,15 @@ def test_active_note_end_never_before_start():
 def test_nan_ignored():
     seg = LiveNoteSegmenter()
     _feed(seg, float("nan"), 0.0, 0.30)
+    seg.flush(0.30)
+    assert seg.notes == []
+
+
+def test_inf_is_muted_like_nan():
+    # +-inf is not a pitch: the voiced test is math.isfinite, the same rule
+    # the JS port applies (Number.isFinite) — the two engines must agree
+    seg = LiveNoteSegmenter()
+    _feed(seg, float("inf"), 0.0, 0.30)
     seg.flush(0.30)
     assert seg.notes == []
 
@@ -518,6 +547,7 @@ def test_a_desynced_pending_window_raises_instead_of_truncating():
     seg.pending_midis.pop()
     with pytest.raises(ValueError):
         seg.push(0.21, _hz(64))
+
 
 def test_memory_and_attack_log_stay_bounded():
     """MEMORY_S / MAX_ATTACKS / CLEAN_FRAMES: the buffers that MUST stay

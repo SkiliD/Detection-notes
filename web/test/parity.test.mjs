@@ -2,24 +2,23 @@
 //
 // `file.test.mjs` proves the file path works on two tones any YIN can find; it
 // cannot say whether the port DECIDES what the desktop decides once the audio
-// has a glide, a re-attack and a breath in it. `tests/data/parity.wav` is that
-// phrase and `tests/reference/parity.json` is the desktop's live chain read
+// has a glide, a re-attack, a breath and a low C2 in it. `tests/data/parity.wav`
+// is that phrase and `tests/reference/parity.json` is the desktop's live chain read
 // over the very same file (`scripts/export_web_fixtures.py` writes both), so
 // this is the one check that holds the two implementations to one reading of
 // one piece of audio. `tests/web_matrix` replays it in all three engines.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const { chooseFile, download, startBrowser } = await import("./browser.mjs");
+const { chooseFile, download, startBrowser, workDir } = await import("./browser.mjs");
 const { readArchive } = await import("./archive.mjs");
 const { PARITY_GOLDEN, PARITY_TAKE, assertParity } = await import("./parity.mjs");
 
 const WEB = fileURLToPath(new URL("..", import.meta.url));
-const WORK = await mkdtemp(join(tmpdir(), "v2m-parity-"));
+const WORK = await workDir("v2m-parity-");
 
 let driver = null;
 async function page() {

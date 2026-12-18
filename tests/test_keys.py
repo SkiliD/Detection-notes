@@ -84,9 +84,7 @@ def test_a_near_tie_exposes_its_margin_and_names_its_runner_up():
     assert key_margin(close) == pytest.approx(0.0203)
     assert key_is_close(close) is True
 
-    clear = KeyResult(
-        KeyCandidate("C", "major", 0.91), [KeyCandidate("A", "minor", 0.74)]
-    )
+    clear = KeyResult(KeyCandidate("C", "major", 0.91), [KeyCandidate("A", "minor", 0.74)])
     assert key_is_close(clear) is False
 
     alone = KeyResult(KeyCandidate("C", "major", 0.0), [])
@@ -172,6 +170,35 @@ def test_ambiguous_out_of_scale_note_resolves_toward_its_lean():
     sharp_fsharp = [_one(66, 0.05)]  # a chromatic shade: untouched
     assert snap_to_key(sharp_fsharp, key) == 0
     assert sharp_fsharp[0].midi == 66
+
+
+def test_a_snapped_note_shifts_its_fine_measurement_with_the_label():
+    """The fine report reading follows the label the snap chose.
+
+    The note is 40 cents flat of F#, so it leans down to F: the fine residual
+    was -0.4 against F# and must become +0.5 (clipped) against F, exactly as
+    the coarse residual does. A note with no fine reading stays None: the
+    report then falls back to pYIN for that note.
+    """
+    key = detect_key(_notes_from_midis([(60, 0.4), (64, 0.4), (67, 0.4)])).best
+    measured = [_one(66, -0.4)]
+    measured[0].fine_deviation = -0.4
+    unread = [_one(66, -0.4)]
+    assert snap_to_key(measured + unread, key) == 2
+    assert measured[0].midi == 65 and measured[0].snap_st == -1.0
+    assert measured[0].deviation == 0.5
+    assert measured[0].fine_deviation == 0.5
+    assert unread[0].midi == 65 and unread[0].deviation == 0.5
+    assert unread[0].fine_deviation is None
+
+    # the symmetric move: an F# 40 cents SHARP leans up to G, so a +0.4
+    # fine residual becomes -0.5 against the new label.
+    upward = [_one(66, 0.4)]
+    upward[0].fine_deviation = 0.4
+    assert snap_to_key(upward, key) == 1
+    assert upward[0].midi == 67 and upward[0].snap_st == 1.0
+    assert upward[0].deviation == -0.5
+    assert upward[0].fine_deviation == -0.5
 
 
 def test_mistuned_scale_degree_keeps_its_measured_mistune():

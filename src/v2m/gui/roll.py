@@ -231,6 +231,7 @@ class PianoRoll(pg.PlotWidget):
                 "left": PitchAxis(orientation="left"),
                 "bottom": SecondAxis(orientation="bottom"),
             },
+            enableMenu=False,
         )
         self.setBackground(widgets.BG_APP)
         ink_plot(self)
@@ -268,7 +269,7 @@ class PianoRoll(pg.PlotWidget):
         # arrow keys navigate the selection on a selectable roll, so the
         # roll must be able to take focus when a bar is pressed
         self.setFocusPolicy(pg.QtCore.Qt.FocusPolicy.StrongFocus)
-        # playhead: an orange vertical line + a glowing marker on the notes
+        # playhead: an orange vertical line + a marker on the notes
         self._play_line = pg.InfiniteLine(
             angle=90, movable=False, pen=pg.mkPen((255, 150, 60), width=1.6)
         )
@@ -290,6 +291,21 @@ class PianoRoll(pg.PlotWidget):
         item = plot_item(self)
         item.setLabel("left", note, color=widgets.TEXT_DIM)
         item.setLabel("bottom", time, units="s", color=widgets.TEXT_DIM)
+
+    def retheme(self) -> None:
+        """Re-ink this roll from the current palette, keeping what it holds.
+
+        A theme switch replaces the shared tokens behind every brush, pen and
+        axis string, and the roll paints from them: the SAME notes are
+        re-rendered (a forced rebuild, not a diff), and the live preview and
+        the selection are redrawn with them. The roll owns that knowledge, so
+        no window has to reach into `_last_notes` or `_render_selection`.
+        """
+        self.setBackground(widgets.BG_APP)
+        ink_plot(self)
+        self.set_notes(self._last_notes, force=True)
+        self.set_live_preview(self._live_preview)
+        self._render_selection()
 
     def _move_playhead(self, t: float) -> None:
         """Place the playhead line + marker on the timeline and show them."""

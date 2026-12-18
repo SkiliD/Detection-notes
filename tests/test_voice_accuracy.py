@@ -4,7 +4,7 @@ The `voicetruth` harness synthesizes a voice whose every note is known
 (portamentos, consonants, vibrato, noise) and compares what the chain
 detects against that truth. These tests pin the non-regression thresholds:
 
-- OFFLINE segmentation is exact on all 19 cases — before the attack
+- OFFLINE segmentation is exact on all 30 cases — before the attack
   detection and the transition rules, a 90 ms glissando turned 6 sung
   notes into 10, and a held note with vibrato counted 19 "attacks";
 - the attack evidence never degrades geometry alone;
@@ -346,6 +346,42 @@ def test_offline_probes_pin_onsets_pitch_and_fine_vibrato():
         assert acc.exact, (name, acc.line())
 
 
+def _corpus_error_means() -> tuple[float, float, float, float]:
+    """Mean onset/release errors (ms), worst onset and worst release."""
+    onset = release = 0.0
+    matched = 0
+    worst = worst_end = 0.0
+    for name in sorted(CASES):
+        acc = _offline(name, True)
+        assert acc.exact, (name, acc.line())
+        onset += acc.mean_start_ms * acc.matched
+        release += acc.mean_end_ms * acc.matched
+        worst = max(worst, acc.worst_start_ms)
+        worst_end = max(worst_end, acc.worst_end_ms)
+        matched += acc.matched
+    assert matched == sum(len(truth) for truth, _ in CASES.values())
+    return onset / matched, release / matched, worst, worst_end
+
+
+def test_offline_starts_are_anchored_on_the_attacks():
+    """The corpus's starts sit on the strong attacks: mean absolute onset at
+    most 6 ms, worst at most 80 ms, mean release at most 27 ms, worst release
+    at most 70 ms, every case exact. The ends keep the segment's release — an
+    attack dates a start, not an offset.
+
+    The A/B pilot (2026-12-07, one observation read with and without
+    `_anchor_starts`) measured mean absolute onset 18.29 ms without the anchor
+    and 4.88 ms with it: 108 of the 123 notes better, 7 at most 10 ms worse,
+    8 unchanged, while the release error stayed at 26.02 ms. Removing the
+    anchor fails these bounds.
+    """
+    onset, release, worst, worst_end = _corpus_error_means()
+    assert onset <= 6.0, onset
+    assert release <= 27.0, release
+    assert worst <= 80.0, worst
+    assert worst_end <= 70.0, worst_end
+
+
 def test_descending_glide_leaves_no_duplicate():
     """A DESCENDING glissando reads like the ascending one: the starting
     note ends at the hand-over (the arrival's consonant belongs to it) and
@@ -672,13 +708,15 @@ def test_live_confirmation_latency_stays_under_120ms():
 # ---------------------------------------------------------------------------
 
 
-def test_real_take_segmentation_does_not_drift():
+def test_real_take_segmentation_does_not_drift(tmp_path):
     """An automatic net against segmentation drift on chant.wav: the
     fingerprint (--compare of the diagnostic) is replayed HERE, at every
     suite run, against the fingerprint recorded beside the take
     (<audio>.golden.json). Any difference (tempo, meter, key, every note,
     every rest) fails THIS test — no need to remember to run the script.
-    The take is gitignored: skipped when absent.
+    The take is gitignored: skipped when absent. The replay runs on a
+    private copy, so parallel workers share neither the take's golden nor
+    its evidence cache.
     """
     from v2m.core import audio_io
     from v2m.core.audit import (
@@ -691,14 +729,18 @@ def test_real_take_segmentation_does_not_drift():
     audio = Path(__file__).resolve().parents[1] / "chant.wav"
     if not audio.exists():
         pytest.skip("chant.wav absent (gitignored, regenerable) — drift not replayed")
-    golden = load_golden(str(audio))
-    if golden is None:  # narrowed to dict by the skip (pyright: assert)
+    golden_file = audio.with_suffix(".golden.json")
+    if not golden_file.exists():
         pytest.skip("no golden fingerprint for chant.wav — run the script --golden once")
+    private = tmp_path / audio.name
+    private.write_bytes(audio.read_bytes())
+    (tmp_path / golden_file.name).write_bytes(golden_file.read_bytes())
+    golden = load_golden(str(private))
     assert golden is not None
     res = analyze_signal(
-        audio_io.load_file(str(audio)),
+        audio_io.load_file(str(private)),
         audio_io.SR,
-        source=str(audio),
+        source=str(private),
         opts=AnalyzeOptions(),
     )
     diffs = compare_fingerprints(golden, segmentation_fingerprint(res))

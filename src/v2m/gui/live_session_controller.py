@@ -313,11 +313,21 @@ class LiveSessionController:
 
     # -- the replay queue ----------------------------------------------------
 
-    def enqueue_replay(self, stem_name: str | None) -> None:
-        """Queue one take's cross-check replay (no duplicates, real stems)."""
-        if not stem_name or stem_name in self._queue:
+    def enqueue_replay(self, stem_name: str | None, *, front: bool = False) -> None:
+        """Queue one take's cross-check replay (no duplicates, real stems).
+
+        `front` restores a replay interrupted by a file analysis ahead of the
+        takes already waiting: the interrupted take keeps its chronological
+        turn instead of being replayed after them.
+        """
+        if not stem_name:
             return
-        self._queue.append(stem_name)
+        if front:
+            if stem_name in self._queue:
+                self._queue.remove(stem_name)
+            self._queue.insert(0, stem_name)
+        elif stem_name not in self._queue:
+            self._queue.append(stem_name)
 
     def replay_queue(self) -> list[str]:
         return list(self._queue)

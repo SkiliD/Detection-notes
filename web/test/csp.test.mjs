@@ -3,7 +3,8 @@
 //
 // The page is a static folder with no CDN, no inline script and no eval, so the
 // policy can be the narrow one: everything from `'self'`, plus the ONE `blob:`
-// the audio worklet is built from in memory (`app.js`). A policy that is too
+// the audio worklet is built from in memory (`app.js`) and the ONE loopback
+// companion origin the opt-in checkbox asks (`companion.js`). A policy that is too
 // wide is a promise nobody checked; a policy that is too narrow breaks the page
 // in the one place a test that only reads the DOM never looks. So the same file
 // does both halves: it pins the exact directives, and it DRIVES the page — a
@@ -12,9 +13,8 @@
 // browser's own log is read for a refusal.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,6 +27,7 @@ import {
   sleep,
   startBrowser,
   traceRows,
+  workDir,
 } from "./browser.mjs";
 import { tonesWav } from "./tone.mjs";
 
@@ -53,7 +54,7 @@ function loggedRefusals(driver) {
     .map((entry) => `${entry.source}: ${entry.text}`);
 }
 
-const work = await mkdtemp(join(tmpdir(), "v2m-csp-"));
+const work = await workDir("v2m-csp-");
 const TONE = join(work, "tone.wav");
 await writeFile(TONE, tonesWav({ parts: [{ hz: 440, seconds: 1.2 }, { hz: 0, seconds: 0.2 }] }));
 
@@ -75,24 +76,54 @@ test.after(async () => {
   if (driver) await driver.close();
 });
 
-test("the policy is 'self' plus one blob:, and nothing wider", () => {
+const COMPANION_ORIGIN = "http://127.0.0.1:8765";
+const CONNECT_DIRECTIVE = `connect-src 'self' ${COMPANION_ORIGIN}`;
+
+test("the policy is 'self' plus one blob: and the loopback companion, and nothing wider", () => {
   const policy = declaredPolicy();
+  const directives = policy
+    .split(";")
+    .map((directive) => directive.trim())
+    .filter(Boolean);
   for (const directive of [
     "default-src 'self'",
     "script-src 'self' blob:",
     "worker-src 'self' blob:",
+    CONNECT_DIRECTIVE,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
   ]) {
-    assert.ok(policy.includes(directive), `the policy lost "${directive}": ${policy}`);
+    assert.ok(directives.includes(directive), `the policy lost "${directive}": ${policy}`);
   }
+  assert.equal(
+    directives.length,
+    7,
+    `the policy carries an unexpected directive: ${directives.join("; ")}`,
+  );
+  assert.equal(
+    directives.filter((directive) => directive.startsWith("connect-src")).length,
+    1,
+    `the policy declares connect-src more than once: ${policy}`,
+  );
   assert.ok(
     !/unsafe-inline|unsafe-eval/i.test(policy),
     `the policy allows an escape hatch: ${policy}`,
   );
   assert.ok(!policy.includes("*"), `the policy allows a wildcard: ${policy}`);
-  assert.ok(!/https?:/i.test(policy), `the policy allows a remote origin: ${policy}`);
+  // The companion origin is the ONLY remote origin the policy opens, and it
+  // is open to `connect-src` alone: remove that exact directive before the
+  // wider remote check so a second http(s) origin cannot hide behind it.
+  const withoutCompanion = directives.filter((directive) => directive !== CONNECT_DIRECTIVE);
+  assert.ok(
+    !/https?:/i.test(withoutCompanion.join("; ")),
+    `the policy allows a remote origin beyond the loopback companion: ${policy}`,
+  );
+  assert.equal(
+    policy.split(COMPANION_ORIGIN).length - 1,
+    1,
+    `the loopback companion origin appears outside connect-src: ${policy}`,
+  );
   assert.ok(
     !policy.includes("frame-ancestors"),
     `frame-ancestors is ignored in a <meta> (HTTP header only) — do not pretend it here: ${policy}`,

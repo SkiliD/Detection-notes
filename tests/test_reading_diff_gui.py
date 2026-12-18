@@ -235,7 +235,7 @@ def test_a_manual_correction_clears_the_diff(qapp, monkeypatch):
     [
         ("correct", "CorrectPitchIntent", "correction", "ui status note corrected"),
         ("move", "MoveNoteIntent", "move", "ui status note moved"),
-        ("delete", "DeleteNotesIntent", "deletion", "ui status notes deleted"),
+        ("delete", "DeleteNotesIntent", "deletion", "ui status notes deleted one"),
     ],
 )
 def test_direct_note_edits_share_successful_publication(

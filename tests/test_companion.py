@@ -1,7 +1,7 @@
 """Contract tests for the loopback companion (`v2m serve`).
 
-The contract is what a CLIENT codes against — a script today, since the shipped
-page has no companion client — so it is exercised over a REAL
+The contract is what a CLIENT codes against — the page's opt-in client
+(`web/companion.js`) and any script on this machine — so it is exercised over a REAL
 loopback socket on port 0 rather than by calling the handler's methods: the
 status codes, the CORS headers and the preflight are part of the promise, and a
 unit call would never prove them.
@@ -40,8 +40,9 @@ from v2m.core import companion
 
 PAGE_ORIGIN = "https://page.example"
 REPO = Path(__file__).resolve().parents[1]
-# What `v2m serve` answers; a shipped page naming one is the client the READMEs,
-# ADR 0042 and `companion.py`'s docstring all say does not exist.
+# What `v2m serve` answers. Only `web/companion.js` may name routes: it speaks
+# `/health` and `/analyze` for the opt-in checkbox; `/render` and `/compare`
+# still have no page client.
 COMPANION_ROUTES = ("/health", "/analyze", "/render", "/compare")
 
 
@@ -604,12 +605,17 @@ def test_an_internal_failure_leaves_one_line_naming_the_route(
     assert logged == [f"v2m serve: {route} failed: RuntimeError: engine exploded"]
 
 
-# --- the page ships no client: the promise both READMEs make ------------------
+# --- one opt-in client, one home: `web/companion.js` ---------------------------
 
 
-def _page_files() -> list[Path]:
-    """Every file under `web/`: the page, its Node harness and its fixtures."""
-    return sorted(path for path in (REPO / "web").rglob("*") if path.is_file())
+def _shipped_page_files() -> list[Path]:
+    """Every shipped file under `web/`, without the Node harness and fixtures."""
+    web = REPO / "web"
+    return sorted(
+        path
+        for path in web.rglob("*")
+        if path.is_file() and path.relative_to(web).parts[0] != "test"
+    )
 
 
 # A client names a route inside a STRING: `"/health"`, `` `${base}/analyze` ``,
@@ -625,27 +631,42 @@ def _companion_routes_named(text: str) -> list[str]:
     return sorted({f"/{route}" for route in _ROUTE_IN_STRING.findall(text)})
 
 
-def test_no_file_under_web_names_a_companion_route():
-    """A page that posts to `v2m serve` is the client neither README promises.
+def test_only_the_companion_module_names_companion_routes():
+    """The opt-in client has ONE home; no other shipped file may call the server.
 
-    The prose (both READMEs, ADR 0042, `companion.py`'s docstring) cannot stop a
-    `fetch("/analyze")` from landing in `web/app.js`, so every file under `web/`
-    is read here instead: `v2m serve` stays a surface for scripts.
+    Both READMEs, ADR 0042 and `companion.py`'s docstring describe the one
+    opt-in client in `web/companion.js`, which asks `/health` then `/analyze`
+    only after the singer checks the box. A second `fetch("/analyze")` landing
+    in `web/app.js` or a capture module would bypass that gate, so every shipped
+    file under `web/` is read here; the Node harness under `web/test/` is free
+    to name the routes in its fake-fetch checks.
     """
-    files = _page_files()
+    files = _shipped_page_files()
     assert len(files) >= 10, f"the net read no page source: {files}"
-    offenders = []
+    named: dict[str, list[str]] = {}
     for path in files:
         routes = _companion_routes_named(path.read_text(encoding="utf-8"))
         if routes:
-            offenders.append(f"{path.relative_to(REPO)}: {', '.join(routes)}")
-    assert not offenders, (
-        f"web/ names companion routes: {offenders} — `v2m serve` is a script "
-        "surface, not a page feature (README, ADR 0042)"
+            named[path.relative_to(REPO).as_posix()] = routes
+    assert set(named) == {"web/companion.js"}, (
+        f"companion routes have another home: {named} — only web/companion.js "
+        "may call `v2m serve` on the page's behalf (README, ADR 0042)"
     )
+    assert named["web/companion.js"] == ["/analyze", "/health"]
 
 
-def test_the_no_client_net_refuses_a_page_that_calls_the_companion():
+def test_the_companion_client_targets_the_default_loopback_port():
+    """The client speaks to the default port; the visible copy names none."""
+    source = (REPO / "web" / "companion.js").read_text(encoding="utf-8")
+    assert f'COMPANION_URL = "http://{companion.HOST}:{companion.DEFAULT_PORT}"' in source
+    strings = json.loads((REPO / "web" / "strings.json").read_text(encoding="utf-8"))
+    for language, values in strings.items():
+        copy = " ".join(value for key, value in values.items() if key.startswith("companion_"))
+        assert str(companion.DEFAULT_PORT) not in copy, f"{language} copy pins a default port"
+        assert companion.HOST not in copy and "localhost" not in copy
+
+
+def test_the_companion_route_net_refuses_another_shipped_file_that_calls_the_companion():
     """The detector's own bite: a quoted URL counts, a word or prose does not."""
     text = (
         "const base = `http://127.0.0.1:${port}`;\n"
@@ -658,3 +679,16 @@ def test_the_no_client_net_refuses_a_page_that_calls_the_companion():
     assert _companion_routes_named(
         "renderNotes(); compareNotes(); // second stop/render/start\n"
     ) == []
+    # A planted client in another shipped file is named by the same net.
+    files = {
+        "web/index.html": (REPO / "web" / "index.html").read_text(encoding="utf-8"),
+        "web/app.js": (REPO / "web" / "app.js").read_text(encoding="utf-8")
+        + "\nfetch(`http://127.0.0.1:8765/analyze`);\n",
+        "web/companion.js": (REPO / "web" / "companion.js").read_text(encoding="utf-8"),
+    }
+    named = {
+        name: routes
+        for name, text in files.items()
+        if (routes := _companion_routes_named(text))
+    }
+    assert set(named) == {"web/app.js", "web/companion.js"}

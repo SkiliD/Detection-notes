@@ -26,6 +26,7 @@ CHORD_TEMPLATES: dict[str, tuple[int, ...]] = {
 }
 
 BASS_BONUS = 0.05  # added to the normalized score when root is the bass note
+CHORD_MIN_COVERAGE = 0.5  # a chord must explain at least half the sounding weight
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,9 @@ def detect_chord_segments(
     """
     if len(notes) < min_notes:
         return []
+    notes = list(notes)
     t_end = max(n.end for n in notes)
+    scanner = _OverlapScanner(notes)
     out: list[tuple[float, float, ChordCandidate]] = []
     t = 0.0
     while t < t_end:
@@ -119,8 +122,7 @@ def detect_chord_segments(
                 midi=n.midi,
                 confidence=n.confidence,
             )
-            for n in notes
-            if n.start < t + segment_s and n.end > t
+            for n in (notes[i] for i in scanner.window(t, t + segment_s))
         ]
         res = _classify(_histogram(window), window, top_k) if len(window) >= min_notes else None
         if res is not None:
@@ -153,7 +155,7 @@ def _classify(histogram: np.ndarray, notes, top_k: int) -> ChordResult | None:
             mask[(root + np.asarray(intervals)) % 12] = 1.0
             # coverage = share of sounding weight inside the template
             coverage = float(weights[mask == 1].sum())
-            if coverage < 0.5:  # a chord must explain at least half the music
+            if coverage < CHORD_MIN_COVERAGE:
                 continue
             score = coverage + (BASS_BONUS if root == bass_pc else 0.0)
             scored.append(ChordCandidate(NOTE_NAMES[root], quality, round(score, 3)))
@@ -180,6 +182,39 @@ def _pc_of(name: str) -> int:
     return NOTE_NAMES.index(name)
 
 
+class _OverlapScanner:
+    """Incremental overlap of the notes with increasing `[t0, t1)` spans.
+
+    `window(t0, t1)` returns the indices of the notes overlapping the span,
+    in note order — the SAME subsequence a full scan over all notes would
+    filter out, so downstream sums keep their exact order (and floats).
+    With start-sorted notes (the pipeline's order) each note enters the
+    active set once and leaves once, so the total work is proportional to
+    the overlaps actually reported, not spans × notes. Unsorted input falls
+    back to the full scan, keeping the result identical either way.
+    """
+
+    def __init__(self, notes) -> None:
+        self.notes = list(notes)
+        self.starts = [float(n.start) for n in self.notes]
+        self.sorted = all(
+            self.starts[i] <= self.starts[i + 1] for i in range(len(self.starts) - 1)
+        )
+        self._active: list[int] = []
+        self._next = 0
+
+    def window(self, t0: float, t1: float) -> list[int]:
+        if not self.sorted:
+            return [i for i, n in enumerate(self.notes) if n.start < t1 and n.end > t0]
+        while self._next < len(self.notes) and self.starts[self._next] < t1:
+            self._active.append(self._next)
+            self._next += 1
+        # spans only move forward: a note whose end passed t0 overlaps no
+        # later span either, so it leaves the active set for good
+        self._active = [i for i in self._active if self.notes[i].end > t0]
+        return list(self._active)
+
+
 def detect_chord_progression(
     notes,
     grid,
@@ -203,16 +238,19 @@ def detect_chord_progression(
     if measure_s <= 0:
         return []
 
+    notes = list(notes)
+    scanner = _OverlapScanner(notes)
     raw: list[tuple[int, int, ChordCandidate]] = []
     for m in range(1, num_measures + 1):
         m0 = (m - 1) * measure_s
         m1 = m * measure_s
         inside = []
-        for n in notes:
+        # the scanner's own condition is the overlap (start < m1, end > m0)
+        for i in scanner.window(m0, m1):
+            n = notes[i]
             ov = min(n.end, m1) - max(n.start, m0)
-            if ov > 0:
-                # clipped clone so the histogram weights the overlap only
-                inside.append(type(n)(start=m0, end=m0 + ov, midi=n.midi, confidence=n.confidence))
+            # clipped clone so the histogram weights the overlap only
+            inside.append(type(n)(start=m0, end=m0 + ov, midi=n.midi, confidence=n.confidence))
         if len(inside) < min_notes:
             continue
         res = _classify(_histogram(inside), inside, top_k)

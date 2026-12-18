@@ -254,7 +254,7 @@ def test_every_stacked_page_keeps_its_bottom_reachable(win, qapp):
     AND inside the viewport once the page is scrolled down."""
     _resize(win, qapp, 900, 560)
     probes = {
-        "home": ("btn_lang", "calibration_card"),
+        "home": ("btn_live", "btn_settings"),
         "live": ("btn_stop_live", "details_toggle"),
         "finder": ("btn_toggle", "keys"),
     }
@@ -503,7 +503,7 @@ def test_a_long_key_line_is_never_clipped_in_the_summary_facts_or_status(
     """
     from types import SimpleNamespace
 
-    from v2m.core.i18n import format_number, key_fact_text, tr
+    from v2m.core.i18n import format_number, key_fact_text, note_count, tr
     from v2m.core.keys import KeyCandidate, KeyResult
     from v2m.core.notes import Note
     from v2m.core.pipeline import AnalysisResult
@@ -552,7 +552,7 @@ def test_a_long_key_line_is_never_clipped_in_the_summary_facts_or_status(
 
     long_key = doubled_key_fact_text(result.key)
     expected_status = tr("ui status live ready").format(
-        bpm=120, key=long_key, n=len(result.notes)
+        bpm=120, key=long_key, count=note_count(len(result.notes))
     )
     summary = page.label_summary
     facts = page.results._values["key key"]
@@ -571,7 +571,7 @@ def test_a_long_key_line_is_never_clipped_in_the_summary_facts_or_status(
     _assert_label_shows_its_whole_line(
         summary,
         tr("ui summary facts").format(
-            notes=len(result.notes),
+            count=note_count(len(result.notes)),
             duration=format_number(result.duration_s, 1),
             tempo="120 BPM",
             key=long_key,

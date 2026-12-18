@@ -290,13 +290,16 @@ def test_the_window_writes_the_wav_before_the_artifacts_and_the_pdf(
         win.close()
 
 
-def test_the_window_never_announces_a_failed_pdf(qapp, monkeypatch, tmp_path):
-    """A failed engraving warns, costs no artifact, and never appears in the
-    announcement — the disk is the only truth."""
+@pytest.mark.parametrize("error_type", [PdfExportError, PdfToolMissing])
+def test_the_window_never_announces_a_failed_or_missing_pdf(
+    qapp, monkeypatch, tmp_path, error_type
+):
+    """A failed or unavailable engraving warns, costs no artifact, and never
+    appears in the announcement — the disk is the only truth."""
     from v2m.gui import main_window as mw
 
     def broken_pdf(stem) -> None:
-        raise PdfExportError("engraving tool fell over")
+        raise error_type("engraving tool fell over")
 
     monkeypatch.setattr(te, "engrave_pdf", broken_pdf)
 

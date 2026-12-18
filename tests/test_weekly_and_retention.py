@@ -30,7 +30,7 @@ from v2m.core import coherence as coh
 from v2m.core import replay
 from v2m.core import retention as ret
 from v2m.core import weekly as wk
-from v2m.core.i18n import get_language, set_language, tr
+from v2m.core.i18n import agreed_count, get_language, set_language, tr
 from v2m.core.replay import engine_fingerprint
 
 
@@ -305,6 +305,31 @@ def test_weekly_text_renders_every_section(tmp_path):
     assert "2026-S39" in text
     assert "morning" in text
     assert "20260921" in text
+    assert "1 session, 2 takes, 20 audited notes, 0 suspects" in text
+
+
+def test_the_weekly_day_row_agrees_on_one_take():
+    set_language("fr")
+    data = {
+        "takes": 1,
+        "health": [],
+        "windows": [],
+        "days": [
+            {
+                "date": "20260921",
+                "sessions": 1,
+                "takes": 1,
+                "checked": 1,
+                "suspects": 0,
+                "rate_per_100": 0.0,
+            }
+        ],
+        "regression": None,
+    }
+    text = wk.weekly_text(data)
+    assert "1 session, 1 prise, 1 note contrôlée, 0 suspects" in text
+    assert "prise(s)" not in text
+    assert "note(s)" not in text
 
 
 def test_weekly_text_empty_when_no_data():
@@ -312,6 +337,29 @@ def test_weekly_text_empty_when_no_data():
     assert "No data yet" in wk.weekly_text(
         {"takes": 0, "health": [], "windows": [], "days": [], "regression": None}
     )
+
+
+def test_the_window_rate_is_locale_safe_in_french():
+    # a window's suspect rate goes through format_number like every decimal:
+    # a raw f-string would print "12.5" in a French recap
+    original = get_language()
+    try:
+        set_language("fr")
+        text = wk.weekly_text(
+            {
+                "takes": 2,
+                "health": [],
+                "windows": [
+                    {"window": "morning", "takes": 2, "suspect_rate": 12.5, "contour_rate": 0.4}
+                ],
+                "days": [],
+                "regression": None,
+            }
+        )
+        assert "12,5" in text, text
+        assert "12.5" not in text, text
+    finally:
+        set_language(original)
 
 
 def test_the_recap_musicxml_carries_the_text_as_lyrics(tmp_path):
@@ -443,12 +491,15 @@ def test_an_old_journal_final_count_without_a_source_is_unknown(tmp_path):
     )
     expected_row = tr("coh week row").format(
         week=trend[0]["week"],
-        takes=trend[0]["takes"],
+        takes=agreed_count(trend[0]["takes"], "unit take one", "unit take many"),
         rate=f"{trend[0]['contour_rate'] * 100:.0f}%",
-        live=20,
+        live=agreed_count(20, "unit live note one", "unit live note many"),
         final="-",
     )
     assert expected_row in text
+    assert "1 prise" in expected_row
+    assert "20 notes directes" in expected_row
+    assert "(s)" not in expected_row
     assert "None" not in text
 
 
@@ -542,3 +593,20 @@ def test_a_take_without_sidecar_is_always_due_for_replay(tmp_path, monkeypatch):
         },
     )
     assert mod.main([str(tmp_path), "--changed"]) == 0  # no crash, replayed
+
+
+def test_the_weekly_health_rows_are_the_coherence_week_rows():
+    # one owner for the week row: the recap prints exactly what the
+    # coherence page renders (same i18n key, same localized percent)
+    set_language("fr")
+    w = {
+        "week": "2026-S39",
+        "takes": 2,
+        "contour_rate": 0.4,
+        "live_notes": 20,
+        "final_notes": 40,
+        "stems": [],
+    }
+    data = {"takes": 2, "health": [w], "windows": [], "days": [], "regression": None}
+    text = wk.weekly_text(data)
+    assert coh.week_row_text(w) in text

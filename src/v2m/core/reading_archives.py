@@ -73,9 +73,11 @@ def parse_reading_report(path: Path | str) -> AnalysisResult | None:
 
     The archive's error vocabulary is silence: a missing/corrupt file and a
     document `reading_document` refuses are both "this archive cannot be
-    offered as a reading", so the panel simply has fewer candidates. The
-    shared reader owns the row rule, tempo and effective duration; this
-    adapter only builds the result the compare needs.
+    offered as a reading", so the panel simply has fewer candidates.
+    The shared reader owns the row rule, tempo and effective duration; this
+    adapter only builds the result the compare needs. A reading document does
+    not carry the tuning fields, so this comparison-only result leaves them
+    at their defaults.
     """
     report = read_report(path)
     if report is None:

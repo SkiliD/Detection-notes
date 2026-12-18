@@ -236,6 +236,7 @@ def test_coherence_csv_next_to_the_take(tmp_path):
         "start_s", "duration_s", "midi", "inner_range_st",
         "secondary_plateau_s", "secondary_plateau_start_s",
         "secondary_plateau_midi", "secondary_plateau_offset_st",
+        "note_index",
     ]
     # clean melody: one row per suspect, header alone when none
     rep = json.loads(open(tmp_path / "prise.json", encoding="utf-8").read())
@@ -243,6 +244,33 @@ def test_coherence_csv_next_to_the_take(tmp_path):
     for row, s in zip(rows[1:], rep["coherence"]["suspects"], strict=True):
         assert float(row[0]) == s["start_s"]
         assert int(row[2]) == s["midi"]
+
+
+def test_a_degraded_reading_reaches_the_report(tmp_path):
+    """A lost derivation travels to the JSON; a clean reading keeps it out."""
+    from v2m.core.grid import BeatGrid
+    from v2m.core.keys import KeyCandidate, KeyResult
+    from v2m.core.notes import Note
+    from v2m.core.pipeline import AnalysisResult
+    from v2m.core.tempo import TempoResult
+
+    def reading():
+        return AnalysisResult(
+            source="synthetic",
+            duration_s=2.0,
+            notes=[Note(0.2, 0.7, 60, 0.9)],
+            tempo=TempoResult(bpm=120.0, beats=np.arange(0.0, 2.0, 0.5)),
+            key=KeyResult(KeyCandidate("C", "major", 0.9), []),
+            grid=BeatGrid(120.0),
+        )
+
+    degraded = reading()
+    degraded.degraded = ("rests",)
+    rep = export_result(degraded, tmp_path / "take")
+    assert rep["degraded"] == ["rests"]
+
+    # a clean reading publishes no key: its export keeps every byte it had
+    assert "degraded" not in export_result(reading(), tmp_path / "clean")
 
 
 def test_wav_file_roundtrip(tmp_path):
@@ -257,27 +285,49 @@ def test_wav_file_roundtrip(tmp_path):
 
 
 def test_threshold_policy_has_one_owner():
-    """The analysis thresholds have ONE policy: pipeline FILE_CONF / LIVE_CONF.
+    """The remaining thresholds have ONE owner; min_conf is retired.
 
-    The regression to refuse: a default rewritten locally (the GUI
-    hardcoded its own 0.6, the CLI and LiveTake theirs) — changing the
+    The regression to refuse: a default rewritten locally — changing the
     policy would become a copy hunt. min_note_s belongs to notes.py (the
     domain), bpm_range to tempo.py (the fallback is its trade): the CLI
-    and the dataclass read them, nobody rewrites them.
+    and the dataclass read them, nobody rewrites them. The inert
+    confidence threshold (ADR 0005) is gone from every layer instead of
+    masquerading as a knob.
     """
+    import inspect
+
     from v2m import cli
     from v2m.core.live_session import LiveTake
     from v2m.core.notes import DEFAULT_MIN_NOTE_S
-    from v2m.core.pipeline import FILE_CONF, LIVE_CONF, AnalyzeOptions
+    from v2m.core.observation import VoiceObservation, clean_pitch
+    from v2m.core.pipeline import AnalyzeOptions
     from v2m.core.tempo import BPM_RANGE
 
-    assert AnalyzeOptions().min_conf == FILE_CONF
     assert AnalyzeOptions().min_note_s == DEFAULT_MIN_NOTE_S
     assert AnalyzeOptions().bpm_range == BPM_RANGE
-    assert LiveTake().min_conf == LIVE_CONF
+    assert not hasattr(AnalyzeOptions(), "min_conf")
+    assert not hasattr(LiveTake(), "min_conf")
+    assert "min_conf" not in inspect.signature(clean_pitch).parameters
+    assert "min_conf" not in inspect.signature(VoiceObservation.from_signal).parameters
     parser = cli.build_parser()
     analyzed = parser.parse_args(["analyze", "x.wav"])
     live = parser.parse_args(["live"])
-    assert analyzed.min_conf == FILE_CONF
     assert analyzed.min_note == int(DEFAULT_MIN_NOTE_S * 1000)
-    assert live.min_conf == LIVE_CONF
+    assert not hasattr(analyzed, "min_conf")
+    assert not hasattr(live, "min_conf")
+
+
+def test_retired_min_conf_flag_is_refused():
+    """`--min-conf` is unknown: argparse refuses it on both commands."""
+    import pytest
+
+    from v2m import cli
+
+    parser = cli.build_parser()
+    for argv in (
+        ["analyze", "x.wav", "--min-conf", "0.5"],
+        ["live", "--min-conf", "0.5"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 2

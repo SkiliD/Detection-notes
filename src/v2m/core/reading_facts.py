@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .chords import (
     ChordResult,
@@ -30,6 +31,9 @@ from .notes import Note
 from .observation import VoiceObservation
 from .rests import Rest, detect_rests
 from .tempo import TempoResult
+
+if TYPE_CHECKING:
+    from .pipeline import AnalysisResult
 
 # Two gaps are "the same silence" when their edges agree to a microsecond —
 # far below a frame, and exactly equal when an edit left the timing alone.
@@ -49,6 +53,30 @@ class ReadingFacts:
     num_measures: int = 0
     progression: list = field(default_factory=list)
     rests: list[Rest] = field(default_factory=list)
+    # the note-derived facts that DEGRADED instead of failing the reading
+    # (today: "rests"); empty on a clean one
+    degraded: tuple[str, ...] = ()
+
+    def apply_to(self, result: AnalysisResult) -> None:
+        """Write every derived fact onto one analysis result in place.
+
+        The ten field assignments (including the two renames `positions` ->
+        `note_positions` and `progression` -> `chord_progression`) live here
+        only: `pipeline.interpret_observation` and
+        `edits.refresh_result_facts` both call this method, so a derived field
+        cannot reach one path and miss the other. The fields the callers own
+        (notes, pitch, observation, duration, tempo, raw notes) are untouched.
+        """
+        result.key = self.key
+        result.chord = self.chord
+        result.chord_segments = self.chord_segments
+        result.grid = self.grid
+        result.meter = self.meter
+        result.note_positions = self.positions
+        result.num_measures = self.num_measures
+        result.chord_progression = self.progression
+        result.rests = self.rests
+        result.degraded = self.degraded
 
 
 def facts_from_notes(
@@ -116,11 +144,15 @@ def facts_from_notes(
     stage("progress rests")
     # breaths between phrases, written as rests on the score. An addition,
     # never a prerequisite: any failure here degrades to no rests at all
-    # instead of costing the analysis the user already waited for.
+    # instead of costing the analysis the user already waited for — and it is
+    # NAMED, not swallowed: `degraded` travels to the result and the report,
+    # because a restless score is not the same signal as a restful one.
+    degraded: tuple[str, ...] = ()
     try:
         rests = detect_rests(notes, grid, observation=observation)
     except (TypeError, ValueError, AttributeError):
         rests = []
+        degraded = ("rests",)
     if observation is None:
         _keep_known_breaths(rests, previous_rests)
 
@@ -134,6 +166,7 @@ def facts_from_notes(
         num_measures=num_measures,
         progression=progression,
         rests=rests,
+        degraded=degraded,
     )
 
 

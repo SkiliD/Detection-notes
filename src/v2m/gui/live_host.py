@@ -92,10 +92,9 @@ class LiveHost(Protocol):
     input_device_fell_back: bool
     _active_input_label: str
 
-    # keeping the results page consistent: edits, auditions, the expected note
+    # keeping the results page consistent: edits and auditions
     _sync_edit_history: Callable[[], None]
     _apply_audition_transition: Callable[..., None]
-    _refresh_expected_note: Callable[[float], None]
 
     # the deferred replay: its worker and the verb that pumps its queue
     _replay_worker: ReplayWorker | None

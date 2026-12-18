@@ -25,6 +25,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 from v2m.core import coherence as coh
+from v2m.core.continuity import Suspect
 from v2m.core.i18n import set_language
 
 
@@ -433,13 +434,137 @@ def test_the_health_chart_draws_the_weeks_and_hides_when_empty(qapp, monkeypatch
     try:
         win.page_home.show_coherence()
         assert not win.page_home.health_plot.isHidden(), "the chart must show with weeks"
-        assert win.page_home._snapshot.health_weeks[0]["contour_rate"] == pytest.approx(0.45)
+        snapshot = win.page_home.settings_dialog.snapshot
+        assert snapshot is not None
+        assert snapshot.health_weeks[0]["contour_rate"] == pytest.approx(0.45)
         # no data at all: the plot hides, the invite is the honest answer
         (tmp_path / coh.JOURNAL_NAME).unlink()
         win.page_home.show_coherence()
         assert win.page_home.health_plot.isHidden()
     finally:
         win.close()
+
+
+def test_the_health_plot_is_built_when_coherence_opens(qapp, monkeypatch, tmp_path):
+    """Window construction and theme passes leave the hidden chart unbuilt."""
+    from v2m.gui import main_window as mw
+
+    monkeypatch.setattr(coh, "LIVE_TAKES_DIR", tmp_path)
+    win = mw.MainWindow()
+    try:
+        dialog = win.page_home.settings_dialog
+        assert dialog._health_plot is None
+        win.retranslate()
+        win.page_home.refresh_theme()
+        win.page_home.retheme()
+        assert dialog._health_plot is None
+
+        win.page_home.show_coherence()
+        plot = dialog._health_plot
+        assert plot is not None
+        assert win.page_home.health_plot is plot
+        assert plot.window() is dialog
+    finally:
+        win.close()
+
+
+def _audit(
+    stem: str,
+    *,
+    checked: int = 5,
+    verify_ok: bool = True,
+    contour_rate: float | None = 0.5,
+    suspects: list[dict] | None = None,
+) -> coh.TakeAudit:
+    return coh.TakeAudit(
+        stem=stem,
+        date="20260921",
+        clock="090000",
+        epoch_s=1.0,
+        suspects=[Suspect.from_report(row) for row in (suspects or [])],
+        checked=checked,
+        verify_ok=verify_ok,
+        contour_rate=contour_rate,
+    )
+
+
+def test_week_detail_text_renders_takes_suspects_and_missing_stems():
+    set_language("en")
+    week = {
+        "week": "2026-S39",
+        "stems": ["clean", "sus", "div", "gone1", "gone2"],
+    }
+    suspects = [
+        {
+            "midi": 60,
+            "inner_range_st": 1.234,
+            "secondary_plateau_s": 0.5,
+            "secondary_plateau_start_s": 1.25,
+            "secondary_plateau_offset_st": 2.5,
+            "secondary_plateau_midi": 62,
+        },
+        {
+            "midi": 64,
+            "inner_range_st": 2.0,
+            "secondary_plateau_s": 0.3,
+            "secondary_plateau_start_s": None,
+            "secondary_plateau_offset_st": None,
+            "secondary_plateau_midi": None,
+        },
+    ]
+    takes = [
+        _audit("clean", checked=5, contour_rate=0.5),
+        _audit("sus", checked=10, contour_rate=0.4, suspects=suspects),
+        _audit("div", checked=4, verify_ok=False, contour_rate=None),
+        _audit("other", checked=7, contour_rate=0.7),
+    ]
+
+    status = coh.week_detail_status(week)
+    assert status == "Week 2026-S39: 5 replayed takes — detail shown in the coherence follow-up."
+    assert coh.week_detail_text(week, takes) == "\n".join(
+        [
+            status,
+            "",
+            "  clean  5  — clean  (50%)",
+            "  sus  10  20.00/100  2 suspects",
+            "    midi  60  span 1.23st  plateau 0.50s at 1.25s → midi 62 (+2.50st)",
+            "    midi  64  span 2.00st  plateau 0.30s → midi ? (?)",
+            "  div  4  — DIVERGING ARTIFACTS (WAV/JSON, see verify)",
+            "  (2)",
+        ]
+    )
+
+
+def test_week_detail_text_names_a_week_with_no_matching_take_and_formats_french():
+    set_language("fr")
+    week = {"week": "2026-S40", "stems": ["gone"]}
+    assert coh.week_detail_status(week) == (
+        "Semaine 2026-S40 : 1 prise rejouée — détail affiché dans le suivi de cohérence."
+    )
+    assert coh.week_detail_text(week, []).splitlines() == [
+        coh.week_detail_status(week),
+        "",
+        "Cette semaine n’a pas de prise rejouée.",
+    ]
+    suspect = {
+        "midi": 60,
+        "inner_range_st": 1.5,
+        "secondary_plateau_s": 0.25,
+        "secondary_plateau_start_s": 1.25,
+        "secondary_plateau_offset_st": -2.5,
+        "secondary_plateau_midi": 58,
+    }
+    one = _audit("one", checked=3, contour_rate=0.2, suspects=[suspect])
+    text = coh.week_detail_text({"week": "2026-S41", "stems": ["one"]}, [one])
+    assert "  one  3  33,33/100  1 suspect" in text
+    assert "    midi  60  portée 1,50st  plateau 0,25s à 1,25s → midi 58 (-2,50st)" in text
+
+
+def test_week_detail_text_and_status_are_empty_without_replayed_stems():
+    week = {"week": "2026-S42", "stems": []}
+    assert coh.week_detail_status(week) == ""
+    assert coh.week_detail_text(week, []) == ""
+    assert coh.week_detail_text({"week": "2026-S42"}, []) == ""
 
 
 def test_clicking_a_week_shows_that_weeks_takes(qapp, monkeypatch, tmp_path):
@@ -492,12 +617,15 @@ def test_clicking_a_week_shows_that_weeks_takes(qapp, monkeypatch, tmp_path):
             button=lambda: Qt.MouseButton.LeftButton,
             scenePos=lambda: QPointF(1, 50),  # week index 1 (the second point)
         )
-        win.page_home._on_health_clicked(ev)
+        win.page_home.settings_dialog.on_health_clicked(ev)
         text = win.page_home.coherence_text.toPlainText()
         # the clicked week's take is listed BY STEM (the per-take lines under
         # the session table), the other week's take is absent
         assert second in text, "the clicked week's take is missing"
         assert first not in text, "another week bled into it"
+        snapshot = win.page_home.settings_dialog.snapshot
+        assert snapshot is not None
+        assert text == coh.week_detail_text(snapshot.health_weeks[1], snapshot.takes)
     finally:
         win.close()
 

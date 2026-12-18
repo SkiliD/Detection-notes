@@ -24,22 +24,24 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 /** Every class the layout has a rule for, plus the two edges of the wide one. */
 export const RESOLUTIONS = [
   // A small phone: the narrowest window the page claims to support.
-  { name: "phone 320", width: 320, height: 640, wrap: 292, tools: "static", mastheadTop: 40 },
+  // The colophon line sits under the deck at EVERY class; the classes below
+  // pin the measure, the masthead's padding and the two halves.
+  { name: "phone 320", width: 320, height: 640, wrap: 296, mastheadTop: 24 },
   // The common phone, portrait.
-  { name: "phone 390", width: 390, height: 844, wrap: 362, tools: "static", mastheadTop: 40 },
-  // Just under the 620 px query: the pills have left the title's corner.
-  { name: "small 600", width: 600, height: 900, wrap: 572, tools: "static", mastheadTop: 40 },
+  { name: "phone 390", width: 390, height: 844, wrap: 366, mastheadTop: 24 },
+  // Under the 620 px query: the masthead and the sections tighten.
+  { name: "small 600", width: 600, height: 900, wrap: 576, mastheadTop: 24 },
   // A phone held SIDEWAYS: a HEIGHT class, where the header is trimmed.
-  { name: "landscape 812x375", width: 812, height: 375, wrap: 720, tools: "absolute", mastheadTop: 20 },
+  { name: "landscape 812x375", width: 812, height: 375, wrap: 720, mastheadTop: 16 },
   // The first wide pixel: the measure is already wider than a column and has
   // not yet reached `--measure-wide`.
-  { name: "wide edge 1000", width: 1000, height: 800, wrap: 928, tools: "absolute", mastheadTop: 46 },
+  { name: "wide edge 1000", width: 1000, height: 800, wrap: 952, mastheadTop: 48 },
   // The measure is capped from here on.
-  { name: "laptop 1280", width: 1280, height: 900, wrap: 1040, tools: "absolute", mastheadTop: 46 },
+  { name: "laptop 1280", width: 1280, height: 900, wrap: 1040, mastheadTop: 48 },
   // The width the screenshot is taken at.
-  { name: "desk 1600", width: 1600, height: 1000, wrap: 1040, tools: "absolute", mastheadTop: 46 },
+  { name: "desk 1600", width: 1600, height: 1000, wrap: 1040, mastheadTop: 48 },
   // An ultra-wide screen: the paper must not stretch with it.
-  { name: "ultrawide 2560", width: 2560, height: 1440, wrap: 1040, tools: "absolute", mastheadTop: 46 },
+  { name: "ultrawide 2560", width: 2560, height: 1440, wrap: 1040, mastheadTop: 48 },
 ];
 
 /** The smallest a control may be clicked with, in CSS pixels. */
@@ -54,6 +56,19 @@ const MEASURE = `(() => {
   const box = (selector) => {
     const element = document.querySelector(selector);
     return element ? Math.round(element.getBoundingClientRect().height) : -1;
+  };
+  // The two halves' boxes: the wide page sets the notes beside the roll, the
+  // narrow one under it, and only their painted edges can say which happened.
+  const at = (selector) => {
+    const element = document.querySelector(selector);
+    if (!element) return null;
+    const r = element.getBoundingClientRect();
+    return {
+      left: Math.round(r.left),
+      top: Math.round(r.top),
+      right: Math.round(r.right),
+      bottom: Math.round(r.bottom),
+    };
   };
   // The controls are the SHARED enumeration in controls.mjs: the same list
   // pins the floor in craft-floor.test.mjs, including the notes scroller's
@@ -78,7 +93,12 @@ const MEASURE = `(() => {
     deck: px(".deck"),
     mastheadHeight: box(".masthead"),
     mastheadTop: parseInt(getComputedStyle(document.querySelector(".masthead")).paddingTop, 10),
-    tools: getComputedStyle(document.querySelector(".tools")).position,
+    // The colophon line is under the deck at every class: its TOP starts at or
+    // below the deck's bottom, and its box stays inside the measure.
+    deckBox: at(".deck"),
+    toolsBox: at(".tools"),
+    live: at(".live"),
+    sheet: at(".sheet"),
     rows: document.querySelectorAll("tbody tr").length,
     short: controls.filter((control) => control.box < ${TAP_FLOOR}).map((control) => control.name + "=" + control.box + "px"),
     spills,
@@ -109,18 +129,59 @@ async function main() {
         wrong.push(`the page scrolls sideways (${facts.scroll} px of content in ${facts.window})`);
       }
       if (facts.wrap !== size.wrap) wrong.push(`the measure is ${facts.wrap} px, not ${size.wrap}`);
-      if (facts.tools !== size.tools) wrong.push(`the pills are ${facts.tools}, not ${size.tools}`);
+      if (!facts.deckBox || !facts.toolsBox) {
+        wrong.push("the deck or the colophon line is missing");
+      } else if (facts.toolsBox.top < facts.deckBox.bottom - 1) {
+        wrong.push(
+          `the masthead's words start at ${facts.toolsBox.top} px, above the deck ending at ${facts.deckBox.bottom}`,
+        );
+      } else if (facts.toolsBox.right > facts.window + 1) {
+        wrong.push(`the masthead's words end at ${facts.toolsBox.right} px, past the window`);
+      }
       if (facts.mastheadTop !== size.mastheadTop) {
         wrong.push(`the masthead pads ${facts.mastheadTop} px, not ${size.mastheadTop}`);
       }
       if (facts.deck > facts.wrap) {
         wrong.push(`the deck overflows its column (${facts.deck} px in ${facts.wrap})`);
       }
+      // The page's own wide query is the only owner of the boundary; the
+      // measurement states both sides of it, 1000 px included.
+      const side = size.width >= 1000;
+      const halves = facts.live && facts.sheet;
+      if (!halves) wrong.push("the live half or the notes half is missing");
+      else if (side) {
+        if (facts.sheet.left < facts.live.right) {
+          wrong.push(
+            `the notes start at ${facts.sheet.left} px, inside the roll's column ending at ${facts.live.right}`,
+          );
+        }
+        if (Math.abs(facts.sheet.top - facts.live.top) > 1) {
+          wrong.push(
+            `the halves do not start level (roll at ${facts.live.top} px, notes at ${facts.sheet.top})`,
+          );
+        }
+      } else {
+        if (facts.sheet.top < facts.live.bottom - 1) {
+          wrong.push(
+            `the notes start at ${facts.sheet.top} px, above the roll's end at ${facts.live.bottom}`,
+          );
+        }
+        if (facts.sheet.left !== facts.live.left) {
+          wrong.push(
+            `the stacked halves do not share their left edge (roll ${facts.live.left} px, notes ${facts.sheet.left} px)`,
+          );
+        }
+      }
       if (facts.rows < 1) wrong.push("the demo take produced no notes");
       if (facts.short.length) wrong.push(`controls under ${TAP_FLOOR} px: ${facts.short.join(", ")}`);
       if (facts.spills.length) wrong.push(`content past the right edge: ${facts.spills.join(", ")}`);
       if (wrong.length) problems.push(`${size.name} (${size.width}×${size.height}): ${wrong.join("; ")}`);
-      else console.log(`${size.name}: ${facts.window} px, measure ${facts.wrap} px, ${facts.rows} notes`);
+      else {
+        console.log(
+          `${size.name}: ${facts.window} px, measure ${facts.wrap} px, ${facts.rows} notes, ` +
+            (side ? "notes beside the roll" : "notes under the roll"),
+        );
+      }
     }
 
     // Cross-class facts, which no single size can state: the prose keeps its

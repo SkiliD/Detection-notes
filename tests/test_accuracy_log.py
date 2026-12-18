@@ -54,3 +54,20 @@ def test_record_take_json_shape_is_stable(tmp_path: Path):
     e = data[0]
     assert set(e) == {"date", "duration_s", "bpm", "n_notes", "mean_cents", "notes"}
     assert set(e["notes"][0]) == {"midi", "name", "name_fr", "cents"}
+
+
+def test_add_without_onset_keeps_a_point_of_a_different_midi():
+    # an unknown onset never merges, but it must not DROP the sample either:
+    # the point list and the onset list stay parallel for the plot
+    from v2m.core.accuracy import AccuracyHistory
+
+    h = AccuracyHistory()
+    h.add(60, 10.0, onset=0.5)
+    h.add(64, 20.0, onset=None)  # different midi, unknown onset
+    assert h.points == [(60, 10.0), (64, 20.0)]
+    assert len(h.onsets) == len(h.points)
+    assert h.means == {60: 10.0, 64: 20.0}
+    # a later real onset starts a fresh point even after the unknown one
+    h.add(64, 30.0, onset=1.0)
+    assert h.points[-1] == (64, 30.0)
+    assert h.onsets[-1] == 1.0

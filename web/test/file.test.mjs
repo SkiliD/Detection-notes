@@ -13,18 +13,17 @@
 // own writer can read has proven nothing about what the reader downloads.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const { chooseFile, download, startBrowser } = await import("./browser.mjs");
+const { chooseFile, download, startBrowser, workDir } = await import("./browser.mjs");
 const { readArchive } = await import("./archive.mjs");
 import { tonesWav } from "./tone.mjs";
 
 const WEB = fileURLToPath(new URL("..", import.meta.url));
 const STRINGS = JSON.parse(await readFile(join(WEB, "strings.json"), "utf8"));
-const WORK = await mkdtemp(join(tmpdir(), "v2m-file-"));
+const WORK = await workDir("v2m-file-");
 const TAKE = join(WORK, "prise.wav");
 const JUNK = join(WORK, "illisible.wav");
 

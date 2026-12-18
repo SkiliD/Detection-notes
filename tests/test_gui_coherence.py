@@ -69,7 +69,8 @@ def test_results_panel_shows_the_take_coherence_verdict(qapp):
     panel.set_results(res)
     text = panel._values["key coherence"].text()
     assert "propre" in text or "clean" in text
-    assert "2" in text  # the audited count is on the line
+    assert "2 notes contrôlées" in text or "2 audited notes" in text
+    assert "(s)" not in text
 
 
 def test_results_panel_shows_the_suspects_verdict(qapp):
@@ -89,7 +90,8 @@ def test_results_panel_shows_the_suspects_verdict(qapp):
     panel = ResultsPanel()
     panel.set_results(res)
     text = panel._values["key coherence"].text()
-    assert "1" in text and "suspect" in text.lower()
+    assert "1 suspect" in text
+    assert "(s)" not in text
 
 
 def test_results_panel_shows_na_without_evidence(qapp):

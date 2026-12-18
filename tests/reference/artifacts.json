@@ -3,20 +3,20 @@
     "n_notes": 29,
     "n_rests": 4,
     "sha256": {
-      "score.json": "0bc1977a3469d2814d2c305a33c5d6e79d648b8a85639015c86c0d4e666e1ebe",
-      "score.mid": "6d8cc5b5d84aafa812140963609b4db5af25628c2aba2e0b5440cf108dcfdf0b",
-      "score.musicxml": "c1fb8ff71a40692a526a6cfb56f8e2fb2f2be59311920d8ddd391e9fe696175a"
+      "score.json": "2a32343ab76cadf98240ef506d73fd78a2c9848dd62fb5ef6d60d20c65403289",
+      "score.mid": "782e3751cdde8b1de1a0fa6d133d50bceb7dca4b04f34b3b725d7c0eeecb7522",
+      "score.musicxml": "60a9f2bd245ddd9dff3cc628db5fa3d79253faba7d87efc6b5e5af44f11884bc"
     },
-    "tempo_bpm": 170.98
+    "tempo_bpm": 170.88
   },
   "demo.wav": {
-    "n_notes": 17,
+    "n_notes": 16,
     "n_rests": 0,
     "sha256": {
-      "score.json": "808984510c318306164c502d0e5d975a5b81ac15e25fac3e5bed6189c10d7b7c",
-      "score.mid": "11dfe64a2e7509962f98a017ba5d23cba63841959a0b95d62faaaf308bbdcdad",
-      "score.musicxml": "9138d90642d87aa63743e4a69f6684aea2d260f0aa0ed7f153268670f1ee0523"
+      "score.json": "119a9f49190fbb7d3269d9e123cf928c683ef894735812e3bb9d3bd50a362d9e",
+      "score.mid": "a63d4ef1572d26887e5a159dcd4dcd3b18dd231351ac4609630e8e5c737f9ff3",
+      "score.musicxml": "bee592920a91df5e32ac27dfd3c4288fa8da95e46ce59ab7de10db9eba4f4a83"
     },
-    "tempo_bpm": 119.78
+    "tempo_bpm": 119.89
   }
 }

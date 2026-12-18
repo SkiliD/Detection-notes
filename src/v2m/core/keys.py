@@ -157,15 +157,20 @@ def snap_to_key(
     key: KeyCandidate,
     dev_attr: str = "deviation",
     moved_attr: str = "snap_st",
+    fine_attr: str = "fine_deviation",
 ) -> int:
     """Pull the ambiguous notes toward the detected key's scale degrees.
 
     Musical context, not a blind chromatic round. Two facts live on a note
     and this pass separates them: the LABEL the key decides, and the
     measured MISTUNE (`deviation`, the singer's own error once the take's
-    global offset was absorbed). Deciding the label never rewrites the
-    measurement — the label is a reading, the mistune is evidence, and
-    `intonation.summarize` names a singer's habit from the second one.
+    global offset was applied when unambiguous; a withheld near-cut offset
+    leaves the full mistune visible). Deciding the label never erases the
+    measurement — the residual is re-expressed against the label it now
+    carries; the label is a reading, the mistune is evidence, and
+    `intonation.summarize` names a singer's habit from the second one. The
+    reporting fine measurement, when the note carries one, is shifted by the
+    SAME `-lean` so it stays residual against the label it now carries too.
 
     - a note OUTSIDE the scale sung ambiguously (|deviation| >= threshold)
       resolves to the NEIGHBOUR THE PITCH LEANS TOWARD, which for a 7-note
@@ -211,8 +216,13 @@ def snap_to_key(
         if target % 12 in scale:
             n.midi = target
             # the delta applied to the label (-1 = it moved down a semitone),
-            # and the residual re-measured against the label it now carries
+            # and BOTH residuals re-measured against the label it now
+            # carries: the coarse input to this pass and the fine report
+            # reading must never disagree about which label they are on.
             setattr(n, moved_attr, float(lean))
             setattr(n, dev_attr, max(-0.5, min(0.5, dev - lean)))
+            fine = getattr(n, fine_attr, None)
+            if fine is not None and fine == fine:
+                setattr(n, fine_attr, max(-0.5, min(0.5, float(fine) - lean)))
             moved += 1
     return moved

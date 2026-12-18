@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 from PyQt6.QtCore import pyqtSignal
 
-from v2m.core.pipeline import LIVE_CONF, AnalyzeOptions
+from v2m.core.pipeline import AnalyzeOptions
 from v2m.gui import workers
 
 
@@ -128,7 +128,7 @@ def test_signal_worker_preserves_float32_buffer_and_emits_result(monkeypatch):
     assert captured["signal"] is worker.signal
     assert captured["sr"] == 22050
     assert captured["source"] == "live"
-    assert captured["opts"].min_conf == LIVE_CONF
+    assert captured["opts"] == AnalyzeOptions()
     assert completed == [(expected, worker.signal)]
 
 

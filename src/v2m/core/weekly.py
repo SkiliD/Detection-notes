@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import coherence as coh
-from .i18n import format_number, tr
+from .i18n import agreed_count, format_number, tr
 
 # i18n keys (user-facing output): the table lives in i18n.py like every
 # visible string — the AST guard (test_docs_guard) refuses them elsewhere.
@@ -56,22 +56,15 @@ def weekly_text(data: dict) -> str:
         return out.getvalue()
     out.write("\n" + tr(WEEKLY_HEALTH) + "\n")
     for w in data["health"]:
-        live = w["live_notes"] if w["live_notes"] is not None else "-"
-        final = w["final_notes"] if w["final_notes"] is not None else "-"
-        out.write(
-            tr("coh week row").format(
-                week=w["week"],
-                takes=w["takes"],
-                rate=f"{w['contour_rate'] * 100:.0f}%",
-                live=live,
-                final=final,
-            )
-            + "\n"
-        )
+        # the same row the coherence page renders — one owner for the format
+        out.write(coh.week_row_text(w) + "\n")
     if data["windows"]:
         out.write("\n" + tr(WEEKLY_WINDOWS) + "\n")
         for w in data["windows"]:
-            rate = f"{w['suspect_rate']:.1f}" if w["suspect_rate"] is not None else "-"
+            # locale-safe like everywhere else: a French recap reads "12,5", not "12.5"
+            rate = (
+                format_number(w["suspect_rate"], 1) if w["suspect_rate"] is not None else "-"
+            )
             contours = f"{w['contour_rate'] * 100:.0f}%" if w["contour_rate"] is not None else "-"
             out.write(
                 tr(WEEKLY_WINDOW_ROW).format(
@@ -85,7 +78,13 @@ def weekly_text(data: dict) -> str:
     if data["days"]:
         out.write("\n" + tr(WEEKLY_DAYS) + "\n")
         for d in data["days"]:
-            checked = f"{d['checked']}" if d["checked"] is not None else "-"
+            checked = (
+                agreed_count(
+                    d["checked"], "unit audited note one", "unit audited note many"
+                )
+                if d["checked"] is not None
+                else "-"
+            )
             # locale-safe like everywhere else: a French page reads "67,00", not "67.00"
             rate = (
                 format_number(d["rate_per_100"], 2) if d["rate_per_100"] is not None else "-"
@@ -93,10 +92,14 @@ def weekly_text(data: dict) -> str:
             out.write(
                 tr(WEEKLY_DAY_ROW).format(
                     date=d["date"],
-                    sessions=d["sessions"],
-                    takes=d["takes"],
+                    sessions=agreed_count(
+                        d["sessions"], "unit session one", "unit session many"
+                    ),
+                    takes=agreed_count(d["takes"], "unit take one", "unit take many"),
                     checked=checked,
-                    suspects=d["suspects"],
+                    suspects=agreed_count(
+                        d["suspects"], "unit suspect one", "unit suspect many"
+                    ),
                     rate=rate,
                 )
                 + "\n"

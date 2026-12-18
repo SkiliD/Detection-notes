@@ -85,6 +85,7 @@ export function notesDocument({ notes, sr, seconds, source, language, stamp }) {
         name: midiToName(note.midi),
         cents: cents === null ? null : Number(cents.toFixed(1)),
         strength: note.strength ?? null,
+        articulated: Boolean(note.articulated),
         voice_doubt: Boolean(note.voiceDoubt),
       };
     }),

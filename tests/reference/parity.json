@@ -38,36 +38,44 @@
      "end": 2.4729,
      "midi": 62,
      "start": 1.9505,
-     "strength": 0.9092,
+     "strength": 0.9329,
      "voice_doubt": false
     },
     {
      "articulated": false,
-     "end": 2.9373,
+     "end": 2.9954,
      "midi": 67,
      "start": 2.4729,
      "strength": 0.0,
      "voice_doubt": false
+    },
+    {
+     "articulated": false,
+     "end": 3.5294,
+     "midi": 36,
+     "start": 2.9954,
+     "strength": 0.0,
+     "voice_doubt": false
     }
    ],
-   "samples": 65047,
+   "samples": 78277,
    "sr": 22050
   },
   {
    "notes": [
     {
      "articulated": false,
-     "end": 0.5805,
+     "end": 0.6502,
      "midi": 60,
      "start": 0.0116,
      "strength": 0.0,
      "voice_doubt": false
     },
     {
-     "articulated": true,
-     "end": 1.2655,
+     "articulated": false,
+     "end": 1.2539,
      "midi": 64,
-     "start": 0.5805,
+     "start": 0.8243,
      "strength": 0.0,
      "voice_doubt": false
     },
@@ -75,8 +83,8 @@
      "articulated": true,
      "end": 1.7995,
      "midi": 64,
-     "start": 1.2655,
-     "strength": 0.0,
+     "start": 1.2539,
+     "strength": 0.7998,
      "voice_doubt": false
     },
     {
@@ -84,19 +92,27 @@
      "end": 2.4729,
      "midi": 62,
      "start": 1.9505,
-     "strength": 0.8464,
+     "strength": 0.8797,
      "voice_doubt": false
     },
     {
      "articulated": false,
-     "end": 2.9373,
+     "end": 2.9954,
      "midi": 67,
      "start": 2.4729,
      "strength": 0.0,
      "voice_doubt": false
+    },
+    {
+     "articulated": false,
+     "end": 3.5294,
+     "midi": 36,
+     "start": 2.9954,
+     "strength": 0.0,
+     "voice_doubt": false
     }
    ],
-   "samples": 130095,
+   "samples": 156555,
    "sr": 44100
   },
   {
@@ -111,7 +127,7 @@
     },
     {
      "articulated": false,
-     "end": 1.2765,
+     "end": 1.2649,
      "midi": 64,
      "start": 0.8355,
      "strength": 0.0,
@@ -121,7 +137,7 @@
      "articulated": true,
      "end": 1.7987,
      "midi": 64,
-     "start": 1.2765,
+     "start": 1.2649,
      "strength": 0.0,
      "voice_doubt": false
     },
@@ -135,14 +151,22 @@
     },
     {
      "articulated": false,
-     "end": 2.9359,
+     "end": 2.9939,
      "midi": 67,
      "start": 2.4717,
      "strength": 0.0,
      "voice_doubt": false
+    },
+    {
+     "articulated": false,
+     "end": 3.5277,
+     "midi": 36,
+     "start": 2.9939,
+     "strength": 0.0,
+     "voice_doubt": false
     }
    ],
-   "samples": 141600,
+   "samples": 170400,
    "sr": 48000
   },
   {
@@ -157,7 +181,7 @@
     },
     {
      "articulated": false,
-     "end": 1.2776,
+     "end": 1.266,
      "midi": 64,
      "start": 0.8246,
      "strength": 0.0,
@@ -167,7 +191,7 @@
      "articulated": true,
      "end": 1.8003,
      "midi": 64,
-     "start": 1.2776,
+     "start": 1.266,
      "strength": 0.0,
      "voice_doubt": false
     },
@@ -181,21 +205,29 @@
     },
     {
      "articulated": true,
-     "end": 2.9269,
+     "end": 2.9966,
      "midi": 67,
      "start": 2.4507,
      "strength": 0.725,
      "voice_doubt": false
+    },
+    {
+     "articulated": false,
+     "end": 3.5308,
+     "midi": 36,
+     "start": 2.9966,
+     "strength": 0.0,
+     "voice_doubt": false
     }
    ],
-   "samples": 283200,
+   "samples": 340800,
    "sr": 96000
   }
  ],
  "source": {
   "name": "parity.wav",
-  "samples": 130095,
-  "sha256": "1626652c74d50812ae2e099084fe94fe52f7085588725c09539b4b8e3420ab3b",
+  "samples": 156555,
+  "sha256": "3a3e7f73e918e65e70627a1b482f26287240289e1f6092577cbe4e984463ba2d",
   "sr": 44100
  }
 }

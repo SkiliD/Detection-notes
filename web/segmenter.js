@@ -23,6 +23,8 @@ import {
   HOLD_RAW_FRAMES,
   HOLD_ST,
   LIVE_DOUBT_PERIODICITY,
+  LOW_PITCH_HZ,
+  LOW_PITCH_WINDOW_MS,
   MEMORY_S,
   MIN_GAP_HOLD_S,
   NOTE_NAMES,
@@ -242,7 +244,10 @@ export class LiveNoteSegmenter {
         this.breakCutT = null;
       }
     } else if (this.state === "IDLE") {
-      if (!weak) this.startPending(t, m, attack ? t : null, strength);
+      // A detected attack is its own evidence and must not be lost to a weak
+      // level slice: at an onset the slice can sit before the energy arrives.
+      // Starting the note here keeps its accent.
+      if (!weak || attack) this.startPending(t, m, attack ? t : null, strength);
     } else if (this.state === "PENDING") {
       this.extendPending(t, m, attack ? t : null, strength);
       const window = this.holdWindow(t);
@@ -309,15 +314,9 @@ export class LiveNoteSegmenter {
     } else if (attackT !== null && strength > this.pendingStrength) {
       this.pendingStrength = strength;
     }
-    const trim = [];
-    for (let i = 0; i < this.pendingTimes.length; i++) {
-      const tt = this.pendingTimes[i];
-      if (t - tt <= MEMORY_S && tt >= t - this.confirm_s) trim.push(i);
-    }
-    if (trim.length < this.pendingTimes.length) {
-      this.pendingMidis = trim.map((i) => this.pendingMidis[i]);
-      this.pendingTimes = trim.map((i) => this.pendingTimes[i]);
-    }
+    // No second trim: the filter above already ran on the old frames and the
+    // pushed frame (t, m) always passes it (t - t = 0 <= MEMORY_S and
+    // t >= t - confirm_s), so re-filtering here could never drop anything.
   }
 
   /**
@@ -458,18 +457,34 @@ export class LivePitchStream {
     this.gateRms = gateRms;
     this.window = Math.max(64, Math.round((sr * windowMs) / 1000));
     this.hop = Math.max(64, Math.round((sr * hopMs) / 1000));
+    this.longWindow = Math.max(64, Math.round((sr * LOW_PITCH_WINDOW_MS) / 1000));
     this.frameS = this.hop / sr;
-    this.yin = new YinBlock(sr, { window: this.window, hop: this.hop });
+    // Lazily, like the desktop: a caller that sets `longWindow = window`
+    // before the first block disables the re-read, instead of holding a
+    // property the already-built YinBlock no longer reads.
+    this.yin = null;
     this.attacks = new AttackTracker();
     this.seg = new LiveNoteSegmenter({ frame_s: this.frameS });
     this.attackPending = false;
     this.pendingStrength = 0;
     this.recentLevels = [];
+    // The frame's own hop slice can begin in the previous capture block
+    // when the window is longer than the block (48 kHz: 1115 > 1024).
+    // Keep one window + hop of history so the level is measured where
+    // the frame actually is, never clamped to the current block's edge.
+    this.levelAudio = new Float64Array(0);
+    this.levelStart = 0;
   }
 
   /** One captured block; returns {level, frames}. */
   feed(block, t) {
     const x = block;
+    const blockStart = Math.round(t * this.sr) - x.length;
+    if (this.levelAudio.length === 0) this.levelStart = blockStart;
+    const appended = new Float64Array(this.levelAudio.length + x.length);
+    appended.set(this.levelAudio);
+    appended.set(x, this.levelAudio.length);
+    this.levelAudio = appended;
     const rms = AttackTracker.level(x);
     if (this.attacks.push(t, x)) {
       this.attackPending = true;
@@ -479,21 +494,29 @@ export class LivePitchStream {
     // meter AND for the pitch (a sub-gate rumble is acoustically silence).
     const belowGate = rms < this.gateRms;
     const frames = [];
+    if (this.yin === null) {
+      this.yin = new YinBlock(this.sr, {
+        window: this.window,
+        hop: this.hop,
+        longWindow: this.longWindow,
+        lowHz: LOW_PITCH_HZ,
+      });
+    }
     for (const frame of this.yin.pushWithQuality(x)) {
       let hz = frame.hz;
       if (belowGate) hz = NaN;
       let weak = false;
       if (Number.isFinite(hz) && hz > 0) {
-        // The frame's own hop slice: the seam of a re-emitted note straddles
-        // capture blocks coarser than the hop it lives at.
+        // The frame's own hop slice from the stream's history: the seam of a
+        // re-emitted note straddles capture blocks coarser than the hop it
+        // lives at, and the slice itself can start in the previous block.
         const center = Math.round(frame.t * this.sr);
-        const blockStart = Math.round(t * this.sr) - x.length;
-        const i0 = center - Math.floor(this.window / 2) - blockStart;
+        const i0 = center - Math.floor(this.window / 2) - this.levelStart;
         const lo = Math.max(0, i0);
-        const hi = Math.min(x.length, i0 + this.hop);
+        const hi = Math.min(this.levelAudio.length, i0 + this.hop);
         if (hi > lo) {
           let acc = 0;
-          for (let i = lo; i < hi; i++) acc += x[i] * x[i];
+          for (let i = lo; i < hi; i++) acc += this.levelAudio[i] * this.levelAudio[i];
           const level = Math.sqrt(acc / (hi - lo));
           this.recentLevels.push(level);
           if (this.recentLevels.length > WEAK_PEEK_SLICES) this.recentLevels.shift();
@@ -511,6 +534,12 @@ export class LivePitchStream {
       this.attackPending = false;
       this.pendingStrength = 0;
       frames.push({ t: frame.t, hz });
+    }
+    const keep = this.window + this.hop;
+    if (this.levelAudio.length > keep) {
+      const drop = this.levelAudio.length - keep;
+      this.levelAudio = this.levelAudio.slice(drop);
+      this.levelStart += drop;
     }
     return { level: rms, frames };
   }

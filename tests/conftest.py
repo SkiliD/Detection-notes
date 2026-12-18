@@ -104,17 +104,22 @@ SUITE_BUDGET_S = suite_budget()
 #                                     `-n 2` one pyproject's addopts
 #                                     pins — pytest-xdist, a dev extra;
 #                                     the same files cost ~62 s on one
-#                                     process. -n 4 is NOT an option:
-#                                     the two real-take goldens
+#                                     process. -n 4 was held back for a
+#                                     while: the two real-take goldens
 #                                     (test_voice_accuracy drift,
 #                                     test_score_accuracy fingerprint)
-#                                     then race the shared
+#                                     raced the shared
 #                                     <take>.observation.npz and read
 #                                     0.474/0.522 strengths where the
 #                                     sequential run reads 0.473/0.523.)
 #   2026-10-19  40.5 s  1111 tests  →  150 s (test consolidation kept
 #                                     transferred assertions; no cost
 #                                     recalibration)
+#   2026-12-17  38.8 s  2227 tests  →  150 s (KEPT: `-n 4` in addopts,
+#                                     HOME fixture built once per module;
+#                                     the real-take replays now analyse
+#                                     private copies of the take and its
+#                                     golden, so workers share no cache)
 
 # The start of the cost: this module loads during COLLECTION, before the
 # first test (a pytest_sessionstart hook here would not be registered
@@ -244,18 +249,21 @@ def destroy_window(window) -> None:
     """
     window.close()
     window.deleteLater()
-    _flush_deferred_deletes()
+    _flush_deferred_deletes(window)
 
 
-def _flush_deferred_deletes() -> None:
-    """Run the deferred deletes now.
+def _flush_deferred_deletes(receiver) -> None:
+    """Run the deferred deletes now, for one object only.
 
     `processEvents()` alone leaves a DeferredDelete queued (Qt holds a strong
-    reference on it), so the tree would outlive the test it belongs to.
+    reference on it), so the tree would outlive the test it belongs to. The
+    receiver is REQUIRED: a process-wide `sendPostedEvents(None, ...)` also runs
+    another test's queued deletes, and deleting a pyqtgraph menu after the plot
+    it belongs to is gone aborts the process (measured: heap corruption).
     """
     from PyQt6.QtCore import QCoreApplication, QEvent
 
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.sendPostedEvents(receiver, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture(autouse=True)
@@ -264,30 +272,55 @@ def _each_test_window_is_destroyed():
 
     Measured without it: `tests/test_live_gui.py` alone carried 1 328 live
     widgets at its peak and 763 at its end, because every closed window stays
-    alive in a cycle. Only HIDDEN windows are taken, so a module-scoped
-    fixture's window — shown, and still open while its module runs — is never
-    touched; a test's own window is closed (or never shown) by the time its
-    teardown runs.
+    alive in a cycle. Only HIDDEN top-level widgets CREATED BY THIS TEST are
+    taken, so a module-scoped fixture's window — shown, and still open while
+    its module runs — is never touched; a test's own window is closed (or never
+    shown) by the time its teardown runs. A QMainWindow root is destroyed with
+    its tree; a bare root (`test_qt_stubs.py` creates PlotWidget/GraphicsView
+    ones) gets the `deleteLater()` its test already scheduled flushed, without
+    a `close()`/`deleteLater()` of our own.
     """
     from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication, QMainWindow
 
-    app = QApplication.instance()
+    instance = QApplication.instance()
+    app = instance if isinstance(instance, QApplication) else None
+    before = set(app.topLevelWidgets()) if app is not None else set()
     yield
     if app is None:
         return
     from PyQt6 import sip
 
-    for window in list(app.topLevelWidgets()):
-        if sip.isdeleted(window) or window.isVisible():
-            continue
-        if isinstance(window, QMainWindow):
+    created = [
+        window
+        for window in app.topLevelWidgets()
+        if window not in before and not sip.isdeleted(window)
+    ]
+    hidden = [window for window in created if not window.isVisible()]
+    roots = [window for window in hidden if window.windowType() != Qt.WindowType.Popup]
+    main_windows = [window for window in roots if isinstance(window, QMainWindow)]
+    other_roots = [window for window in roots if not isinstance(window, QMainWindow)]
+    # Never take an orphan menu away from a window the test left on screen;
+    # such a window is a live fixture, not this teardown's garbage. With no
+    # visible window, the hidden main windows are all destroyed together, so
+    # any of them can own the popups until that destruction.
+    if main_windows and not any(window.isVisible() for window in created):
+        for window in hidden:
+            if window.windowType() != Qt.WindowType.Popup or window.parent() is not None:
+                continue
+            # pyqtgraph builds ViewBoxMenu and PlotItem.ctrlMenu WITHOUT a
+            # QWidget parent, so they stay top-level after their plot dies.
+            # Deleting one then corrupts the heap (measured), and so does the
+            # old process-wide deferred-delete flush. Make it a child of a
+            # root first: Qt then destroys it synchronously with that tree.
+            window.setParent(main_windows[0])
+    for window in other_roots:
+        # A bare root is usually already scheduled by its test
+        # (`widget.deleteLater()`); flush that request only. Calling
+        # `deleteLater()`/`close()` here would destroy a Qt-private popup
+        # container with no owner and abort (measured on QComboBox containers).
+        if not sip.isdeleted(window) and not window.isVisible():
+            _flush_deferred_deletes(window)
+    for window in main_windows:
+        if not sip.isdeleted(window) and not window.isVisible():
             destroy_window(window)
-        elif window.windowType() == Qt.WindowType.Popup:
-            # A context menu / pyqtgraph ViewBox menu is created on demand and
-            # owned by nobody: it is hidden, never closed, and never freed. Only
-            # `deleteLater` is safe here — `close()` on a pyqtgraph widget
-            # reaches a plotItem that is already gone (measured: AttributeError,
-            # then a segmentation fault on `sip.delete`).
-            window.deleteLater()
-    _flush_deferred_deletes()

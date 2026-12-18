@@ -111,3 +111,8 @@ def test_a_take_without_wav_is_kept_as_is(tmp_path, monkeypatch, capsys):
     assert "live_a" not in report.read_text(encoding="utf-8"), (
         "sans audio il n'y a pas de re-dérivation, l'audit reste tel quel"
     )
+
+
+def test_a_missing_root_is_not_stale_and_not_an_error(tmp_path):
+    missing = tmp_path / "no-such-folder"
+    assert watch._stale_takes(missing, "current") == []

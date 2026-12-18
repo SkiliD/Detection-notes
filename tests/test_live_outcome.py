@@ -41,6 +41,7 @@ def test_a_running_full_reanalysis_blocks_the_take():
 
 def test_an_analysis_phase_blocks_the_take():
     for phase in (
+        WorkflowPhase.FILE_ANALYSIS,
         WorkflowPhase.FULL_REANALYSIS,
         WorkflowPhase.SPLICE_ANALYSIS,
         WorkflowPhase.REPLACEMENT_DECISION,
@@ -60,13 +61,15 @@ def test_a_replacement_without_a_choice_falls_back_to_the_box():
     assert gate.record_audio is True
 
 
-def test_the_analysis_phases_hold_every_replay():
-    for phase in (
+def test_only_the_busy_workflow_phases_hold_a_replay():
+    busy = {
+        WorkflowPhase.FILE_ANALYSIS,
         WorkflowPhase.SPLICE_ANALYSIS,
         WorkflowPhase.FULL_REANALYSIS,
         WorkflowPhase.REPLACEMENT_DECISION,
-    ):
-        assert replay_blocked(phase, signal_thread_running=False) is True
+    }
+    for phase in WorkflowPhase:
+        assert replay_blocked(phase, signal_thread_running=False) is (phase in busy)
 
 
 def test_the_signal_thread_holds_the_replay_even_when_idle():

@@ -7,9 +7,15 @@ import pytest
 
 from v2m.core import i18n
 from v2m.core.i18n import (
+    agreed_count,
+    dropped_block_count,
+    format_number,
     get_language,
+    note_count,
     note_display,
     note_display_pair,
+    refused_block_count,
+    replayed_take_count,
     set_language,
     tr,
     tr_chord_label,
@@ -54,6 +60,110 @@ def test_persistence(tmp_path):
 def test_invalid_language_rejected():
     with pytest.raises(ValueError):
         set_language("de")
+
+
+def test_note_count_agrees_in_both_languages():
+    for language in ("fr", "en"):
+        set_language(language)
+        assert note_count(0) == "0 notes"
+        assert note_count(1) == "1 note"
+        assert note_count(2) == "2 notes"
+
+
+def test_agreed_count_picks_the_singular_and_plural_unit():
+    for language in ("fr", "en"):
+        set_language(language)
+        assert agreed_count(1, "unit take one", "unit take many") in (
+            "1 prise",
+            "1 take",
+        )
+        assert agreed_count(2, "unit take one", "unit take many") in (
+            "2 prises",
+            "2 takes",
+        )
+        assert agreed_count(
+            1, "unit audited note one", "unit audited note many"
+        ) in ("1 note contrôlée", "1 audited note")
+        assert agreed_count(
+            2, "unit audited note one", "unit audited note many"
+        ) in ("2 notes contrôlées", "2 audited notes")
+
+
+def test_block_and_take_counts_agree_in_both_languages():
+    for language in ("fr", "en"):
+        set_language(language)
+        assert dropped_block_count(1) in ("1 bloc perdu", "1 block lost")
+        assert dropped_block_count(2) in ("2 blocs perdus", "2 blocks lost")
+        assert refused_block_count(1) in ("1 bloc refusé", "1 block refused")
+        assert refused_block_count(2) in ("2 blocs refusés", "2 blocks refused")
+        assert replayed_take_count(1) in ("1 prise rejouée", "1 replayed take")
+        assert replayed_take_count(2) in ("2 prises rejouées", "2 replayed takes")
+
+
+@pytest.mark.parametrize(
+    (
+        "language",
+        "latest_take",
+        "week_latest",
+        "expected_facts",
+        "expected_singular",
+        "privacy",
+        "axis",
+        "takes",
+    ),
+    [
+        (
+            "fr",
+            "Dernière prise",
+            "Dernière semaine de pratique",
+            "43 notes · 24,8 s · 167 BPM",
+            "1 note · 1,0 s · 120 BPM",
+            "Rien ne sort de votre ordinateur — le micro est enregistré brut, sans filtre.",
+            "hauteur dans le temps",
+            "3 prises",
+        ),
+        (
+            "en",
+            "Latest take",
+            "Latest practice week",
+            "43 notes · 24.8 s · 167 BPM",
+            "1 note · 1.0 s · 120 BPM",
+            "Nothing leaves your computer — the microphone is recorded raw, with no filters.",
+            "pitch over time",
+            "3 takes",
+        ),
+    ],
+)
+def test_home_copy_has_exact_bilingual_keys_and_formats(
+    language,
+    latest_take,
+    week_latest,
+    expected_facts,
+    expected_singular,
+    privacy,
+    axis,
+    takes,
+):
+    set_language(language)
+    assert tr("ui latest take") == latest_take
+    assert tr("ui week latest") == week_latest
+    assert tr("ui recent take facts bpm") == "{notes} · {duration} s · {bpm} BPM"
+    assert tr("ui recent take facts") == "{notes} · {duration} s"
+    assert tr("ui home privacy") == privacy
+    assert tr("ui home axis") == axis
+    assert "ui week this" not in i18n.STRINGS[language]
+    assert "ui week last" not in i18n.STRINGS[language]
+    assert tr("ui recent take facts bpm").format(
+        notes=note_count(43),
+        duration=format_number(24.8, 1),
+        bpm=format_number(167.4, 0),
+    ) == expected_facts
+    assert tr("ui recent take facts bpm").format(
+        notes=note_count(1),
+        duration=format_number(1.0, 1),
+        bpm=format_number(120.0, 0),
+    ) == expected_singular
+    assert agreed_count(3, "unit take one", "unit take many") == takes
 
 
 def test_note_display_follows_language():

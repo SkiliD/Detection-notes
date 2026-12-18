@@ -21,17 +21,16 @@
 // `tests.yml` has no output device, so there the file can only report.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { audioState, chooseFile, sleep, startBrowser } from "./browser.mjs";
+import { audioState, chooseFile, sleep, startBrowser, workDir } from "./browser.mjs";
 import { press } from "./keys.mjs";
 import { tonesWav } from "./tone.mjs";
 
 const WEB = fileURLToPath(new URL("..", import.meta.url));
-const WORK = await mkdtemp(join(tmpdir(), "v2m-follow-"));
+const WORK = await workDir("v2m-follow-");
 const WAV = join(WORK, "long-take.wav");
 
 // Eight pitches, cycled: every row shows a different note, so the table's

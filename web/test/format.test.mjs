@@ -11,9 +11,19 @@
 // roll's marks are canvas text, so their wiring alone is read at the source.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 
-import { formatClock, formatHz, formatNumber, intonationNumbers } from "../readout.js";
+const CATALOG = JSON.parse(
+  readFileSync(new URL("../strings.json", import.meta.url), "utf8"),
+);
+
+import {
+  formatClock,
+  formatHz,
+  formatNumber,
+  intonationLineKey,
+  intonationNumbers,
+} from "../readout.js";
 
 test("one formatter writes every page number, and French writes commas", () => {
   assert.equal(formatNumber(3.2, 1, "fr"), "3,2");
@@ -47,6 +57,31 @@ test("the live Hz line writes the page's separator", () => {
   assert.equal(formatHz(undefined, "fr"), "");
 });
 
+test("the one-note intonation sentence names exactly one note", () => {
+  assert.equal(
+    CATALOG.en.intonation_line_single
+      .replace("{in_tune}", "1")
+      .replace("{share}", "50"),
+    "1 of 1 note in tune (50%)",
+  );
+  assert.equal(
+    CATALOG.fr.intonation_line_single
+      .replace("{in_tune}", "1")
+      .replace("{share}", "50"),
+    "1 note juste sur 1 (50 %)",
+  );
+});
+
+test("the intonation key chooses a noun that agrees with the count", () => {
+  // One note in the take: both languages need the singular noun.
+  assert.equal(intonationLineKey({ n: 1, inTune: 0 }), "intonation_line_single");
+  assert.equal(intonationLineKey({ n: 1, inTune: 1 }), "intonation_line_single");
+  // Several notes, one of them in tune: French agrees with the in-tune count,
+  // English keeps the plural noun.
+  assert.equal(intonationLineKey({ n: 5, inTune: 1 }), "intonation_line_one");
+  assert.equal(intonationLineKey({ n: 5, inTune: 3 }), "intonation_line");
+});
+
 test("the intonation line writes the summary's counts and whole percent", () => {
   const summary = { inTune: 3, n: 5, share: 0.6 };
   assert.deepEqual(intonationNumbers(summary, "fr"), { in_tune: "3", n: "5", share: "60" });
@@ -64,6 +99,10 @@ test("the intonation line writes the summary's counts and whole percent", () => 
 test("the roll's second marks share the formatter", async () => {
   // The marks are painted into the canvas, so their numbers cannot be read from
   // the DOM; this is the one line whose wiring is still read at the source.
-  const app = await readFile(new URL("../app.js", import.meta.url), "utf8");
-  assert.match(app, /formatNumber\(second, 0, lang\)/, "the roll's marks write their own dot");
+  const roll = readFileSync(new URL("../roll.js", import.meta.url), "utf8");
+  assert.match(
+    roll,
+    /formatNumber\(\s*second,\s*0,\s*getLang\(\)\s*\)/,
+    "the roll's marks write their own dot",
+  );
 });

@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { rmSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { extname, join, normalize } from "node:path";
@@ -28,6 +29,35 @@ const TYPES = {
 };
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/**
+ * A per-file work folder, deleted when the test process exits.
+ *
+ * `node --test` starts one process per file, so a folder made here is private
+ * to the file that made it. Without the cleanup every run leaves one `v2m-*`
+ * folder per check under the OS temp folder, and the download checks put real
+ * files in them (a MIDI, a take's archive), not scratch names. The removal is
+ * synchronous because an `exit` listener cannot await, and the listener runs on
+ * a red run too: the failing process is still the one that wrote the files. A
+ * browser that still holds a file is retried, then reported on stderr and left:
+ * turning a finished run red from an exit handler would hide the result the run
+ * was about. A process killed by a signal never runs the handler at all.
+ * `work-dir.test.mjs` holds both halves — the cleanup in a child process and
+ * the rule that no check calls `mkdtemp` or `tmpdir` itself.
+ */
+export async function workDir(prefix) {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  process.once("exit", () => {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (error) {
+      // The folder stays if a handle is still open. Reported without throw:
+      // an exit handler that throws would replace the run's own result.
+      console.error(`work folder not deleted: ${dir} (${error.message})`);
+    }
+  });
+  return dir;
+}
 
 /** The browser to drive: the environment's choice first, then the usual names. */
 function chromeCandidates() {
@@ -48,13 +78,16 @@ function chromeCandidates() {
 /**
  * The page folder, served as GitHub Pages serves it: no build, no rewrite.
  *
- * `headers` is the ONE caller's exception: the memory budget asks the browser
- * for its own accounting (`performance.measureUserAgentSpecificMemory`), which
- * the platform refuses outside a cross-origin-isolated page. The two headers
- * change nothing the page does — they only make that reading legal — and every
- * other caller serves exactly what Pages sends.
+ * The listener is always loopback: a check that needs a non-loopback ORIGIN
+ * maps its URL to 127.0.0.1 in the browser, so the transport never needs an
+ * inbound firewall rule. `headers` is the ONE caller's exception: the memory
+ * budget asks the browser for its own accounting
+ * (`performance.measureUserAgentSpecificMemory`), which the platform refuses
+ * outside a cross-origin-isolated page. The two headers change nothing the
+ * page does — they only make that reading legal — and every other caller
+ * serves exactly what Pages sends.
  */
-export function servePage(root, host = "127.0.0.1", headers = {}) {
+export function servePage(root, headers = {}) {
   const server = createServer(async (request, response) => {
     const asked = decodeURIComponent(new URL(request.url, "http://x").pathname);
     const name = asked === "/" ? "index.html" : asked.slice(1);
@@ -74,10 +107,7 @@ export function servePage(root, host = "127.0.0.1", headers = {}) {
       response.writeHead(404).end("not found");
     }
   });
-  // `host` exists for the one check that needs an ORIGIN that is not a secure
-  // context: a page on 0.0.0.0 answers on the machine's own address, which is
-  // plain http to Chrome. Every other caller keeps loopback.
-  return new Promise((ready) => server.listen(0, host, () => ready(server)));
+  return new Promise((ready) => server.listen(0, "127.0.0.1", () => ready(server)));
 }
 
 /** One DevTools connection: `send` answers the matching reply, events are noted. */
@@ -342,7 +372,7 @@ export async function startBrowser({
   // A caller that names a URL is reading a page it does not own — the
   // PUBLISHED site — so nothing is served from this checkout and the browser
   // speaks to the real origin, over the network, as a visitor's would.
-  const server = url ? null : await servePage(root, "127.0.0.1", headers);
+  const server = url ? null : await servePage(root, headers);
   const origin = url ?? `http://127.0.0.1:${server.address().port}/`;
   let chrome = null;
   let session = null;

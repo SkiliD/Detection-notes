@@ -66,7 +66,7 @@ def test_has_artifacts_lists_only_what_exists(tmp_path):
 
 
 def test_the_report_tuple_and_the_contract_agree():
-    """report.ARTIFACT_EXTENSIONS is takes.ARTIFACTS — one owner, no drift."""
+    """report.ARTIFACT_EXTENSIONS IS takes.ARTIFACTS — one object, no copy."""
     from v2m.core.report import ARTIFACT_EXTENSIONS
 
-    assert ARTIFACT_EXTENSIONS == takes.ARTIFACTS
+    assert ARTIFACT_EXTENSIONS is takes.ARTIFACTS

@@ -268,8 +268,8 @@ def print_table(m: Measurement, runs: int, profile_top: int) -> None:
         f"{'—' if m.bpm is None else f'{m.bpm:.2f} BPM'} · {m.key} · {m.meter}"
     )
     print(
-        f"Options   : min_conf={m.opts.min_conf:.2f} · "
-        f"min_note={m.opts.min_note_s * 1000:.0f} ms · semitones={m.opts.semitones:.2f}"
+        f"Options   : min_note={m.opts.min_note_s * 1000:.0f} ms · "
+        f"semitones={m.opts.semitones:.2f}"
         + (f" · mean over {runs} runs" if runs > 1 else "")
         + (" · 2 s warm-up discarded (imports/JIT)" if m.warmup else "")
     )

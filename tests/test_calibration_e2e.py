@@ -93,7 +93,7 @@ class HeldMic:
     def close(self) -> None:
         pass
 
-    def sing(self, hz: float, cents: float = 0.0, seconds: float = 4.0) -> None:
+    def sing(self, hz: float, cents: float = 0.0, seconds: float = 1.0) -> None:
         """Queue one held tone the collector will hear."""
         self._parts.append(("tone", hz, cents, seconds))
 
@@ -150,6 +150,16 @@ def _pump_until(app, predicate, timeout: float) -> bool:
     return False
 
 
+def _speed_up_collector(win) -> None:
+    """Check the card's same thresholds on a faster timer cadence.
+
+    Production checks every 400 ms; the 1 s fake tones finish in about
+    0.2 s of wall time. A 20 ms cadence lets the unchanged hold and
+    freshness thresholds be read before the tone ends.
+    """
+    win._calibration_timer.setInterval(20)
+
+
 @pytest.fixture
 def isolated_cal(tmp_path, monkeypatch):
     """The calibration file points at tmp."""
@@ -175,6 +185,7 @@ def test_calibration_flow_names_the_offset_and_persists(qapp, monkeypatch, isola
     _fake_sd(monkeypatch)
 
     win = mw.MainWindow()
+    _speed_up_collector(win)
     try:
         # the card is a HOME widget: show the window for real visibility
         win.show()
@@ -264,6 +275,7 @@ def test_the_card_opens_its_own_mic_without_a_take(qapp, monkeypatch, isolated_c
     _fake_sd(monkeypatch)
 
     win = mw.MainWindow()
+    _speed_up_collector(win)
     try:
         win.show()
         win.stack.setCurrentWidget(win.page_home)
@@ -349,7 +361,7 @@ def test_saved_input_selection_is_shared_by_capture_flows(qapp, monkeypatch, tmp
     win = mw.MainWindow()
     try:
         win.show()
-        win.page_home._on_input_device_selected(
+        win.page_home.settings_dialog.select_input_device(
             win.page_home.input_device.findData("WASAPI\x1fUSB Mic")
         )
         assert preference.read_text(encoding="utf-8") == '"WASAPI\\u001fUSB Mic"'
@@ -383,7 +395,7 @@ def test_saved_input_selection_is_shared_by_capture_flows(qapp, monkeypatch, tmp
 
         # The active take keeps naming its open endpoint; a changed choice is
         # shown on Home as the endpoint that the next capture will open.
-        win.page_home._on_input_device_selected(
+        win.page_home.settings_dialog.select_input_device(
             win.page_home.input_device.findData("WASAPI\x1fBuilt-in")
         )
         assert win.page_live.label_input_device.text() == tr("ui input device active").format(
@@ -524,6 +536,7 @@ def test_a_real_crossfade_between_two_tones_never_sets_a_round(qapp, monkeypatch
     _fake_sd(monkeypatch)
 
     win = mw.MainWindow()
+    _speed_up_collector(win)
     try:
         win.show()
         win.on_start_live()
@@ -537,7 +550,7 @@ def test_a_real_crossfade_between_two_tones_never_sets_a_round(qapp, monkeypatch
         win.stack.setCurrentWidget(win.page_home)
         win.page_home.btn_calibrate.click()  # opens the card + arms the collector
         card = win.page_home.calibration_card
-        mic.sing(card.run.target, cents=OFFSET, seconds=4.0)
+        mic.sing(card.run.target, cents=OFFSET)
         assert _pump_until(qapp, lambda: card.run.round == 1, timeout=30), (
             "a held tone must set the first round"
         )
@@ -548,7 +561,7 @@ def test_a_real_crossfade_between_two_tones_never_sets_a_round(qapp, monkeypatch
         away = target * 2.0 ** (AWAY_CENTS / 1200.0)
         mic.sing(away, seconds=0.6)
         mic.fade(away, target, seconds=0.15)
-        mic.sing(target, cents=OFFSET, seconds=4.0)
+        mic.sing(target, cents=OFFSET)
 
         # sample the module's fresh-pitch fact while the passage plays: the
         # fake mic emits faster than real time, so the card's 400 ms display
@@ -721,6 +734,7 @@ def test_calibration_never_measures_the_singer(qapp, monkeypatch, isolated_cal):
     _fake_sd(monkeypatch)
 
     win = mw.MainWindow()
+    _speed_up_collector(win)
     try:
         win.show()
         win.on_start_live()

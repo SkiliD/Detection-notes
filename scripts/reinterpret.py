@@ -2,14 +2,14 @@
 
 Usage:
     python scripts/reinterpret.py take.wav [--save] [--observation obs.npz]
-                                            [--min-conf F] [--min-note MS]
-                                            [--semitones F] [--no-attacks]
+                                            [--min-note MS] [--semitones F]
+                                            [--no-attacks]
                                             [--sweep V1,V2,...] [--sweep-note N1,N2,...]
                                             [--against obs2.npz]
                                             [-o DIR]
 
 The pipeline now separates TWO things: the vocal EVIDENCE (cleaned pitch
-curve, attacks, clock, accent envelope, tuning offset) and its musical
+curve, attacks, clock, accent envelope, tuning offset and its ambiguity) and its musical
 INTERPRETATION (notes, key, chords, grid, figures). The observation saves
 to `.npz` and reloads identically: this script therefore re-reads the SAME
 take with other thresholds in milliseconds and shows what moves.
@@ -17,7 +17,7 @@ take with other thresholds in milliseconds and shows what moves.
 - `--save` writes the computed observation to `<take>.observation.npz`; a
   later run with `--observation <file>` reads it back instead of re-running
   pYIN.
-- `--min-conf`, `--min-note` (in milliseconds) and `--semitones` change the
+- `--min-note` (in milliseconds) and `--semitones` change the
   interpretation threshold, not the evidence: that is exactly what is
   measured here (the gap between two readings of one take).
 - `--sweep V1,V2,...` sweeps several `--semitones` values (and
@@ -40,6 +40,7 @@ take with other thresholds in milliseconds and shows what moves.
 Without `-o`, nothing is written: the script is for LOOKING at the diff,
 not overwriting an existing analysis.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -50,17 +51,20 @@ import numpy as np
 
 from v2m.core import audio_io, takes
 from v2m.core.notes import DEFAULT_MIN_NOTE_S, DEFAULT_SEMITONES
-from v2m.core.observation import DEFAULT_MIN_CONF, VoiceObservation
+from v2m.core.observation import VoiceObservation
 from v2m.core.pipeline import AnalyzeOptions, interpret_observation
 from v2m.core.report import export_result
 from v2m.core.takes import read_report
 from v2m.core.tempo import BPM_RANGE, TempoResult, detect_tempo
 
+# the --against diff thresholds: a frame's relative pitch move that counts as
+# divergence (1e-4 relative ~ 0.0017 st), and the absolute BPM gap that counts
+PITCH_CURVE_REL_TOL = 1e-4
+TEMPO_ABS_TOL = 0.005
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        description="Reinterpret a vocal observation (no pYIN)"
-    )
+    p = argparse.ArgumentParser(description="Reinterpret a vocal observation (no pYIN)")
     p.add_argument("audio", nargs="?", help="audio take to reinterpret")
     p.add_argument(
         "--observation",
@@ -70,12 +74,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--save",
         action="store_true",
         help="write the computed observation to <take>.observation.npz",
-    )
-    p.add_argument(
-        "--min-conf",
-        type=float,
-        default=DEFAULT_MIN_CONF,
-        help="minimum voicing confidence (cleaning mask)",
     )
     p.add_argument(
         "--min-note",
@@ -142,9 +140,7 @@ def load_observation(args: argparse.Namespace) -> VoiceObservation:
             raise FileNotFoundError(f"Observation not found: {path}")
         return VoiceObservation.load(path)
     y = audio_io.load_file(args.audio)
-    return VoiceObservation.from_signal(
-        y, audio_io.SR, min_conf=args.min_conf, use_attacks=not args.no_attacks
-    )
+    return VoiceObservation.from_signal(y, audio_io.SR, use_attacks=not args.no_attacks)
 
 
 def tempo_of(args: argparse.Namespace, stem: str | Path, observation: VoiceObservation):
@@ -168,8 +164,7 @@ def tempo_of(args: argparse.Namespace, stem: str | Path, observation: VoiceObser
 def notes_fingerprint(result) -> list[list]:
     """Every note as [start, duration, midi] — what decides if a reading moved."""
     return [
-        [round(float(n.start), 4), round(float(n.duration), 4), int(n.midi)]
-        for n in result.notes
+        [round(float(n.start), 4), round(float(n.duration), 4), int(n.midi)] for n in result.notes
     ]
 
 
@@ -227,10 +222,7 @@ def sweep_table(
         tempo = f"{result.tempo.bpm:.1f}" if result.tempo else "-"
         stable = "oui" if result.notes else "non"
         mark = "*" if (st == default_st and ms == default_ms) else " "
-        lines.append(
-            f"  {mark}{st:<5} {ms:>8.0f} {len(result.notes):>6} "
-            f"{tempo:>10} {stable:>17}"
-        )
+        lines.append(f"  {mark}{st:<5} {ms:>8.0f} {len(result.notes):>6} {tempo:>10} {stable:>17}")
     return lines
 
 
@@ -239,22 +231,17 @@ def run_sweep(args: argparse.Namespace, observation, tempo, source) -> int:
     sts = _floats(args.sweep) if args.sweep else [args.semitones]
     mss = _floats(args.sweep_note) if args.sweep_note else [args.min_note]
     base = AnalyzeOptions(
-        min_conf=args.min_conf,
         min_note_s=args.min_note / 1000.0,
         semitones=args.semitones,
         use_attacks=not args.no_attacks,
     )
     rows = []
     print("")
-    print(
-        f"Sweep over {source} — {len(sts)} x {len(mss)} readings, "
-        "evidence unchanged"
-    )
+    print(f"Sweep over {source} — {len(sts)} x {len(mss)} readings, evidence unchanged")
     print("-" * 60)
     for st in sts:
         for ms in mss:
             opts = AnalyzeOptions(
-                min_conf=args.min_conf,
                 min_note_s=ms / 1000.0,
                 semitones=st,
                 use_attacks=not args.no_attacks,
@@ -262,10 +249,7 @@ def run_sweep(args: argparse.Namespace, observation, tempo, source) -> int:
             result = interpret_at(observation, tempo, opts, source)
             rows.append((st, ms, result))
     print("\n".join(sweep_table(rows, args.semitones, args.min_note)))
-    print(
-        "  (* = calibrage courant ; st = bande d'hystérésis en demi-tons, "
-        "min_note en ms)"
-    )
+    print("  (* = calibrage courant ; st = bande d'hystérésis en demi-tons, min_note en ms)")
     del base
     return 0
 
@@ -281,8 +265,9 @@ def evidence_diffs(a: VoiceObservation, b: VoiceObservation) -> list[str]:
     This is the diff `diff_notes` cannot make: two readings of the same
     evidence only move the interpretation where the thresholds decide, two
     different observations move the evidence itself (another engine,
-    another version of the cleaning). The arrays are compared element by
-    element when lengths agree, else by length only.
+    another version of the cleaning). Both pitch curves are compared element
+    by element when lengths agree, else by length only; the fine curve is a
+    measurement input too, even though it never feeds segmentation.
     """
     lines: list[str] = []
     if a.sample_rate != b.sample_rate:
@@ -296,6 +281,20 @@ def evidence_diffs(a: VoiceObservation, b: VoiceObservation) -> list[str]:
             f"  tuning      : {100.0 * a.tuning_offset_st:+.1f} -> "
             f"{100.0 * b.tuning_offset_st:+.1f} cents"
         )
+    if a.tuning_offset_ambiguous != b.tuning_offset_ambiguous:
+        lines.append(
+            f"  tuning flag : {a.tuning_offset_ambiguous} -> "
+            f"{b.tuning_offset_ambiguous} (ambiguous, not absorbed)"
+        )
+    fa, fb = a.tuning_offset_fine_st, b.tuning_offset_fine_st
+    if (fa is None) != (fb is None):
+        lines.append(
+            "  tuning fin  : "
+            f"{'absent' if fa is None else f'{100.0 * fa:+.1f} cents'} -> "
+            f"{'absent' if fb is None else f'{100.0 * fb:+.1f} cents'}"
+        )
+    elif fa is not None and fb is not None and abs(fa - fb) > 1e-9:
+        lines.append(f"  tuning fin  : {100.0 * fa:+.1f} -> {100.0 * fb:+.1f} cents")
     ta, tb = a.pitch.times, b.pitch.times
     if len(ta) != len(tb):
         lines.append(f"  frames      : {len(ta)} -> {len(tb)}")
@@ -308,7 +307,7 @@ def evidence_diffs(a: VoiceObservation, b: VoiceObservation) -> list[str]:
         voiced_a = ~np.isnan(ha)
         voiced_b = ~np.isnan(hb)
         moved |= voiced_a != voiced_b
-        moved[both] = np.abs(ha[both] - hb[both]) / hb[both] > 1e-4  # > 0.0017 st
+        moved[both] = np.abs(ha[both] - hb[both]) / hb[both] > PITCH_CURVE_REL_TOL  # > 0.0017 st
         share = float(np.mean(moved)) if moved.size else 0.0
         if share > 0.0:
             lines.append(
@@ -317,6 +316,31 @@ def evidence_diffs(a: VoiceObservation, b: VoiceObservation) -> list[str]:
             )
     else:
         lines.append("  courbe      : sans trame d'un côté, rien à comparer")
+    fine_a = getattr(a.pitch, "fine_hz", None)
+    fine_b = getattr(b.pitch, "fine_hz", None)
+    if (fine_a is None) != (fine_b is None):
+        lines.append(
+            "  courbe fine : "
+            f"{'absente' if fine_a is None else 'présente'} -> "
+            f"{'absente' if fine_b is None else 'présente'}"
+        )
+    elif fine_a is not None and fine_b is not None:
+        if len(fine_a) != len(fine_b):
+            lines.append(f"  courbe fine : {len(fine_a)} -> {len(fine_b)} trames")
+        elif fine_a.size:
+            both_fine = ~np.isnan(fine_a) & ~np.isnan(fine_b)
+            moved_fine = np.zeros(fine_a.shape, dtype=bool)
+            moved_fine |= ~np.isnan(fine_a) != ~np.isnan(fine_b)
+            moved_fine[both_fine] = (
+                np.abs(fine_a[both_fine] - fine_b[both_fine]) / fine_b[both_fine]
+                > PITCH_CURVE_REL_TOL
+            )
+            share_fine = float(np.mean(moved_fine)) if moved_fine.size else 0.0
+            if share_fine > 0.0:
+                lines.append(
+                    f"  courbe fine : {share_fine * 100:.1f} % des trames divergent"
+                    f" ({int(moved_fine.sum())}/{moved_fine.size})"
+                )
     na = len(a.attacks) if a.attacks is not None else None
     nb = len(b.attacks) if b.attacks is not None else None
     if (na is None) != (nb is None):
@@ -331,8 +355,7 @@ def evidence_diffs(a: VoiceObservation, b: VoiceObservation) -> list[str]:
             lines.append("  enveloppe   : présente -> absente")
     elif len(a.accent_envelope) != len(b.accent_envelope):
         lines.append(
-            f"  enveloppe   : {len(a.accent_envelope)} -> "
-            f"{len(b.accent_envelope)} valeurs"
+            f"  enveloppe   : {len(a.accent_envelope)} -> {len(b.accent_envelope)} valeurs"
         )
     else:
         delta = np.abs(a.accent_envelope - b.accent_envelope)
@@ -344,9 +367,7 @@ def evidence_diffs(a: VoiceObservation, b: VoiceObservation) -> list[str]:
     return lines
 
 
-def run_against(
-    args: argparse.Namespace, observation: VoiceObservation, tempo, source: str
-) -> int:
+def run_against(args: argparse.Namespace, observation: VoiceObservation, tempo, source: str) -> int:
     """The diff of two observations: the evidence first, the reading next."""
     other_path = Path(args.against)
     if not other_path.exists():
@@ -366,7 +387,6 @@ def run_against(
     print("Segmentation")
     print("------------")
     opts = AnalyzeOptions(
-        min_conf=args.min_conf,
         min_note_s=args.min_note / 1000.0,
         semitones=args.semitones,
         use_attacks=not args.no_attacks,
@@ -411,7 +431,6 @@ def main(argv: list[str] | None = None) -> int:
         return run_sweep(args, observation, tempo, source)
 
     opts = AnalyzeOptions(
-        min_conf=args.min_conf,
         min_note_s=args.min_note / 1000.0,
         semitones=args.semitones,
         use_attacks=not args.no_attacks,
@@ -423,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     print("----------------")
     print(f"  source      : {source}  ({observation.duration_s:.1f} s)")
     print(
-        f"  seuils      : min_conf={args.min_conf}, min_note={args.min_note:.0f} ms, "
+        f"  seuils      : min_note={args.min_note:.0f} ms, "
         f"semitones={args.semitones}, attaques={'non' if args.no_attacks else 'oui'}"
     )
     tempo_line = f"{result.tempo.bpm:.1f} BPM" if result.tempo else "non détecté"
@@ -445,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
         print("-" * (13 + len(str(report))))
         print("  lecture identique au rapport existant" if not diffs else "\n".join(diffs))
         old_tempo = (old.get("tempo") or {}).get("bpm")
-        if old_tempo and result.tempo and abs(float(old_tempo) - result.tempo.bpm) >= 0.005:
+        if old_tempo and result.tempo and abs(float(old_tempo) - result.tempo.bpm) >= TEMPO_ABS_TOL:
             print(f"  tempo : {old_tempo} -> {result.tempo.bpm}")
     else:
         print(f"\nAucun rapport {report} : diff impossible (première lecture).")

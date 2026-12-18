@@ -19,7 +19,13 @@ import pytest
 
 from v2m.core import audio_io, takes
 from v2m.core import take_export as te
-from v2m.core.i18n import format_number
+from v2m.core.i18n import (
+    dropped_block_count,
+    format_number,
+    note_count,
+    refused_block_count,
+    tr,
+)
 
 MELODY_HZ = [220.0, 261.63, 293.66, 329.63]  # A3 C4 D4 E4
 TONE_S = 0.35
@@ -36,6 +42,7 @@ class FakeMic:
         self.callback = callback
         self.on_block = None
         self._stop = threading.Event()
+        self.finished = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -43,12 +50,17 @@ class FakeMic:
         self._thread.start()
 
     def _play(self) -> None:
-        for hz in MELODY_HZ:
-            n = int(self.rate * TONE_S)
-            t = np.arange(n) / self.rate
-            tone = (0.35 * np.sin(2 * np.pi * hz * t)).astype(np.float32)
-            if not self._emit(tone) or not self._emit(np.zeros(int(self.rate * GAP_S), np.float32)):
-                return
+        try:
+            for hz in MELODY_HZ:
+                n = int(self.rate * TONE_S)
+                t = np.arange(n) / self.rate
+                tone = (0.35 * np.sin(2 * np.pi * hz * t)).astype(np.float32)
+                if not self._emit(tone) or not self._emit(
+                    np.zeros(int(self.rate * GAP_S), np.float32)
+                ):
+                    return
+        finally:
+            self.finished.set()
 
     def _emit(self, y: np.ndarray) -> bool:
         for i in range(0, len(y), self.block):
@@ -58,7 +70,7 @@ class FakeMic:
             if len(blk) < self.block:
                 blk = np.pad(blk, (0, self.block - len(blk)))
             self.callback(blk.reshape(-1, 1), self.block, None, None)
-            time.sleep(0.005)
+            time.sleep(0.001)
         return True
 
     def stop(self) -> None:
@@ -79,6 +91,45 @@ def _pump_until(app, predicate, timeout: float) -> bool:
             return True
         time.sleep(0.01)
     return False
+
+
+def _live_notes_rendered(win) -> bool:
+    """The capture has closed notes and the live page has drawn them.
+
+    Only stable facts: the current-note label is transient (it returns to idle
+    during the trailing gap), so reading it after a lagging GUI thread drains
+    every queued note update would wait forever for a note that was shown.
+    """
+    thread = win.live_session.thread
+    seg = thread.segmenter if thread is not None else None
+    return (
+        thread is not None
+        and seg is not None
+        and bool(seg.notes)
+        and bool(win.page_live.piano_live._bar_items)
+        and bool(win.page_live.staff_live.layout().notes)
+    )
+
+
+def _observe_note_texts(monkeypatch, win) -> list[str]:
+    """Record every pitch name the live indicator shows, not its final idle.
+
+    The patch is local to this window's label and restored with the test; no
+    state crosses tests. The final idle text is transient (the trailing gap),
+    so the rendered notes are the stable readiness facts.
+    """
+    idle_note = tr("ui live note idle")
+    shown: list[str] = []
+    label = win.page_live.live_indicator.label_note
+    original = label.setText
+
+    def record(text: str) -> None:
+        if text and text != idle_note:
+            shown.append(text)
+        original(text)
+
+    monkeypatch.setattr(label, "setText", record)
+    return shown
 
 
 def _await_reading(app, win, thread) -> bool:
@@ -116,12 +167,14 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
 
     win = mw.MainWindow()
     try:
+        shown_notes = _observe_note_texts(monkeypatch, win)
         win.on_start_live()
         captured = _pump_until(
             qapp,
             lambda: (
                 win.live_session.thread is not None
                 and win.live_session.thread.elapsed() >= 1.8
+                and _live_notes_rendered(win)
             ),
             timeout=60,
         )
@@ -131,8 +184,6 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
 
         # during capture: the page groups capture settings, monitoring and
         # feedback, while the roll and staff already show closed notes.
-        from v2m.core.i18n import tr
-
         assert win.page_live.box_controls.title() == tr("ui live controls")
         assert win.page_live.box_monitor.title() == tr("ui live monitor")
         assert win.page_live.box_feedback.title() == tr("ui live feedback")
@@ -145,7 +196,7 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
             "the roll that draws the take belongs to the singing view"
         )
         assert not page.box_monitor.isHidden() and not page.level_meter.isHidden()
-        assert page.live_indicator.label_note.text() != "—", "the sung pitch was not shown"
+        assert shown_notes, "the sung pitch was not shown"
         seg = capture_thread.segmenter
         assert seg is not None and seg.notes, "no note detected during live"
         assert win.page_live.piano_live._bar_items, "the live piano roll stayed empty"
@@ -174,11 +225,11 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
         assert win.stack.currentWidget() is win.page_results
         assert len(win.page_results.piano._bar_items) == len(result.notes)
         assert win.page_results.piano_keys._spans
-        from v2m.core.i18n import key_fact_text, tr
+        from v2m.core.i18n import key_fact_text
 
         summary = win.page_results.label_summary.text()
         assert summary == tr("ui summary facts").format(
-            notes=len(result.notes),
+            count=note_count(len(result.notes)),
             duration=format_number(result.duration_s, 1),
             tempo=f"{format_number(result.tempo.bpm, 0)} BPM",
             key=key_fact_text(result.key),
@@ -190,6 +241,66 @@ def test_live_take_reaches_results_and_export(qapp, monkeypatch):
         assert len(staff_notes) == len(result.notes), "the staff does not follow the analysis"
         assert all(1 <= n.measure for n in staff_notes)
         assert win.error_banner.isHidden(), win.error_banner.text()
+    finally:
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
+        win.close()
+
+
+def test_live_render_wait_ignores_a_transient_idle_note_label(qapp, monkeypatch):
+    """A lagging GUI thread drains every queued note update at once.
+
+    The last update is idle (the trailing gap), yet the closed notes, roll and
+    staff are rendered; the wait must finish instead of stalling until timeout
+    for a note that was already shown and has returned to idle.
+    """
+    import sounddevice as sd
+
+    from v2m.gui import main_window as mw
+
+    monkeypatch.setattr(sd, "InputStream", FakeMic)
+    win = mw.MainWindow()
+    try:
+        idle_note = tr("ui live note idle")
+        label_note = win.page_live.live_indicator.label_note
+        shown_notes = _observe_note_texts(monkeypatch, win)
+        win.on_start_live()
+        # Keep the Qt event loop untouched while the fake feed drains, as a
+        # busy xdist worker does: all noteFrame signals queue before arrival.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            thread = win.live_session.thread
+            capture = (
+                thread.take.capture if thread is not None and thread.take is not None else None
+            )
+            stream = getattr(capture, "_stream", None)
+            if stream is not None and stream.finished.is_set():
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("the fake mic delivered nothing to the live capture")
+        thread = win.live_session.thread
+        assert thread is not None
+
+        def drained_to_idle() -> bool:
+            capture = thread.take.capture if thread.take is not None else None
+            return (
+                capture is not None
+                and capture.drain_progress() == 1.0
+                and bool(thread.segmenter and thread.segmenter.notes)
+                and label_note.text() == idle_note
+            )
+
+        assert _pump_until(qapp, drained_to_idle, timeout=10), (
+            "the queued live updates never reached their idle tail"
+        )
+        assert shown_notes, "the sung pitch was not shown"
+        assert _pump_until(qapp, lambda: _live_notes_rendered(win), timeout=5), (
+            "the rendered live take still depended on the transient note label"
+        )
+        win.on_stop_live()
+        assert _await_reading(qapp, win, thread)
     finally:
         if win.live_session.thread is not None and win.live_session.thread.isRunning():
             win.live_session.thread.stop()
@@ -234,6 +345,7 @@ def test_phrase_replacement_stays_pending_until_explicit_export(qapp, monkeypatc
             lambda: (
                 win.live_session.thread is not None
                 and win.live_session.thread.elapsed() >= 1.8
+                and _live_notes_rendered(win)
             ),
             timeout=60,
         )
@@ -263,6 +375,7 @@ def test_phrase_replacement_stays_pending_until_explicit_export(qapp, monkeypatc
             lambda: (
                 win.live_session.thread is not None
                 and win.live_session.thread.elapsed() >= 1.8
+                and _live_notes_rendered(win)
             ),
             timeout=60,
         )
@@ -364,6 +477,7 @@ def test_audition_clip_of_a_real_resing_contains_the_new_singing(qapp, monkeypat
             lambda: (
                 win.live_session.thread is not None
                 and win.live_session.thread.elapsed() >= 1.8
+                and _live_notes_rendered(win)
             ),
             timeout=60,
         )
@@ -862,7 +976,7 @@ def test_the_toolbar_readout_reports_the_selected_notes(qapp):
 
         win.page_results.results._notes_table.selectRow(1)
         assert not label.isHidden()
-        assert label.text() == tr("ui selection label").format(
+        assert label.text() == tr("ui selection label one").format(
             n=1, t0=format_number(0.8, 1), t1=format_number(1.0, 1)
         )
 
@@ -877,7 +991,7 @@ def test_the_toolbar_readout_reports_the_selected_notes(qapp):
         win.page_results.results._notes_table.selectRow(0)
         before = label.text()
         win.on_toggle_language()
-        assert label.text() == tr("ui selection label").format(
+        assert label.text() == tr("ui selection label one").format(
             n=1, t0=format_number(0.2, 1), t1=format_number(0.7, 1)
         )
         assert label.text() != before  # the other language's wording
@@ -997,7 +1111,7 @@ def test_the_status_bar_reports_a_deletion_and_a_correction(qapp):
 
         table.selectRow(1)
         win.on_delete_selection()
-        assert win.statusBar().currentMessage() == tr("ui status notes deleted").format(n=1)
+        assert win.statusBar().currentMessage() == tr("ui status notes deleted one")
     finally:
         win.close()
 
@@ -1033,7 +1147,103 @@ def test_the_take_ready_status_qualifies_a_thin_key(qapp, monkeypatch):
             )
         )
         assert win.statusBar().currentMessage() == tr("ui status live ready").format(
-            bpm=120, key="A mineur — peu d’évidence (notes distinctes : 4)", n=0
+            bpm=120,
+            key="A mineur — peu d’évidence (notes distinctes : 4)",
+            count=note_count(0),
+        )
+    finally:
+        set_language("fr")
+        win.close()
+
+
+def test_a_replay_report_counts_its_notes(qapp):
+    """The coherence replay echo agrees with a one-note take."""
+    from v2m.core.i18n import set_language
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        set_language("fr")
+        win.live_session.announce_replay_done(
+            {"live_notes": 1, "final_notes": 1, "rate": 0.5}
+        )
+        message = win.statusBar().currentMessage()
+        assert "1 note vue en direct" in message
+        assert "1 note finale" in message
+        assert "(s)" not in message
+
+        set_language("en")
+        win.live_session.announce_replay_done(
+            {"live_notes": 1, "final_notes": 1, "rate": 0.5}
+        )
+        message = win.statusBar().currentMessage()
+        assert "1 note seen live" in message
+        assert "1 final note" in message
+        assert "(s)" not in message
+    finally:
+        set_language("fr")
+        win.close()
+
+
+def test_the_exported_session_verdict_counts_its_notes_and_takes(qapp, monkeypatch):
+    """The session verdict after export reads as a sentence, not a template."""
+    from types import SimpleNamespace
+
+    from v2m.core.i18n import set_language
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    row = {"suspects": 1, "checked": 1, "takes": 1}
+    monkeypatch.setattr(
+        win,
+        "_coherence_snapshot",
+        lambda: SimpleNamespace(sessions=[row]),
+    )
+    monkeypatch.setattr(win, "_announce_regression", lambda snapshot: None)
+    win.result = SimpleNamespace(source="live")
+    try:
+        set_language("fr")
+        win._refresh_exported_coherence()
+        message = win.statusBar().currentMessage()
+        assert "1 suspect" in message
+        assert "1 note contrôlée" in message
+        assert "1 prise" in message
+        assert "(s)" not in message
+    finally:
+        set_language("fr")
+        win.close()
+
+
+def test_a_take_ready_status_survives_a_missing_tempo_and_one_note(qapp, monkeypatch):
+    """A reading without a tempo still names its absence and its one note."""
+    from v2m.core.i18n import set_language, tr
+    from v2m.core.notes import Note
+    from v2m.core.pipeline import AnalysisResult
+    from v2m.gui import main_window as mw
+    from v2m.gui.live_outcome import LiveOutcome
+
+    win = mw.MainWindow()
+    monkeypatch.setattr(win, "show_result", lambda res, signal: None)
+    result = AnalysisResult(
+        source="live",
+        duration_s=0.4,
+        notes=[Note(0.1, 0.3, 60, 0.9)],
+        tempo=None,
+        key=None,
+        pitch=None,
+    )
+    try:
+        set_language("fr")
+        win.publish_live_reading(
+            LiveOutcome(
+                result=result,
+                detached=result,
+                signal=np.zeros(32, dtype=np.float32),
+                duration_s=0.4,
+            )
+        )
+        assert win.statusBar().currentMessage() == tr("ui status live ready").format(
+            bpm="—", key="—", count=note_count(1)
         )
     finally:
         set_language("fr")
@@ -1069,7 +1279,7 @@ def test_results_page_final_render_sets_name_progress_and_signal(qapp, monkeypat
         assert page.label_file.text() == "song.wav"
         assert page.summary_card.title() == tr("ui take summary")
         assert page.label_summary.text() == tr("ui summary facts").format(
-            notes=0, duration=format_number(1.0, 1), tempo="—", key="—"
+            count=note_count(0), duration=format_number(1.0, 1), tempo="—", key="—"
         )
         assert page.details_toggle.text() == tr("ui show details")
         assert page.details_scroll.isHidden()
@@ -1113,6 +1323,22 @@ def test_results_page_final_render_sets_name_progress_and_signal(qapp, monkeypat
         assert page.details_toggle.text() == tr("ui show details")
         assert not page.btn_live_roll.isHidden()
         assert received[-1] == (live_audio, audio_io.SR)
+
+        # One note in the take: the summary's count carries its own noun.
+        from v2m.core.notes import Note
+
+        one_note = AnalysisResult(
+            source="/music/song.wav",
+            duration_s=1.0,
+            notes=[Note(0.1, 0.4, 60, 0.9)],
+            tempo=None,
+            key=None,
+            pitch=None,
+        )
+        page.set_result(one_note, audio)
+        assert page.label_summary.text() == tr("ui summary facts").format(
+            count=note_count(1), duration=format_number(1.0, 1), tempo="—", key="—"
+        )
     finally:
         win.close()
 
@@ -1242,6 +1468,7 @@ def test_the_live_roll_is_pickable_only_after_the_take_stops(qapp, monkeypatch):
             lambda: (
                 win.live_session.thread is not None
                 and win.live_session.thread.elapsed() >= 1.8
+                and _live_notes_rendered(win)
             ),
             timeout=60,
         )
@@ -1441,10 +1668,12 @@ def test_note_finder_lights_the_sung_key_and_keeps_nothing(qapp, monkeypatch):
         win.close()
 
 
-def test_metronome_follows_detected_bpm(qapp):
+def test_metronome_follows_detected_bpm(qapp, monkeypatch):
     """The optional metronome tracks the take's detected tempo, not a fixed one."""
+    from v2m.gui import clicks
     from v2m.gui import main_window as mw
 
+    monkeypatch.setattr(clicks, "sd", None)  # no audio device in this check
     win = mw.MainWindow()
     try:
         # 4 onsets 0.5 s apart -> ~120 BPM detected
@@ -1857,7 +2086,10 @@ def test_stopped_take_announces_the_dropped_blocks(qapp, monkeypatch):
             ),
         )
         win.on_stop_live()
-        assert tr("ui dropped blocks").format(n=3) in win.page_live.label_status.text()
+        assert (
+            tr("ui dropped blocks").format(count=dropped_block_count(3))
+            in win.page_live.label_status.text()
+        )
         assert win.live_session.thread is None  # the reference still goes away
     finally:
         win.close()
@@ -1892,7 +2124,9 @@ def test_stopped_take_announces_the_refused_blocks(qapp):
             ),
         )
         win.on_stop_live()
-        assert tr("ui block errors").format(n=2, err=message) in (
+        assert tr("ui block errors").format(
+            count=refused_block_count(2), err=message
+        ) in (
             win.page_live.label_status.text()
         )
         assert win.live_session.thread is None
@@ -1932,9 +2166,9 @@ def test_stopped_take_announces_both_counts_in_one_line(qapp):
         )
         win.on_stop_live()
         expected = (
-            tr("ui dropped blocks").format(n=3)
+            tr("ui dropped blocks").format(count=dropped_block_count(3))
             + " "
-            + tr("ui block errors").format(n=2, err=message)
+            + tr("ui block errors").format(count=refused_block_count(2), err=message)
         )
         assert expected in win.page_live.label_status.text()
         assert win.live_session.thread is None
@@ -2241,7 +2475,9 @@ def test_full_reanalysis_uses_retained_audio_and_publishes_only_on_success(qapp,
         assert win.page_results.results._values["key notes count"].text() == "2"
         assert not win.page_results._full_reanalysis_active
         assert win.page_results.btn_export.isEnabled()
-        assert win.statusBar().currentMessage() == tr("ui status full reanalyzed").format(n=2)
+        assert win.statusBar().currentMessage() == tr("ui status full reanalyzed").format(
+            count=note_count(2)
+        )
 
         # A duplicate completion carries the consumed worker token and must
         # not publish a second result or clear a later workflow's context.
@@ -2723,6 +2959,41 @@ def test_live_intonation_feedback_carries_the_register_leans(qapp):
         assert "aigus" in txt and "+29 c" in txt, txt
         assert "graves" not in txt, txt  # the low band's mean is 2.5 c: silent
     finally:
+        win.close()
+
+
+def test_going_home_stops_the_capture_without_showing_results(qapp, monkeypatch):
+    """The quiet home link releases the mic and publishes no reading."""
+    import sounddevice as sd
+
+    from v2m.gui import main_window as mw
+
+    monkeypatch.setattr(sd, "InputStream", FakeMic)
+    win = mw.MainWindow()
+    try:
+        win.on_start_live()
+        assert _pump_until(
+            qapp,
+            lambda: (
+                win.live_session.thread is not None and win.live_session.thread.elapsed() >= 0.6
+            ),
+            timeout=60,
+        )
+        thread = win.live_session.thread
+        assert thread is not None
+        win.page_live.btn_home.click()
+        assert win.stack.currentWidget() is win.page_home
+        assert win.live_session.thread is None
+        assert not thread.isRunning()
+        for _ in range(5):
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert win.stack.currentWidget() is win.page_home
+        assert win.result is None
+    finally:
+        if win.live_session.thread is not None and win.live_session.thread.isRunning():
+            win.live_session.thread.stop()
+            win.live_session.thread.wait(3000)
         win.close()
 
 

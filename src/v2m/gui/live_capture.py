@@ -185,10 +185,10 @@ class CaptureMechanism(QObject):
     every one of them is a return value or a signal here.
     """
 
-    analysisArrived = signal(object, bytes, object)
+    analysisArrived = signal(object, bytes, object, int)
     gridChanged = signal(object)  # the metronome follows the take's grid
     replacementFailed = signal(str)  # the window cancels the replacement
-    _failedArrived = signal(str, bytes, object)
+    _failedArrived = signal(str, bytes, object, int)
 
     def __init__(
         self,
@@ -202,6 +202,10 @@ class CaptureMechanism(QObject):
         self._take = take_ctl
         self._state = LiveRenderState()
         self._thread: LiveThread | None = None
+        # One capture generation invalidates every analysis/failure still
+        # queued for a take the application has moved past. A new capture and
+        # a file takeover each bump it; the signal lambda captures its own.
+        self._analysis_generation = 0
         self._failedArrived.connect(self._on_failed_event)
 
     @property
@@ -222,9 +226,19 @@ class CaptureMechanism(QObject):
 
     def begin(self, record_audio: bool) -> LiveRenderState:
         """The new take owns every buffer: one swap, nothing left to forget."""
+        self._analysis_generation += 1
         self._state = LiveRenderState()
         self._state.record_audio = record_audio
         return self._state
+
+    def invalidate_analysis(self) -> None:
+        """Drop every analysis/failure queued for the capture just left.
+
+        The file takeover calls this AFTER the workflow accepted the run but
+        BEFORE the page changes. A live reading that finished while the user
+        was opening the file then cannot repaint the file page.
+        """
+        self._analysis_generation += 1
 
     def attach(self, thread: LiveThread, replacement_token: int | None) -> None:
         """Bind the take's thread, wire it, then let it capture."""
@@ -250,18 +264,40 @@ class CaptureMechanism(QObject):
         thread.gridChanged.connect(self._on_grid)
         thread.liveNoteClosed.connect(page.on_live_note_closed)
         thread.captureOpened.connect(self.capture_opened)
-        # the token belongs to THIS take: a queued analysis must be judged
-        # against the take that produced it, never the one started since
+        # The token belongs to THIS take: a queued analysis must be judged
+        # against the take that produced it, never the one started since. The
+        # generation is the same rule for a take the application has left
+        # entirely (a file takeover, or a fresh capture).
+        generation = self._analysis_generation
         thread.analysisFinished.connect(
-            lambda result, signal, token=replacement_token: self.analysisArrived.emit(
-                result, signal, token
+            lambda result, signal, token=replacement_token, gen=generation: self._analysis_arrived(
+                result, signal, token, gen
             )
         )
         thread.failed.connect(
-            lambda error, signal, token=replacement_token: self._failedArrived.emit(
-                error, signal, token
+            lambda error, signal, token=replacement_token, gen=generation: self._failed_arrived(
+                error, signal, token, gen
             )
         )
+
+    def _analysis_arrived(self, result, signal_bytes: bytes, token, generation: int) -> None:
+        """Publish a completed reading only while its capture is still current.
+
+        The generation rides on the signal too: this method may run before the
+        GUI slot does, and a file takeover can land in between. `apply_analysis`
+        checks the delivered generation again.
+        """
+        if generation != self._analysis_generation:
+            return
+        self.analysisArrived.emit(result, signal_bytes, token, generation)
+
+    def _failed_arrived(
+        self, error: str, signal_bytes: bytes, token, generation: int
+    ) -> None:
+        """Publish a failure only while its capture is still current."""
+        if generation != self._analysis_generation:
+            return
+        self._failedArrived.emit(error, signal_bytes, token, generation)
 
     def stop(self) -> StopFacts:
         """End the take: hand its notes over, drain, report what it lost.
@@ -278,7 +314,9 @@ class CaptureMechanism(QObject):
         if segmenter is not None and segmenter.notes:
             self._state.closed_notes = list(segmenter.notes)
         if thread.isRunning():
-            self._page.announce(tr("ui stopping"))
+            self._page.announce(
+                tr("ui stopping saved") if self._state.record_audio else tr("ui stopping memory")
+            )
             thread.stop()
             # the capture thread drains its queued blocks: give it room
             # before the reference goes away. A Ctrl+C at the launching
@@ -303,14 +341,21 @@ class CaptureMechanism(QObject):
         self._page.set_driver_effects(not raw and driver_fx.driver_effects_active(name))
 
     def fail(
-        self, error: str, signal_bytes: bytes = b"", replacement_token: int | None = None
+        self,
+        error: str,
+        signal_bytes: bytes = b"",
+        replacement_token: int | None = None,
+        generation: int | None = None,
     ) -> None:
         """Announce a failed take, store its audio, leave the trace (ADR 0031).
 
         The event's signal is stored FIRST: the diagnostic names the folder
         and the duration from it. A replacement failure cancels through the
-        window (it owns the workflow); a superseded event is dropped.
+        window (it owns the workflow); a superseded event or capture generation
+        is dropped.
         """
+        if generation is not None and generation != self._analysis_generation:
+            return
         if replacement_token is not None:
             if not self._workflow.is_current(replacement_token, WorkflowPhase.REPLACEMENT_CAPTURE):
                 return
@@ -337,5 +382,7 @@ class CaptureMechanism(QObject):
         self._state.grid = grid
         self.gridChanged.emit(grid)
 
-    def _on_failed_event(self, error: str, signal_bytes: bytes, token) -> None:
-        self.fail(error, signal_bytes, token)
+    def _on_failed_event(
+        self, error: str, signal_bytes: bytes, token, generation: int
+    ) -> None:
+        self.fail(error, signal_bytes, token, generation)

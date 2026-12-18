@@ -191,6 +191,103 @@ def test_the_finders_tab_chain_reaches_every_action(qapp):
         win.close()
 
 
+def test_live_page_separates_finish_from_home(qapp):
+    """Finishing the take and leaving for home are two distinct controls."""
+    from v2m.core.i18n import tr
+    from v2m.gui import main_window as mw
+    from v2m.gui import widgets
+
+    win = mw.MainWindow()
+    try:
+        page = win.page_live
+        page.retranslate()
+        assert page.btn_stop_live.text() == tr("ui finish take")
+        assert page.btn_home.text() == tr("ui back home")
+        assert page.btn_home.styleSheet() == widgets.link_button_style()
+        assert page.btn_home.styleSheet() != page.btn_stop_live.styleSheet()
+        assert page.btn_home in page._focus_order
+        assert page.btn_home.toolTip() == tr("ui live home tooltip")
+
+        win.stack.setCurrentWidget(page)
+        page.btn_home.click()
+        assert win.stack.currentWidget() is win.page_home
+
+        page.set_replacement_mode(True)
+        assert page.btn_home.isHidden()
+        assert page.btn_stop_live.text() == tr("ui finish replacement")
+        page.set_replacement_mode(False)
+        assert not page.btn_home.isHidden()
+    finally:
+        win.close()
+
+
+class _SegThread:
+    """A capture thread whose segmenter answers the confirmation fact."""
+
+    class _Seg:
+        note_start = None
+        pending_start = None
+
+        def __init__(self) -> None:
+            self.current_confirmed = None
+
+        def confirmed(self):
+            return self.current_confirmed
+
+        def recent_midi(self):
+            return None
+
+    def __init__(self) -> None:
+        self.segmenter = self._Seg()
+
+    def isRunning(self) -> bool:
+        return False
+
+
+def test_live_waiting_states_explain_the_next_action(qapp):
+    """Each waiting phase names what the singer can do next."""
+    from v2m.core.i18n import note_display_pair, set_language, tr
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        page = win.page_live
+        win.live_session.begin(record_audio=False)
+        page.begin_take()
+        assert page.live_indicator.label_input_state.text() == tr("ui mic waiting")
+        assert page.live_indicator.label_note.text() == tr("ui live note idle")
+        page.on_block(0.0, 0.0)  # opening silence stays ready
+        assert page.live_indicator.label_input_state.text() == tr("ui mic waiting")
+        page.on_block(3.0, 0.0)  # sustained quiet level explains the fix
+        assert page.live_indicator.label_input_state.text() == tr("ui mic low level")
+        page.on_block(3.1, 0.02)
+        assert page.live_indicator.label_input_state.text() == tr("ui mic received")
+        page.on_block(3.2, 0.0)
+        assert page.live_indicator.label_input_state.text() == tr("ui mic waiting")
+        page.on_block(5.3, 0.0)
+        assert page.live_indicator.label_input_state.text() == tr("ui mic silence").format(s=2)
+
+        fake = _SegThread()
+        win.live_session.thread = fake
+        page.on_note((60.0, 261.6))
+        page.on_note((60.0, 261.6))
+        assert page.live_indicator.label_note.text() == note_display_pair(60)
+        assert page.live_indicator.label_note_state.text() == "· " + tr("ui live note pending")
+        fake.segmenter.current_confirmed = (60.0, 261.6)
+        page.on_note((60.0, 261.6))
+        assert page.live_indicator.label_note_state.text() == "· " + tr("ui live note confirmed")
+        set_language("en")
+        page.retranslate()
+        assert page.live_indicator.label_note_state.text() == "· " + tr("ui live note confirmed")
+        page.on_note(None)
+        assert page.live_indicator.label_note_state.text() == ""
+        assert page.live_indicator.label_note.text() == tr("ui live note idle")
+    finally:
+        win.live_session.thread = None
+        set_language("fr")
+        win.close()
+
+
 def test_the_finders_piano_auditions_from_the_keyboard(qapp):
     """Tab reaches the piano, an arrow stages a key, Enter plays it, and
     the staged key is dropped when focus leaves the keyboard."""

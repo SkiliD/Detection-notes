@@ -29,6 +29,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 WEB = REPO / "web"
+
+
 sys.path.insert(0, str(REPO))
 
 
@@ -42,9 +44,12 @@ def test_the_page_can_export_the_whole_take_as_one_archive():
     assert 'id="bundle"' in html and 'data-i18n="bundle"' in html, (
         "the page lost its whole-take export button"
     )
+    export = (WEB / "export.js").read_text(encoding="utf-8")
     app = (WEB / "app.js").read_text(encoding="utf-8")
-    assert 'import { buildBundle } from "./bundle.js";' in app, "app.js no longer builds a bundle"
-    assert '"click", exportBundle' in app, "the bundle button is not wired"
+    assert 'import { buildBundle } from "./bundle.js";' in export, (
+        "the export module no longer builds a bundle"
+    )
+    assert '"click", () => exports.exportBundle()' in app, "the bundle button is not wired"
     # A control that never enables is a dead button; the audio is required, so a
     # take with notes but no kept signal cannot offer an archive.
     assert '$("bundle").disabled = notes.length === 0 || !take.hasSignal;' in app, (
@@ -105,11 +110,11 @@ def test_the_archive_compresses_when_the_browser_can_and_stores_when_it_cannot()
     bundle = (WEB / "bundle.js").read_text(encoding="utf-8")
     assert "export async function buildBundle(" in bundle
     assert "await zipArchive(entries" in bundle, "the bundle no longer awaits its archive"
-    app = (WEB / "app.js").read_text(encoding="utf-8")
-    assert "async function exportBundle(" in app and "await buildBundle({" in app, (
+    export = (WEB / "export.js").read_text(encoding="utf-8")
+    assert "async function exportBundle(" in export and "await buildBundle({" in export, (
         "the download still reads a promise as bytes"
     )
-    assert 'setStatus("error_bundle");' in app, "a failed archive has no message of its own"
+    assert 'setStatus("error_bundle");' in export, "a failed archive has no message of its own"
     strings = json.loads((WEB / "strings.json").read_text(encoding="utf-8"))
     for language in ("fr", "en"):
         assert strings[language].get("error_bundle"), f"{language}: error_bundle is missing"
@@ -127,9 +132,9 @@ def test_a_take_is_held_once_after_its_archive():
     single copy was +72). The archive has copied what it packs, so the view goes
     on the exit path — a FAILED export must release it too.
     """
-    app = (WEB / "app.js").read_text(encoding="utf-8")
-    body = app[app.index("async function exportBundle(") :]
-    body = body[: body.index("\nasync function ")]
+    export = (WEB / "export.js").read_text(encoding="utf-8")
+    body = export[export.index("async function exportBundle(") :]
+    body = body[: body.index("\n\n  return {")]
     assert "take.samples()" in body, "the archive no longer keeps the take's signal"
     assert "finally {" in body, "the release is not on the exit path"
     assert "take.releaseSamples();" in body[body.index("finally {") :], (
@@ -162,16 +167,47 @@ def test_the_archive_exports_the_very_number_the_table_prints():
 
 
 def _parity_covers_the_chain(notes) -> bool:
-    """Whether a frozen reading still exercises what the phrase exists for.
+    """Whether a frozen reading still holds the exact phrase.
 
-    A tone-only phrase would pass every boundary bound while pinning nothing:
-    the reading must hold at least five notes, TWO of them on the same pitch
-    (the consonant's re-articulation) and at least four distinct pitches (a
-    glide read as a note of its own, or a lost note, changes that set).
+    A count is not enough: a reading that loses D4 or G4 can still hold six
+    arbitrary notes. The phrase is one committed signal, so its pitch sequence
+    is the contract — including the re-attacked E4 and the closing C2, the
+    live low-pitch re-read's own note. Losing the C2 would leave the adaptive
+    branch untested in every browser while the boundaries above still matched.
     """
-    pitches = [note["midi"] for note in notes]
-    repeats = sum(1 for before, after in zip(pitches, pitches[1:], strict=False) if before == after)
-    return len(pitches) >= 5 and repeats >= 1 and len(set(pitches)) >= 4
+    from scripts.export_web_fixtures import PARITY_PITCHES
+
+    return tuple(note["midi"] for note in notes) == PARITY_PITCHES
+
+
+def _parity_starts_after_the_glide(notes, *, c4_s: float, glide_s: float) -> bool:
+    """Whether the phrase's E4 begins after its C4 and most of its glide.
+
+    The synthetic phrase holds C4 for `PARITY_C4_S`, glides to E4 for
+    `PARITY_GLIDE_S`, then holds E4. A reading that puts E4 on the C4's own
+    end reads the glide as an early note; the written landing, not a boundary
+    tolerance, rejects it.
+    """
+    if len(notes) < 2 or notes[0]["midi"] != 60:
+        return False
+    e4 = next((note for note in notes if note["midi"] == 64), None)
+    if e4 is None:
+        return False
+    landing = c4_s + glide_s
+    return notes[0]["end"] >= c4_s - 0.01 and abs(e4["start"] - landing) <= 0.05
+
+
+def _parity_rearticulation_is_articulated(notes) -> bool:
+    """Whether the phrase's second E4 is the one a consonant articulates.
+
+    The first E4 is the glide's landing and carries no attack; the same pitch
+    is then re-attacked after the consonant. A parity suite that only counts a
+    repeated pitch passes a reading that lost the articulation flag entirely.
+    """
+    for before, after in zip(notes, notes[1:], strict=False):
+        if before["midi"] == after["midi"] == 64:
+            return not before["articulated"] and after["articulated"]
+    return False
 
 
 def test_the_page_reads_a_sung_phrase_as_the_desktop_live_chain_does():
@@ -185,6 +221,8 @@ def test_the_page_reads_a_sung_phrase_as_the_desktop_live_chain_does():
     """
     from scripts.export_web_fixtures import (
         PARITY_BLOCK,
+        PARITY_C4_S,
+        PARITY_GLIDE_S,
         PARITY_GOLDEN,
         PARITY_WAV,
         parity_reference,
@@ -202,7 +240,8 @@ def test_the_page_reads_a_sung_phrase_as_the_desktop_live_chain_does():
 
     # One reading per rate the browser can decode to: `decodeAudioData`
     # resamples to the DEVICE's rate (measured 96 kHz for a 44.1 kHz file), and
-    # the glide hands over 70 ms later at 48 kHz than at 44.1 — a one-rate
+    # the boundaries and attack strengths move with the rate (the exporter's
+    # `parity_reference` docstring carries the measured numbers) — a one-rate
     # golden would read a rate as a drift. The two capture rates and the
     # measured desk rate are mandatory, not "whatever the machine recorded".
     recorded = {rate["sr"] for rate in checked["rates"]}
@@ -212,6 +251,15 @@ def test_the_page_reads_a_sung_phrase_as_the_desktop_live_chain_does():
         assert _parity_covers_the_chain(rate["notes"]), (
             f"the phrase reads {[note['midi'] for note in rate['notes']]} at {rate['sr']} Hz: "
             "it lost the re-articulation, the glide or a note"
+        )
+        assert _parity_starts_after_the_glide(
+            rate["notes"], c4_s=PARITY_C4_S, glide_s=PARITY_GLIDE_S
+        ), (
+            f"at {rate['sr']} Hz the E4 starts inside the C4/glide: "
+            f"{[note['start'] for note in rate['notes']]}"
+        )
+        assert _parity_rearticulation_is_articulated(rate["notes"]), (
+            f"at {rate['sr']} Hz the same-pitch repeat lost its articulation flag"
         )
 
     # The geometry compared is the page's own feed, and BOTH sides declare the
@@ -233,6 +281,53 @@ def test_the_page_reads_a_sung_phrase_as_the_desktop_live_chain_does():
         "the comparator stopped picking the reading the browser's rate decoded to"
     )
     assert "PARITY_MAX_SHIFT_S = 0.024;" in source, "the boundary bound was widened"
+
+
+def test_the_parity_golden_is_the_reading_of_the_committed_wav():
+    """The 44.1 kHz golden must be the chain on the file the page decodes.
+
+    `parity.wav` is PCM16 and the phrase it carries peaks at 1.79, so 62
+    samples clip on the way into the file. The clipped consonant changes the
+    live attack evidence (the re-attack reads 0.7998 there, 0.0 from the
+    unclipped float signal), and a browser only ever decodes the file. A
+    golden read from `parity_audio()` therefore describes audio no page can
+    receive; this pins the committed reading to the committed bytes.
+    """
+    import io
+
+    import soundfile as sf
+
+    from scripts.export_web_fixtures import PARITY_BLOCK, PARITY_SR, PARITY_WAV
+    from v2m.core.audio_io import GATE_RMS
+    from v2m.core.liveseg import LivePitchStream
+
+    golden = REPO / "tests" / "reference" / "parity.json"
+    checked = json.loads(golden.read_text(encoding="utf-8"))
+    reading = next(rate for rate in checked["rates"] if rate["sr"] == PARITY_SR)
+    samples, sr = sf.read(io.BytesIO(PARITY_WAV.read_bytes()), dtype="float32")
+    assert sr == PARITY_SR, f"the committed phrase decodes at {sr} Hz"
+    stream = LivePitchStream(sr, gate_rms=GATE_RMS)
+    last_t = 0.0
+    for offset in range(0, len(samples), PARITY_BLOCK):
+        block = samples[offset : offset + PARITY_BLOCK]
+        last_t = (offset + len(block)) / sr
+        stream.feed(block, last_t)
+    stream.seg.flush(last_t)
+    read = [
+        {
+            "start": round(note.start, 4),
+            "end": round(note.end, 4),
+            "midi": note.midi,
+            "articulated": bool(note.articulated),
+            "strength": round(note.strength, 4),
+            "voice_doubt": bool(note.voice_doubt),
+        }
+        for note in stream.seg.notes
+    ]
+    assert read == reading["notes"], (
+        "the 44.1 kHz golden is not the desktop's reading of tests/data/parity.wav: "
+        "it describes audio the PCM16 file cannot carry"
+    )
 
 
 def test_every_fixture_writer_asks_for_lf():
@@ -274,11 +369,49 @@ def test_every_fixture_writer_asks_for_lf():
 
 
 def test_the_parity_guards_bite():
-    """A tone-only reading and a phrase missing its re-attack must be refused."""
+    """A tone-only reading and a phrase missing any written note must be refused."""
+    from scripts.export_web_fixtures import PARITY_C4_S, PARITY_GLIDE_S, PARITY_PITCHES
+
     assert not _parity_covers_the_chain([{"midi": 69}, {"midi": 74}]), "two tones passed"
     assert not _parity_covers_the_chain(
         [{"midi": 60}, {"midi": 62}, {"midi": 64}, {"midi": 65}, {"midi": 67}]
     ), "a phrase with no re-attack passed"
+    full = [{"midi": midi} for midi in PARITY_PITCHES]
+    assert _parity_covers_the_chain(full), "the exact phrase was refused"
+    for lost in (62, 67, 36):
+        assert not _parity_covers_the_chain([note for note in full if note["midi"] != lost]), (
+            f"a phrase missing MIDI {lost} passed"
+        )
+    early_e4 = [
+        {"midi": 60, "start": 0.0116, "end": 0.5805},
+        {"midi": 64, "start": 0.5805, "end": 1.2655},
+        {"midi": 64, "start": 1.2655, "end": 1.7995},
+        {"midi": 62, "start": 1.9505, "end": 2.4729},
+        {"midi": 67, "start": 2.4729, "end": 2.9373},
+    ]
+    assert not _parity_starts_after_the_glide(early_e4, c4_s=PARITY_C4_S, glide_s=PARITY_GLIDE_S), (
+        "an E4 on the C4's end passed"
+    )
+    assert _parity_starts_after_the_glide(
+        [
+            {"midi": 60, "start": 0.0116, "end": 0.6502},
+            {"midi": 64, "start": 0.8243, "end": 1.2655},
+        ],
+        c4_s=PARITY_C4_S,
+        glide_s=PARITY_GLIDE_S,
+    ), "the corrected glide landing was refused"
+    assert _parity_rearticulation_is_articulated(
+        [
+            {"midi": 64, "articulated": False},
+            {"midi": 64, "articulated": True},
+        ]
+    ), "the articulated repeat was refused"
+    assert not _parity_rearticulation_is_articulated(
+        [
+            {"midi": 64, "articulated": False},
+            {"midi": 64, "articulated": False},
+        ]
+    ), "a lost articulation flag passed"
 
 
 FIXTURE_JSONS = ("cases.json", "intonation.json", "yin.json", "yin-rates.json")

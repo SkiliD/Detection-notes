@@ -24,6 +24,8 @@ CLICK_HZ = 2800.0
 CLICK_S = 0.045
 ACCENT_GAIN = 1.6
 CLICK_GAIN = 0.22
+CLICK_DECAY_S = 0.012  # click envelope decay constant
+CLICK_HARMONIC_MIX = 0.4  # share of the 2nd harmonic in the click's tone
 
 class TimerHandle(Protocol):
     """What a scheduler must hand back: a cancellable, KEPT-alive handle."""
@@ -42,8 +44,8 @@ def click(sr: int, accent: bool = False) -> np.ndarray:
     """One metronome click as float32 (sharp attack, ~45 ms decay)."""
     n = int(sr * CLICK_S)
     t = np.arange(n) / sr
-    env = np.exp(-t / 0.012)
-    tone = np.sin(2 * np.pi * CLICK_HZ * t) + 0.4 * np.sin(4 * np.pi * CLICK_HZ * t)
+    env = np.exp(-t / CLICK_DECAY_S)
+    tone = np.sin(2 * np.pi * CLICK_HZ * t) + CLICK_HARMONIC_MIX * np.sin(4 * np.pi * CLICK_HZ * t)
     return (CLICK_GAIN * (ACCENT_GAIN if accent else 1.0) * env * tone).astype(np.float32)
 
 

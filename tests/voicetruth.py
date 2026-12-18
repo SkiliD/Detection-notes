@@ -341,6 +341,9 @@ class Accuracy:
     intruders: int          # extra notes INSIDE a sung note
     worst_start_ms: float
     worst_pitch_st: float
+    mean_start_ms: float = 0.0
+    mean_end_ms: float = 0.0
+    worst_end_ms: float = 0.0
 
     @property
     def exact(self) -> bool:
@@ -350,8 +353,9 @@ class Accuracy:
     def line(self) -> str:
         return (
             f"{self.matched}/{self.truth_n} notes, {self.extra} extra "
-            f"({self.intruders} inside), attack gap <= "
-            f"{self.worst_start_ms:.0f} ms"
+            f"({self.intruders} inside), onset {self.mean_start_ms:.0f} ms "
+            f"mean / {self.worst_start_ms:.0f} ms worst, release "
+            f"{self.mean_end_ms:.0f} ms mean / {self.worst_end_ms:.0f} ms worst"
         )
 
 
@@ -381,7 +385,8 @@ def measure(
     """
     used = [False] * len(detected)
     matched = 0
-    worst_start = 0.0
+    starts_ms: list[float] = []
+    ends_ms: list[float] = []
     worst_pitch = 0.0
     for ev in truth:
         best_j: int | None = None
@@ -396,7 +401,8 @@ def measure(
             continue
         used[best_j] = True
         matched += 1
-        worst_start = max(worst_start, best_dt * 1000.0)
+        starts_ms.append(best_dt * 1000.0)
+        ends_ms.append(abs(detected[best_j].end - (ev.start_s + ev.dur_s)) * 1000.0)
         worst_pitch = max(worst_pitch, abs(detected[best_j].midi - ev.midi))
 
     intruders = 0
@@ -415,8 +421,11 @@ def measure(
         missing=len(truth) - matched,
         extra=sum(1 for j in range(len(detected)) if not used[j]),
         intruders=intruders,
-        worst_start_ms=round(worst_start, 1),
+        worst_start_ms=round(max(starts_ms, default=0.0), 1),
         worst_pitch_st=round(worst_pitch, 2),
+        mean_start_ms=round(float(np.mean(starts_ms)), 1) if starts_ms else 0.0,
+        mean_end_ms=round(float(np.mean(ends_ms)), 1) if ends_ms else 0.0,
+        worst_end_ms=round(max(ends_ms, default=0.0), 1),
     )
 
 

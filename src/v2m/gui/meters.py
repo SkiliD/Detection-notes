@@ -83,7 +83,7 @@ class AccuracyPlot(pg.QtWidgets.QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        # card background, consistent with the hint cards
+        # instrument frame, consistent with the reading surfaces
         p.setPen(QPen(QColor(widgets.BORDER), 1))
         p.setBrush(QColor(widgets.BG_CARD))
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10, 10)
@@ -103,7 +103,7 @@ class AccuracyPlot(pg.QtWidgets.QWidget):
         if n:
             ww = (w - 2 * pad) / n
             f = p.font()
-            f.setPointSize(7)
+            f.setPointSizeF(widgets.TYPE_CAPTION)
             for i, (midi, cents) in enumerate(self._points):
                 c = max(-50.0, min(50.0, cents))
                 x = pad + (i + 0.5) * ww
@@ -290,19 +290,28 @@ class LiveIndicator(pg.QtWidgets.QWidget):
         super().__init__(widget_parent(parent))
         lay = pg.QtWidgets.QHBoxLayout(self)
         left = pg.QtWidgets.QVBoxLayout()
-        self.label_note = pg.QtWidgets.QLabel("—")
+        self.label_note = pg.QtWidgets.QLabel("")
         self.label_note.setStyleSheet(
-            f"font-size: 21pt; font-weight: bold; color: {widgets.NOTE_TEXT_COLOR};"
+            f"font-size: {widgets.TYPE_SECTION:g}pt; font-weight: bold; "
+            f"color: {widgets.NOTE_TEXT_COLOR};"
+        )
+        self.label_note_state = pg.QtWidgets.QLabel("")
+        self.label_note_state.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
         )
         self.label_hz = pg.QtWidgets.QLabel("")
         self.label_rms = pg.QtWidgets.QLabel("")
         self.label_input_state = pg.QtWidgets.QLabel("")
-        self.label_input_state.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_input_state.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.tuning = TuningMeter()
         self.label_tuning = pg.QtWidgets.QLabel("")
         self._tuning_cents: float | None = None
         self._rms = 0.0
+        self._has_note = False
         left.addWidget(self.label_note)
+        left.addWidget(self.label_note_state)
         left.addWidget(self.label_hz)
         left.addWidget(self.tuning)
         left.addWidget(self.label_tuning)
@@ -317,11 +326,14 @@ class LiveIndicator(pg.QtWidgets.QWidget):
         self.label_note_count = pg.QtWidgets.QLabel("0")
         self.label_note_count.setAlignment(pg.QtCore.Qt.AlignmentFlag.AlignRight)
         self.label_note_count.setStyleSheet(
-            f"font-size: 30pt; font-weight: bold; color: {widgets.ACCENT};"
+            f"font-size: {widgets.TYPE_DISPLAY:g}pt; font-weight: bold; "
+            f"color: {widgets.TEXT};"
         )
         self.label_count_unit = pg.QtWidgets.QLabel("")
         self.label_count_unit.setAlignment(pg.QtCore.Qt.AlignmentFlag.AlignRight)
-        self.label_count_unit.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_count_unit.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         right.addWidget(self.label_note_count)
         right.addWidget(self.label_count_unit)
         right.addStretch(1)
@@ -332,6 +344,8 @@ class LiveIndicator(pg.QtWidgets.QWidget):
         self.label_note_count.setText(str(count))
 
     def retranslate(self) -> None:
+        if not self._has_note:
+            self.label_note.setText(tr("ui live note idle"))
         self.update_rms(self._rms)
         self.label_count_unit.setText(tr("ui live notes label"))
         self.label_tuning.setText(
@@ -347,13 +361,15 @@ class LiveIndicator(pg.QtWidgets.QWidget):
         note-long average.
         """
         if midi_float is None or hz != hz:  # NaN check
-            self.label_note.setText("—")
+            self._has_note = False
+            self.label_note.setText(tr("ui live note idle"))
             self.label_hz.setText("")
             self.tuning.set_cents(None)
             self._tuning_cents = None
             self.label_tuning.clear()
             return
         nearest = int(round(midi_float))
+        self._has_note = True
         self.label_note.setText(note_display_pair(nearest))
         self.label_hz.setText(f"{format_number(hz, 1)} Hz")
         # the sung pitch vs its NEAREST piano note, in cents — the number a
@@ -368,16 +384,29 @@ class LiveIndicator(pg.QtWidgets.QWidget):
     def set_input_state(self, key: str, **values: object) -> None:
         self.label_input_state.setText(tr(key).format(**values))
 
+    def set_note_state(self, text: str) -> None:
+        """The confirmation line under the note (page owns its wording)."""
+        self.label_note_state.setText(text)
+
     def set_theme(self) -> None:
         """Refresh the local styles that are assembled when this view is built."""
         self.label_note.setStyleSheet(
-            f"font-size: 30pt; font-weight: bold; color: {widgets.NOTE_TEXT_COLOR};"
+            f"font-size: {widgets.TYPE_SECTION:g}pt; font-weight: bold; "
+            f"color: {widgets.NOTE_TEXT_COLOR};"
         )
-        self.label_input_state.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_input_state.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
+        self.label_note_state.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.label_note_count.setStyleSheet(
-            f"font-size: 30pt; font-weight: bold; color: {widgets.ACCENT};"
+            f"font-size: {widgets.TYPE_DISPLAY:g}pt; font-weight: bold; "
+            f"color: {widgets.TEXT};"
         )
-        self.label_count_unit.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_count_unit.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.tuning.update()
         self.update()
 

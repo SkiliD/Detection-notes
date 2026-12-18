@@ -47,6 +47,16 @@ def test_the_stem_is_minted_at_the_first_export_and_reused():
     assert ctl.take_stem() == stem
 
 
+def test_a_requeued_replay_keeps_its_turn_at_the_front():
+    ctl = _ctl()
+    ctl.enqueue_replay("live_interrupted")
+    ctl.enqueue_replay("live_later")
+    ctl.enqueue_replay("live_interrupted", front=True)
+    assert ctl.replay_queue() == ["live_interrupted", "live_later"]
+    ctl.enqueue_replay("live_interrupted", front=True)
+    assert ctl.replay_queue() == ["live_interrupted", "live_later"]
+
+
 def test_begin_take_forgets_the_buffers_but_keeps_the_queue():
     ctl = _ctl()
     ctl.handle_export({"live": 1, "final": 1})  # mints AND queues this take

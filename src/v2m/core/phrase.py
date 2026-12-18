@@ -131,39 +131,28 @@ class PhraseComparison:
         return not self.missing and not self.added and self.n_moved == 0 and self.n_shifted == 0
 
 
-def _bpm_of(report: dict, document: ReadingDocument | None = None) -> float:
-    """The report's BPM, through the one frozen-document reader.
+def _bpm_of(document: ReadingDocument | None) -> float:
+    """The validated document's BPM, or the fallback for a refused side.
 
     The reader owns the fallback too: an absent or unusable tempo is 120.0,
-    the same value `BeatGrid` applies to a tempo-less result. A caller that
-    already validated the document passes it, so the rows are read once.
+    the same value `BeatGrid` applies to a tempo-less result. A refused
+    document (None) has no accepted tempo, so it takes the same fallback.
     """
-    if document is not None:
-        return document.bpm
-    try:
-        return read_reading_document(report).bpm
-    except InvalidReading:
-        return DEFAULT_BPM
+    return document.bpm if document is not None else DEFAULT_BPM
 
 
-def _note_list(report: dict, document: ReadingDocument | None = None) -> list[dict]:
-    """The report's accepted note dicts, in singing order.
+def _note_list(document: ReadingDocument | None) -> list[dict]:
+    """The validated document's accepted note dicts, in singing order.
 
-    The lines stay DICTS: the comparison's drill-down reads `start_s` and
-    `midi`, and the archive/JSON output keeps its existing shape. The shared
-    reader decides whether the document is readable at all; when it refuses
-    one row, the whole side has no lines (a silently thinned report would
-    claim differences the document never described). A validated document
-    skips the second read without changing that verdict.
+    The lines stay the caller's DICTS: the comparison's drill-down reads
+    `start_s` and `midi` and keeps the figure the comparison drills into,
+    which a Note does not carry. The shared reader already accepted every
+    row; a refused document (None) has no lines (a silently thinned report
+    would claim differences the document never described).
     """
     if document is None:
-        try:
-            read_reading_document(report)
-        except InvalidReading:
-            return []
-    # the reader accepted every row, so the caller's dicts are the lines:
-    # they carry the figure the comparison drills into, which a Note does not
-    rows = list(report["notes"])
+        return []
+    rows = list(document.rows)
     rows.sort(key=lambda item: float(item["start_s"]))
     return rows
 
@@ -185,7 +174,9 @@ def compare_reports(
     """Compare two exported reports of the same phrase, side by side.
 
     Each side is validated by the shared reader once; the comparison below
-    works from that verdict rather than re-reading the document.
+    works from that verdict rather than re-reading the document. Each
+    side is validated on its own: a refused side has no lines and the
+    fallback tempo, and the other side keeps its rows and tempo.
     """
     return _compare_documents(a, b, stem_a, stem_b, None, None)
 
@@ -216,17 +207,19 @@ def _compare_documents(
     classify per the policy above, onsets judged at take B's tempo
     (beats), so a slightly different tempo does not read as a time shift.
     """
-    if document_a is None or document_b is None:
+    if document_a is None:
         try:
-            if document_a is None:
-                document_a = read_reading_document(a)
-            if document_b is None:
-                document_b = read_reading_document(b)
+            document_a = read_reading_document(a)
         except InvalidReading:
-            document_a = document_b = None
-    notes_a = _note_list(a, document_a)
-    notes_b = _note_list(b, document_b)
-    bpm_a, bpm_b = _bpm_of(a, document_a), _bpm_of(b, document_b)
+            document_a = None
+    if document_b is None:
+        try:
+            document_b = read_reading_document(b)
+        except InvalidReading:
+            document_b = None
+    notes_a = _note_list(document_a)
+    notes_b = _note_list(document_b)
+    bpm_a, bpm_b = _bpm_of(document_a), _bpm_of(document_b)
     scale_a = bpm_a / bpm_b
     tol = _pairing_window(bpm_b)
     beats_s = 60.0 / bpm_b  # one quarter beat of take B, in seconds

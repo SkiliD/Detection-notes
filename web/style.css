@@ -1,5 +1,5 @@
 /* A take, set like a printed page: a night band for the title, cream paper for
-   the reading, copper only where something is acted on.
+   the reading, copper only on the live take and on the one action it asks for.
 
    The shell is FLAT — hairlines between sections, corners capped at 2 px, no
    card, no shadow, no glow. A page about a voice is a sheet of paper; a stack
@@ -33,6 +33,12 @@
   --control-edge: #a0845a;
   --copper: #b06b34;
   --copper-deep: #8a4f24;
+  /* The keyboard ring. It is NOT copper: a focus state is not the take, and a
+     page where every ring glows copper has no live colour left. It must clear
+     3:1 on the paper AND on the masthead's night band (the three words' rings
+     sit there), which pins it to a narrow middle band: 4.16:1 on #f8f1e3 and
+     3.73:1 on #131a27. */
+  --ring: #7d7360;
   /* The intonation scale, at the desktop's own bands (< 10 cents, < 25,
      beyond): green / amber / red as 13 px text, deeper than the desktop's
      fills so each one clears 4.5:1 on paper. */
@@ -55,12 +61,6 @@
      would re-draw the very line this replaced. */
   --button: #9d8963;
   --button-hover: #9c8862;
-  /* The masthead pills sit on the night BAND in both palettes, so one fill
-     answers to that band — and it stays in the warm family rather than
-     importing a blue-grey chip onto a copper page: 3.12:1 on #131a27 (3.38 on
-     the darker #0b111c) with the ivory label at 4.88:1; hover 3.32 / 4.59. */
-  --link-fill: #75664a;
-  --link-fill-hover: #7a6a4c;
   /* An INACTIVE control keeps its field and loses its ink: the field goes quiet
      (1.17:1 on the paper — WCAG 1.4.11 exempts inactive components) while the
      label stays a readable WORD at 5.73:1. An opacity fade takes the label
@@ -69,25 +69,32 @@
   --button-off-ink: #5c5344;
   --plate: #a4622b;
   --plate-hover: #8f5626;
+  /* The press goes one tone deeper than the hover: the page's one gesture is
+     felt in the metal, not only in the 1 px sink every button takes. The
+     ivory label clears 4.5:1 on it (6.9:1 on this tone). */
+  --plate-press: #7a4a1e;
   --plate-ink: #fff8ec;
   --meter-track: #ece0c8;
   --slider-track: #dfcfae;
-  --zebra: rgba(176, 107, 52, 0.035);
-  --zebra-hover: rgba(176, 107, 52, 0.075);
+  --zebra: rgba(29, 36, 48, 0.035);
+  --zebra-hover: rgba(29, 36, 48, 0.075);
   --playing-tint: rgba(176, 107, 52, 0.14);
-  --hint-rule: rgba(176, 107, 52, 0.3);
+  --link-rule: rgba(29, 36, 48, 0.3);
   /* The roll paints itself on a canvas, so its colours live here too: the two
      themes can then never drift apart from the page they sit on. */
   --roll-bg: #fffdf7;
   --roll-lane: rgba(29, 36, 48, 0.055);
   --roll-grid: rgba(29, 36, 48, 0.07);
-  --roll-rule: rgba(176, 107, 52, 0.3);
+  --roll-rule: rgba(29, 36, 48, 0.16);
+  /* The pale example bars: the page ink at quarter strength, never the
+     copper the real take owns. */
+  --roll-bar-ghost: rgba(29, 36, 48, 0.25);
   /* Words the canvas paints — octave labels, second marks — are invisible to
      every automated check, so they are measured here by hand over the roll's
      own background (#fffdf7, and a black key's lane over it): the previous
      0.85 and 0.6 washes read 4.24:1 and 2.36:1, the second marks being the
      least readable words on the page. Opaque, they read 5.77 and 6.31. */
-  --roll-label: #8a4f24;
+  --roll-label: #655c4d;
   --roll-time: #5f5749;
   --roll-bar: rgba(176, 107, 52, 0.86);
   --roll-bar-preview: rgba(176, 107, 52, 0.28);
@@ -95,7 +102,19 @@
   --roll-glint: rgba(255, 246, 232, 0.42);
   --roll-outline: #1d2430;
   --roll-playhead: #8a4f24;
-  --roll-playhead-glow: rgba(138, 79, 36, 0.45);
+  /* Four type steps and four spacing steps, the same roles as the desktop's
+     `TYPE_*` and `SPACE_*` ladders: caption, body, section, display; tight,
+     related, section, page. Every screen size below reads one of these — a
+     fifth value is a finding, not a style. The printed sheet keeps four of its
+     own, in points. */
+  --type-caption: 12.5px;
+  --type-body: 16px;
+  --type-section: 19px;
+  --type-display: clamp(32px, 5.4vw, 44px);
+  --space-1: 8px;
+  --space-2: 16px;
+  --space-3: 24px;
+  --space-4: 48px;
   --serif: Georgia, "Iowan Old Style", "Times New Roman", serif;
   --sans: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   color-scheme: light;
@@ -118,6 +137,8 @@
   --control-edge: #7a6749;
   --copper: #d9a76c;
   --copper-deep: #e9c99b;
+  /* The same ring on night paper: 6.58:1 on #111827 and 7.01:1 on the band. */
+  --ring: #b3aa98;
   /* The verdicts must stay legible on night blue, not only on paper: the same
      three meanings, lightened just enough to sit at 13 px. */
   --tune-ok: #8fbfa0;
@@ -125,7 +146,7 @@
   --tune-off: #e2907f;
   /* The same warm field on darker paper — 3.17:1 on #111827 with the ivory
      label at 4.88:1 (hover 3.37 / 4.59) — because a blue-grey control reads as
-     a chip borrowed from another page; this is the pill's own tan, so a
+     a chip borrowed from another page; this is the control's own tan, so a
      control is the same material in both palettes. */
   --button: #75664a;
   --button-hover: #7a6a4c;
@@ -137,19 +158,22 @@
   /* Hover DEEPENS the plate in both palettes: a lighter copper puts the ivory
      label under 4.5:1 (measured 3.98 on #b06b34). */
   --plate-hover: #96582a;
+  /* Deeper than the hover here too, and still 6.9:1 under the ivory label. */
+  --plate-press: #7f4b24;
   --plate-ink: #fff8ec;
   --meter-track: #243040;
   --slider-track: #1d2735;
-  --zebra: rgba(217, 167, 108, 0.06);
-  --zebra-hover: rgba(217, 167, 108, 0.11);
+  --zebra: rgba(244, 239, 230, 0.05);
+  --zebra-hover: rgba(244, 239, 230, 0.09);
   --playing-tint: rgba(217, 167, 108, 0.14);
-  --hint-rule: rgba(217, 167, 108, 0.34);
+  --link-rule: rgba(244, 239, 230, 0.34);
   --roll-bg: #161f2c;
   /* Black keys go DARKER on a dark roll, never lighter: the lane cue is what
      makes a contour readable without counting rows. */
   --roll-lane: rgba(0, 0, 0, 0.22);
   --roll-grid: rgba(244, 239, 230, 0.06);
-  --roll-rule: rgba(217, 167, 108, 0.32);
+  --roll-rule: rgba(244, 239, 230, 0.16);
+  --roll-bar-ghost: rgba(244, 239, 230, 0.25);
   --roll-label: rgba(233, 201, 155, 0.9);
   /* 0.7 keeps the second marks at 5.5:1 on the night roll. */
   --roll-time: rgba(201, 194, 179, 0.7);
@@ -159,7 +183,6 @@
   --roll-glint: rgba(255, 250, 240, 0.35);
   --roll-outline: #0b111c;
   --roll-playhead: #e9c99b;
-  --roll-playhead-glow: rgba(233, 201, 155, 0.45);
   color-scheme: dark;
 }
 
@@ -172,7 +195,7 @@ body {
   background: var(--paper);
   color: var(--ink);
   font-family: var(--sans);
-  font-size: 16px;
+  font-size: var(--type-body);
   line-height: 1.62;
   -webkit-font-smoothing: antialiased;
 }
@@ -187,13 +210,38 @@ body {
 }
 
 .wrap {
-  width: min(var(--measure), calc(100% - 44px));
+  width: min(var(--measure), calc(100% - var(--space-3)));
   margin: 0 auto;
 }
 
 @media (min-width: 1000px) {
   .wrap {
-    width: min(var(--measure-wide), calc(100% - 72px));
+    width: min(var(--measure-wide), calc(100% - var(--space-4)));
+  }
+
+  /* Two columns: the live take on the left, the notes it wrote on the right.
+     The transport, the roll and the readout are ONE stack, and the notes are
+     another, so the two never push each other's sections apart. `minmax(0, …)`
+     is what lets the notes table scroll inside its own box instead of widening
+     the grid; the tutorial and the colophon span both columns because they
+     belong to the page, not to one of its halves. */
+  main.wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    column-gap: var(--space-4);
+    align-items: start;
+  }
+
+  .guide,
+  .footer {
+    grid-column: 1 / -1;
+  }
+
+  /* The right column starts level with the transport, which carries no rule of
+     its own: a line there would draw beside nothing. */
+  .sheet > section:first-of-type {
+    border-top: 0;
+    padding-top: var(--space-3);
   }
 
   /* A level meter is a gauge, so it is capped here: stretched across the wide
@@ -208,20 +256,16 @@ body {
 /* ---------------------------------------------------------------- masthead */
 
 .masthead {
-  padding: 46px 0 30px;
+  padding: var(--space-4) 0 var(--space-3);
   background: var(--night);
   color: var(--ivory);
-  border-bottom: 2px solid var(--copper);
-}
-
-.masthead .wrap {
-  position: relative;
+  border-bottom: 2px solid var(--rule-strong);
 }
 
 h1 {
   margin: 0;
   font-family: var(--serif);
-  font-size: clamp(32px, 5.4vw, 44px);
+  font-size: var(--type-display);
   font-weight: 400;
   line-height: 1.05;
   letter-spacing: -0.012em;
@@ -229,58 +273,74 @@ h1 {
 }
 
 .deck {
-  margin: 14px 0 0;
+  margin: var(--space-2) 0 0;
   max-width: 46ch;
   color: var(--deck-ink);
   text-wrap: pretty;
 }
 
-/* The two pills — appearance and language — share one corner, so neither can
-   drift onto the title. A 2 px corner, like every button. */
+/* The masthead names its three words — appearance, language, help — in one
+   colophon line under the deck, not in three pills in a corner: a title page
+   gives its instruments a line, and three identical lozenges read as a
+   toolbar. The line keeps the caption step and a 24 px target. */
 .tools {
-  position: absolute;
-  top: 3px;
-  right: 0;
   display: flex;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
 }
 
 .link {
-  /* No stroke: the fill is the boundary (3:1 against the night band), and the
-     label is ivory rather than the deck's grey, which does not reach 4.5:1 on
-     that fill. */
+  /* Text, not a field: the underline is the control's promise, so the word
+     sits at the deck's own weight instead of carrying a box. Ivory is the
+     label a reader can find on the night band; the closing line is the deck's
+     grey, and that line goes to ivory under the pointer. The 24 px box is the
+     pointer target, not the word: "EN" is 16 px wide on its own. */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   border: 0;
-  border-radius: 2px;
-  background: var(--link-fill);
+  background: none;
+  padding: 0;
   color: var(--ivory);
   font: inherit;
-  font-size: 12px;
-  padding: 4px 9px;
+  font-size: var(--type-caption);
+  text-decoration: underline;
+  text-decoration-color: var(--deck-ink);
+  text-underline-offset: 4px;
   cursor: pointer;
-  transition: background-color 90ms ease-out;
 }
 
 .link:hover,
 .link:focus-visible {
-  background: var(--link-fill-hover);
+  text-decoration-color: var(--ivory);
 }
 
 /* ---------------------------------------------------------------- sections */
 
 section {
-  padding: 28px 0 30px;
+  padding: var(--space-3) 0 var(--space-3);
   border-top: 1px solid var(--rule);
 }
 
-main > section:first-of-type {
+/* The live half and the reading half are two plain stacks on a narrow screen;
+   the wide page sets them side by side. */
+.live,
+.sheet {
+  min-width: 0;
+}
+
+.live > section:first-of-type {
   border-top: 0;
-  padding-top: 24px;
+  padding-top: var(--space-3);
 }
 
 h2 {
-  margin: 0 0 14px;
+  margin: 0 0 var(--space-2);
   font-family: var(--serif);
-  font-size: 19px;
+  font-size: var(--type-section);
   font-weight: 400;
   letter-spacing: 0.002em;
   text-wrap: balance;
@@ -292,7 +352,7 @@ h2 {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-1);
 }
 
 button {
@@ -301,8 +361,8 @@ button {
   background: var(--button);
   color: var(--ink);
   font: inherit;
-  font-size: 14px;
-  padding: 8px 15px;
+  font-size: var(--type-body);
+  padding: 8px 16px;
   cursor: pointer;
   /* The bevel: one lit line on top, so a press is felt. No gradient, and no
      shadow around the control — a floating card is not a button. */
@@ -325,14 +385,15 @@ button:focus-visible,
 #roll:focus-visible,
 .guide > summary:focus-visible,
 .file input:focus-visible + span,
+.companion input:focus-visible,
 input[type="range"]:focus-visible {
-  outline: 2px solid var(--copper);
+  outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 
 /* The one plate the page asks the singer to press: flat copper, ivory label,
    and the SAME shape as every other control — a primary action is not a bigger
-   pill, it is the only filled one. */
+   field, it is the only filled one. */
 button.primary {
   background: var(--plate);
   color: var(--plate-ink);
@@ -341,6 +402,12 @@ button.primary {
 
 button.primary:hover:not(:disabled) {
   background: var(--plate-hover);
+}
+
+/* One tone deeper than the hover: pressing the one action the page asks for
+   is felt in the metal as well as in the sink every button takes. */
+button.primary:active:not(:disabled) {
+  background: var(--plate-press);
 }
 
 /* An inactive control keeps its FIELD and drops its ink — it does not fade
@@ -358,13 +425,20 @@ button:disabled {
 }
 
 /* A text link that disables drops its underline: the line is the promise of a
-   click, and a control that refuses the press must not draw it. It is the one
-   thing their disabled state changes — the field and the word stay
-   `button:disabled`'s own pair above, so no contrast moves — and the rule is
-   shared by both links so neither can keep a stale line by copy-paste. */
+   click, and a control that refuses the press must not draw it. The rule is
+   shared by every text link so none can keep a stale line by copy-paste; the
+   field and the word stay `button:disabled`'s own pair above. */
 .balance-reset:disabled,
-.guide-link:disabled {
+.guide-link:disabled,
+.link-quiet:disabled {
   text-decoration: none;
+}
+
+/* The transport's words refuse that field too: a word that turns into a box
+   when it is off is a second control next to the plate. Off, it is the same
+   readable `--button-off-ink` word on the page's own surface. */
+.link-quiet:disabled {
+  background: none;
 }
 
 .file input {
@@ -378,28 +452,71 @@ button:disabled {
    button competing with the plate. */
 .file span {
   display: inline-block;
-  padding: 8px 2px;
-  color: var(--copper-deep);
-  font-size: 14px;
+  padding: 8px 0;
+  color: var(--ink);
+  font-size: var(--type-body);
   cursor: pointer;
   text-decoration: underline;
-  text-decoration-color: var(--hint-rule);
+  text-decoration-color: var(--link-rule);
   text-underline-offset: 4px;
 }
 
 .file span:hover {
-  text-decoration-color: var(--copper);
+  text-decoration-color: var(--ink);
 }
 
-/* A margin note in the reading, not a caption inside a box. */
+/* A picker that cannot replace the take looks disabled too: the label is the
+   visible control, and a pointer cursor would promise a dialog that refuses. */
+.file.is-disabled {
+  pointer-events: none;
+}
+
+.file.is-disabled span {
+  color: var(--button-off-ink);
+  text-decoration: none;
+  cursor: default;
+}
+
+/* A margin note in the reading, not a caption inside a box. The rule is a
+   neutral hairline: a copper edge here marks nothing the singer can act on. */
 .status {
-  margin: 14px 0 0;
-  padding-left: 12px;
-  border-left: 2px solid var(--hint-rule);
+  margin: var(--space-2) 0 0;
+  padding-left: 16px;
+  border-left: 1px solid var(--rule-strong);
   color: var(--muted);
-  font-family: var(--serif);
-  font-style: italic;
-  font-size: 14px;
+  font-size: var(--type-caption);
+  line-height: 1.55;
+}
+
+/* The opt-in desktop analysis sits after the transport's status line: its
+   checkbox keeps the page's 24 px target floor, and the retry link and the
+   answer share the transport's quiet word style. */
+.companion {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 24px;
+  margin-top: var(--space-1);
+  color: var(--ink);
+  font-size: var(--type-body);
+  cursor: pointer;
+}
+
+.companion span {
+  min-width: 0;
+}
+
+.companion input {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+.companion-status[hidden],
+.link-quiet[hidden] {
+  display: none;
 }
 
 /* ------------------------------------------------------------------- tuner */
@@ -407,7 +524,7 @@ button:disabled {
 .readout {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: var(--space-3);
 }
 
 .note {
@@ -417,7 +534,7 @@ button:disabled {
      when the first note arrives. */
   min-height: 1em;
   font-family: var(--serif);
-  font-size: 52px;
+  font-size: var(--type-display);
   line-height: 1;
   letter-spacing: -0.02em;
   color: var(--copper-deep);
@@ -426,8 +543,14 @@ button:disabled {
 .hz {
   margin: 0;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--type-caption);
   font-variant-numeric: tabular-nums;
+}
+
+.meter-label {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: var(--type-caption);
 }
 
 .meter {
@@ -435,6 +558,16 @@ button:disabled {
   height: 5px;
   background: var(--meter-track);
   overflow: hidden;
+}
+
+/* The readout prints a reading, and the gauge belongs to the microphone: a
+   file take and the demo are played without one, so the meter leaves the page
+   and the section leaves too when it has no note to print — no empty band
+   under the roll. */
+.readout[hidden],
+.meter[hidden],
+.meter-label[hidden] {
+  display: none;
 }
 
 /* A level meter, not a measurement: one flat copper bar, no glow, and never
@@ -452,9 +585,15 @@ button:disabled {
    example is boxed, and nothing else. It is also a seek surface, so its frame
    is a control boundary (3:1), not a decorative hairline. */
 .roll-frame {
-  padding: 8px;
+  padding: var(--space-1);
   border: 1px solid var(--control-edge);
   border-radius: 2px;
+}
+
+#example {
+  color: var(--muted);
+  font-size: var(--type-caption);
+  margin: var(--space-1) 0 0;
 }
 
 canvas {
@@ -474,10 +613,10 @@ canvas.seekable {
 /* The playback clock: muted, tabular, only while something is sounding. */
 .roll-clock {
   display: flex;
-  gap: 8px;
-  margin: 9px 0 0;
+  gap: var(--space-1);
+  margin: var(--space-1) 0 0;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--type-caption);
   font-variant-numeric: tabular-nums;
 }
 
@@ -486,7 +625,7 @@ canvas.seekable {
 }
 
 .clock-sep {
-  color: var(--copper);
+  color: var(--muted);
 }
 
 /* The shortcut hints: a margin note beside the roll, never a legend block.
@@ -494,11 +633,11 @@ canvas.seekable {
 .hints {
   display: grid;
   gap: 2px;
-  margin: 12px 0 0;
-  padding-left: 12px;
-  border-left: 2px solid var(--hint-rule);
+  margin: var(--space-2) 0 0;
+  padding-left: 16px;
+  border-left: 1px solid var(--rule);
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--type-caption);
   text-wrap: pretty;
 }
 
@@ -512,7 +651,7 @@ canvas.seekable {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 16px;
+  gap: var(--space-2);
   flex-wrap: wrap;
 }
 
@@ -522,8 +661,35 @@ canvas.seekable {
 
 .notes-actions {
   display: flex;
-  gap: 8px;
+  gap: var(--space-1);
   flex-wrap: wrap;
+  align-items: center;
+}
+
+/* A quiet action in the reading: underlined text on the paper, never a second
+   plate competing with the export action. The word keeps the body size; the
+   24 px box is the pointer target, as for every control (WCAG 2.2 AA 2.5.8).
+   Same pattern as the tutorial's links, and the same disabled pair as every
+   button: `button:disabled` paints the quiet field and the readable word. */
+.link-quiet {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--type-body);
+  text-decoration: underline;
+  text-decoration-color: var(--link-rule);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.link-quiet:hover,
+.link-quiet:focus-visible {
+  text-decoration-color: var(--ink);
 }
 
 /* Voice / piano balance: a small mixer strip drawn as one quiet line. */
@@ -531,10 +697,10 @@ canvas.seekable {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
-  margin: 14px 0 18px;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 var(--space-3);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--type-caption);
 }
 
 /* WCAG 2.2 AA (2.5.8): the pointer target is a 24 px box, and the 6 px track
@@ -544,7 +710,7 @@ canvas.seekable {
   height: 24px;
   appearance: none;
   background: transparent;
-  accent-color: var(--copper);
+  accent-color: var(--ink);
   cursor: pointer;
 }
 
@@ -563,11 +729,12 @@ canvas.seekable {
   box-shadow: inset 0 0 0 1px var(--control-edge);
 }
 
-/* The knob is solid copper on a flat tan track framed by a 1 px control-edge
-   line, with a paper ring: the thumb clears 3:1 against the track (3.14 light,
-   3.13 dark) and the ring clears 3:1 against the knob (4.28 light, 3.68 dark),
-   so the slider stays identifiable wherever it sits (WCAG 1.4.11 — a pale knob
-   on a pale track reads as one continuous bar). */
+/* The knob is the page's INK on a flat tan track framed by a 1 px control-edge
+   line, with a paper ring and no drop shadow: the thumb clears 3:1 against the
+   track by a wide margin in both palettes, and the paper ring separates it from
+   the track, so the slider stays identifiable wherever it sits (WCAG 1.4.11 —
+   a pale knob on a pale track reads as one continuous bar). Copper is not a
+   control's colour: it belongs to the take. */
 .balance-row input[type="range"]::-webkit-slider-thumb {
   appearance: none;
   width: 18px;
@@ -576,8 +743,8 @@ canvas.seekable {
   margin-top: -6px;
   border-radius: 50%;
   border: 0;
-  background: var(--plate);
-  box-shadow: 0 0 0 2px var(--paper), 0 1px 3px rgba(90, 60, 30, 0.32);
+  background: var(--ink);
+  box-shadow: 0 0 0 2px var(--paper);
 }
 
 .balance-row input[type="range"]::-moz-range-thumb {
@@ -585,8 +752,8 @@ canvas.seekable {
   height: 18px;
   border-radius: 50%;
   border: 0;
-  background: var(--plate);
-  box-shadow: 0 0 0 2px var(--paper), 0 1px 3px rgba(90, 60, 30, 0.32);
+  background: var(--ink);
+  box-shadow: 0 0 0 2px var(--paper);
 }
 
 /* The slider disables too, and follows the same pattern as every other
@@ -641,7 +808,7 @@ canvas.seekable {
   padding: 0;
   color: var(--muted);
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--type-caption);
   text-decoration: underline;
   text-underline-offset: 3px;
   cursor: pointer;
@@ -650,7 +817,7 @@ canvas.seekable {
 /* The notes list keeps its six columns readable instead of squeezing them:
    on a narrow screen the list scrolls sideways, the page never does. */
 .table-scroll {
-  margin-top: 4px;
+  margin-top: var(--space-1);
   overflow-x: auto;
   scrollbar-width: thin;
 }
@@ -659,7 +826,7 @@ canvas.seekable {
    `tabindex="0"` puts it in the tab chain (axe's `scrollable-region-focusable`),
    and the ring says which box the arrows will move. */
 .table-scroll:focus-visible {
-  outline: 2px solid var(--copper);
+  outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 
@@ -672,16 +839,15 @@ table {
 th,
 td {
   text-align: left;
-  padding: 7px 10px 7px 0;
+  padding: 8px 16px 8px 0;
   font-weight: 400;
 }
 
 th {
-  padding-bottom: 6px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--rule-strong);
-  font-size: 11px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  font-size: var(--type-caption);
+  font-weight: 500;
   color: var(--muted);
 }
 
@@ -697,17 +863,19 @@ tbody tr:hover td {
   background: var(--zebra-hover);
 }
 
-/* The row's number in the display face: the list reads like a programme, not
-   like a data dump. */
+/* The row's number stays quiet and aligned: the table reads like a programme,
+   not like a data dump. */
 td:first-child {
-  font-family: var(--serif);
-  font-style: italic;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
   width: 3ch;
 }
 
+/* A doubt is a caution, not the live metal: it reads as the emphasized word it
+   is, and copper stays the take's own signal. */
 td.doubt {
-  color: var(--copper);
+  color: var(--ink);
+  font-weight: 500;
 }
 
 td.cents-ok {
@@ -731,6 +899,7 @@ td.cents-off {
    is the column's own gap, since a right-aligned cell has none of the left
    padding that separates the others. */
 @media (min-width: 1000px) {
+  /* The wide page: the same query as the layout at the top of this file. */
   th:nth-child(1),
   td:nth-child(1),
   th:nth-child(2),
@@ -740,18 +909,17 @@ td.cents-off {
   th:nth-child(5),
   td:nth-child(5) {
     text-align: right;
-    padding-right: 20px;
+    padding-right: 24px;
   }
 }
 
 /* The take's intonation, one quiet line: a summary under the table it
    summarises, never a panel competing with it. */
 .intonation {
-  margin: 9px 0 0;
+  margin: var(--space-1) 0 0;
   color: var(--muted);
-  font-family: var(--serif);
-  font-style: italic;
-  font-size: 14px;
+  font-size: var(--type-caption);
+  line-height: 1.5;
 }
 
 /* The row of the note being heard: a copper edge and a wash, so the eye can
@@ -774,85 +942,113 @@ tr.playing td:nth-child(4) {
 .fineprint {
   margin: 0;
   color: var(--muted);
-  font-family: var(--serif);
-  font-style: italic;
-  font-size: 13.5px;
+  font-size: var(--type-caption);
   text-wrap: pretty;
-  line-height: 1.6;
+  line-height: 1.55;
   max-width: 66ch;
 }
 
-/* The tutorial: one summary line, the steps behind it. It is a printed
-   instruction sheet, so it keeps the paper's voice — a serif heading, muted
-   body, numbered steps — rather than becoming a panel with a coloured badge. */
+/* The tutorial: Help owns the entrance, and the open sheet's title is also its
+   close handle. It is a printed instruction sheet, so it keeps the paper's
+   voice — a serif heading, muted body, numbered steps — rather than becoming a
+   panel with a coloured badge. */
 .guide {
-  margin: 0 0 10px;
-  padding: 14px 0 16px;
-  border-bottom: 1px solid var(--rule);
+  margin: 0;
+  /* The sheet follows the notes now, so its rule sits ABOVE it: the footer
+     already draws the line under it. */
+  padding: var(--space-2) 0 0;
+  border-top: 1px solid var(--rule);
+}
+
+/* With scripts, closed, the sheet is HELP: it leaves no summary line at the
+   page's foot, so the masthead's Aide is the only entrance. Without scripts the
+   summary stays the native fallback that opens the steps. Open, the title sits
+   with the steps, and the foot carries a second close. */
+.js .guide:not([open]) {
+  display: none;
 }
 
 .guide > summary {
   color: var(--ink);
   cursor: pointer;
   font-family: var(--serif);
-  font-size: 15px;
+  font-size: var(--type-section);
   line-height: 1.5;
   /* A control like any button: the 24 px floor, not the line's own height. */
   min-height: 24px;
 }
 
 .guide > summary::marker {
-  color: var(--copper);
+  color: var(--muted);
 }
 
 .guide > summary:hover {
-  color: var(--copper-deep);
+  color: var(--ink);
 }
 
 .guide[open] > summary {
-  margin-bottom: 10px;
+  margin-bottom: var(--space-2);
 }
 
 .guide-steps {
-  margin: 0 0 12px;
-  padding-left: 22px;
+  margin: 0 0 var(--space-2);
+  padding-left: 24px;
   max-width: 64ch;
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--type-body);
   line-height: 1.62;
 }
 
 .guide-steps li + li {
-  margin-top: 8px;
+  margin-top: var(--space-1);
 }
 
-/* The tutorial's entrance to the demo: a text link on the PAPER, never the
-   masthead pill — that fill is drawn for the night band and reads as a badge
-   inside a printed instruction sheet. 24 px tall for WCAG 2.2's pointer
-   target, while the word keeps the paragraph's own size. */
+/* The tutorial is the page's ONE entrance: it appears because the reader
+   asked for it, and nothing it shows is a measurement. 140 ms, ease-out,
+   opacity and transform only — the notes below never reflow. Print and a
+   reduced-motion reader both get the sheet without the animation. */
+@keyframes guide-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.guide[open] .guide-steps {
+  animation: guide-in 140ms ease-out;
+}
+
+/* The tutorial's entrance to the demo: a text link on the PAPER, ink on ink.
+   The masthead's ivory belongs to the night band and would read pale inside a
+   printed instruction sheet. 24 px tall for WCAG 2.2's pointer target, while
+   the word keeps the paragraph's own size. */
 .guide-link {
   display: inline-flex;
   align-items: center;
   min-height: 24px;
-  margin-left: 4px;
+  margin-left: 8px;
   border: 0;
   background: none;
   padding: 0;
   color: var(--ink);
   font: inherit;
   text-decoration: underline;
-  text-decoration-color: var(--hint-rule);
+  text-decoration-color: var(--link-rule);
   text-underline-offset: 3px;
   cursor: pointer;
 }
 
 .guide-link:hover,
 .guide-link:focus-visible {
-  text-decoration-color: var(--copper);
+  text-decoration-color: var(--ink);
 }
 
 .guide-print {
-  margin: 10px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin: var(--space-1) 0 0;
 }
 
 .guide-print .guide-link {
@@ -870,10 +1066,11 @@ tr.playing td:nth-child(4) {
    measure, so the block fills the sheet it is drawn on. `break-inside: avoid`
    because a step split across the fold is read twice or not at all. */
 @media (min-width: 1000px) {
+  /* The wide page: the same query as the layout at the top of this file. */
   .guide-steps {
     max-width: none;
     columns: 2;
-    column-gap: 56px;
+    column-gap: var(--space-4);
   }
 
   .guide-steps li {
@@ -882,44 +1079,29 @@ tr.playing td:nth-child(4) {
 }
 
 .footer {
-  margin-top: 8px;
-  padding: 24px 0 40px;
+  margin-top: var(--space-1);
+  padding: var(--space-3) 0 var(--space-4);
   border-top: 1px solid var(--rule);
 }
 
 .footer .fineprint + .fineprint {
-  margin-top: 12px;
+  margin-top: var(--space-2);
 }
 
 /* ------------------------------------------------------------------ narrow */
 
 @media (max-width: 620px) {
   .masthead {
-    padding: 40px 0 26px;
-  }
-
-  /* The pills leave their corner on a narrow screen: overlapping the title is
-     how they read before, and a header is a column there anyway. */
-  .tools {
-    position: static;
-    margin-top: 16px;
+    padding: var(--space-3) 0 var(--space-3);
   }
 
   section {
-    padding: 24px 0 26px;
+    padding: var(--space-3) 0 var(--space-3);
   }
 
   .readout {
     flex-wrap: wrap;
-    gap: 12px 16px;
-  }
-
-  .note {
-    font-size: 40px;
-  }
-
-  .wrap {
-    width: calc(100% - 28px);
+    gap: var(--space-2);
   }
 
   .balance-row input[type="range"] {
@@ -940,61 +1122,50 @@ tr.playing td:nth-child(4) {
    812 x 375 the widest phone in landscape spent 190 px of a 375 px window on
    the masthead — half the screen before the first control — and a 640 x 360
    window left only the title and the tutorial above the fold. The header is
-   trimmed instead of scrolled past; the deck and the pills stay, smaller. */
+   trimmed instead of scrolled past; the deck and the three words stay, smaller. */
 @media (max-height: 480px) {
   .masthead {
-    padding: 20px 0 16px;
-  }
-
-  .masthead h1 {
-    font-size: 30px;
+    padding: var(--space-2) 0 var(--space-2);
   }
 
   .deck {
-    margin-top: 8px;
-    font-size: 14px;
+    margin-top: var(--space-1);
+  }
+
+  .tools {
+    margin-top: var(--space-1);
   }
 
   section {
-    padding: 18px 0 20px;
-  }
-
-  .guide {
-    padding: 10px 0 12px;
+    padding: var(--space-2) 0 var(--space-3);
   }
 }
 
-/* A control settles under the pointer and the level meter smooths its bar:
-   both are CSS transitions, and a reader who asked for less motion gets
-   neither (the painting and the playhead are canvas frames, and keep going). */
+/* A control settles under the pointer, the level meter smooths its bar and
+   the tutorial's sheet settles into place: two transitions and one entrance,
+   and a reader who asked for less motion gets none of them (the painting and
+   the playhead are canvas frames, and keep going). */
 @media (prefers-reduced-motion: reduce) {
   button,
-  .link,
   .meter-fill {
     transition: none;
+  }
+
+  .guide[open] .guide-steps {
+    animation: none;
   }
 }
 
 @media (max-width: 420px) {
-  h1 {
-    font-size: 30px;
-  }
-
-  .deck {
-    font-size: 15px;
-  }
-
-  .note {
-    font-size: 34px;
-  }
-
-  .actions button {
-    flex: 1 1 auto;
+  /* The plate takes its own row, the words wrap under it: the same one plate
+     and the rest in words as the wide page, and a press lands on the word it
+     names instead of on an empty half-row the old equal stretch handed it. */
+  #record {
+    flex: 1 1 100%;
   }
 
   .file span {
     flex: 1 1 100%;
-    padding-left: 2px;
   }
 }
 
@@ -1023,7 +1194,7 @@ tr.playing td:nth-child(4) {
     --zebra: transparent;
     --zebra-hover: transparent;
     --playing-tint: transparent;
-    --hint-rule: #999;
+    --link-rule: #999;
     color-scheme: light;
   }
 
@@ -1044,6 +1215,11 @@ tr.playing td:nth-child(4) {
     width: auto;
     max-width: none;
     margin: 0;
+  }
+
+  /* The sheet is one column, whatever the screen did. */
+  main.wrap {
+    display: block;
   }
 
   /* The masthead becomes the sheet's title block: the same rule, no band. */
@@ -1096,8 +1272,9 @@ tr.playing td:nth-child(4) {
   /* The tutorial prints as it reads: one column, its heading attached to its
      steps, and no step split across the fold. */
   .guide {
-    padding: 0 0 8pt;
-    border-bottom: 1pt solid #bbb;
+    padding: 8pt 0 0;
+    border-top: 1pt solid #bbb;
+    border-bottom: 0;
   }
 
   .guide > summary {
@@ -1108,7 +1285,10 @@ tr.playing td:nth-child(4) {
 
   .guide-steps {
     max-width: none;
-    font-size: 10.5pt;
+    /* `beforeprint` opens the sheet: paper does not animate, and a snapshot
+       caught mid-fade would print a blank tutorial. */
+    animation: none;
+    font-size: 10pt;
     line-height: 1.45;
   }
 
@@ -1124,7 +1304,7 @@ tr.playing td:nth-child(4) {
   }
 
   table {
-    font-size: 10.5pt;
+    font-size: 10pt;
   }
 
   thead {

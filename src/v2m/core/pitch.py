@@ -29,6 +29,18 @@ FMAX = 2100.0  # ~ C7
 # sits far below (measured 0.000-0.05; the old fallback rejected above 0.6,
 # so 0.35 keeps a wide margin under it while killing the rumble).
 MIN_PITCH_QUALITY = 0.35
+# YIN's own frame gates inside `yin_pitch` (the JS port imports the SAME
+# values from the generated `web/constants.js`, so both engines decide
+# identically): a quieter frame is silence; d'(tau) is read against the dip
+# threshold, and an argmin fallback above the reject threshold is noise.
+YIN_SILENCE_PEAK = 1e-4  # frame peak below this: no pitch
+YIN_EPS = 1e-12  # zero-guard for the running mean and the parabola denominator
+YIN_DIP_MIN = 0.15  # first dip under this, not still descending, is the period
+YIN_DIP_REJECT = 0.6  # argmin fallback above this is aperiodic
+# Both pYIN and the reporting-only fine curve read this window at the analysis
+# rate. The fine curve is the SAME frame grid, so its readings line up with
+# pYIN's times without a second clock.
+OFFLINE_FRAME_LENGTH = 2048
 # A LOW RUMBLE (mic handling, desk thump — the fake low note at the start of
 # a live take) carries no energy above ~400 Hz, while ANY voiced frame has
 # harmonics and formants up there: the share of rms carried by the 500 Hz+
@@ -37,6 +49,9 @@ MIN_PITCH_QUALITY = 0.35
 # take's quietest low notes dip to 0.034-0.049 of HF share (measured on
 # chant.wav, 5 frames) — a floor of 0.05 erased one and shifted the tempo.
 # The rumble, at 0.003, stays an order of magnitude under it.
+# The gate's window is pYIN's own 2048-sample frame, centred on the frame:
+# an end-of-file low note keeps its whole window (zero padding stands for the
+# missing future), and a pure 110 Hz sine has no 500 Hz+ share at all.
 HF_ENERGY_HZ = 500.0
 HF_SHARE_MIN = 0.03
 LOW_RUMBLE_MAX_HZ = 200.0  # the HF gate only judges LOW reads (G3 and below)
@@ -47,16 +62,17 @@ LOW_RUMBLE_MAX_HZ = 200.0  # the HF gate only judges LOW reads (G3 and below)
 # still sees the note (measured on the real takes: orphan attacks whose
 # cleaned-curve gap holds NO voiced frame at all). Where the long-window
 # curve is UNVOICED but the signal is above the absolute silence gate,
-# the span is re-read at the live geometry (window 512, 23 ms); sustained
-# PERIODICITY there grafts voiced frames into the curve. Voice presence
+# the span is re-read at the live geometry (window 512, 23 ms at the
+# production 22.05 kHz); sustained PERIODICITY there grafts voiced frames
+# into the curve. Voice presence
 # is answered by a curve (the short window's own reading), never by an
 # attack rule — a silent/unvoiced burst has no sustained period and stays
 # unvoiced (the consonant corpus pins that). The level gate is ABSOLUTE
 # (the same bar the live path draws), not a relative floor (ADR 0003):
 # a quiet voice is re-read like a loud one.
-RESCUE_WINDOW = 512  # samples: the live engine's short window
+RESCUE_WINDOW = 512  # samples at 22.05 kHz: the live engine's short window
 RESCUE_MIN_SPAN_S = 0.05  # a shorter unvoiced span is not a swallowed note
-RESCUE_COVER = 0.6  # share of the span the short window must voice
+RESCUE_COVER = 0.6  # share of the ELIGIBLE short windows that must read a period
 RESCUE_MAX_SPAN_S = 4.0  # longer spans are silence/breath passages: skip
 # A swallowed note is a PLATEAU at the short window; a legato ramp is a
 # MOVING reading (measured: the ramp's frames trace neighbour -> neighbour
@@ -93,18 +109,26 @@ class PitchTrack:
 
     times: np.ndarray  # (n,) times in seconds (frame center)
     hz: np.ndarray  # (n,) frequency (NaN when unvoiced)
-    confidence: np.ndarray  # (n,) voicing probability
+    # (n,) voicing evidence in [0, 1]: pYIN's probability where pYIN read
+    # the frame, or the swallow rescue's measured short-window periodicity
+    # mapped to the same scale (1 - d') where the short reading grafted it.
+    confidence: np.ndarray
     # True where |df0/dt| exceeds the transition threshold (vibrato peaks
     # aside, these are portamento ramps and note hand-overs). None until
     # clean_pitch computes it: pitch estimation must read STABLE plateaus
     # only, never the ramp that leads into them.
     transition: np.ndarray | None = None
+    # The same frames re-read by plain YIN, whose parabolic interpolation
+    # resolves the period far below pYIN's 10-cent reporting bins. This is a
+    # MEASUREMENT for the intonation report only: segmentation, labels and
+    # the key snap read `hz`, never this curve.
+    fine_hz: np.ndarray | None = None
 
 
 def _rescue_swallowed_spans(
     y: np.ndarray, sr: int, hop: int, f0: np.ndarray, vprob: np.ndarray
 ) -> float:
-    """Re-read unvoiced spans at the live geometry, IN PLACE on f0/vprob.
+    """Re-read unvoiced spans at the live geometry (22.05 kHz), IN PLACE on f0/vprob.
 
     pYIN's 2048 window reads vprob ~0.01 through a voiced burst whose note
     the live engine's 23 ms window sees — the measured deficit between the
@@ -112,14 +136,16 @@ def _rescue_swallowed_spans(
     enough to be a note (`RESCUE_MIN_SPAN_S`) and short enough not to be a
     rest passage (`RESCUE_MAX_SPAN_S`), where the signal stays above the
     ABSOLUTE silence gate, is re-read with the short window: where the
-    short-window frames sustain their periodicity over `RESCUE_COVER` of
-    the span, the curve inherits them — voiced, from the short reading.
+    short-window readings sustain their periodicity over `RESCUE_COVER` of
+    the eligible windows, the curve inherits the plateau — voiced, each
+    grafted frame carrying 1 − the best covering reading's measured d' as
+    its confidence.
     A breath (noise, no sustained period) stays unvoiced; so does a true
     silence. Nothing is re-read where the long window already voiced the
     curve, and `clean_pitch`'s median still runs on the merged curve.
 
-    Returns the re-read span total in seconds (the rescue's measured cost
-    driver — where the take's time went, the profile table shows it).
+    Returns the seconds actually grafted (supported frames only) — the
+    rescue's measured cost driver, where the take's time went.
     """
     rescued_s = 0.0
     # 1) the ABSENT spans of the long-window curve. Only NaN frames are
@@ -144,7 +170,8 @@ def _rescue_swallowed_spans(
             start = None
     if start is not None:
         spans.append((start, len(unvoiced)))
-    # 2) re-read each span at the live geometry (a sliding short window)
+    # 2) re-read each span at the live geometry (a sliding 512-sample
+    # short window at 22.05 kHz)
     for lo, hi in spans:
         # the ABSOLUTE silence gate (audio_io's, the live path's own bar):
         # below it nothing is re-read — a true silence stays a silence. The
@@ -168,13 +195,16 @@ def _rescue_swallowed_spans(
         rms = float(np.mean(frame_rms[audible[0] : audible[-1] + 1]))
         if rms < GATE_RMS:
             continue
-        # coverage counts the sweep frames that CARRY signal: the share is
-        # of the audible frames, never of the span's silence
+        # coverage counts the sweep WINDOWS that CARRY signal: the share is
+        # of the eligible windows, never of the span's silence
         covered = 0
         eligible = 0
         w = RESCUE_WINDOW
         pos = 0
-        read_hz: list[float] = []
+        # (window start, pitch, d'): every accepted short reading keeps the
+        # evidence it rests on, so the graft can carry a MEASURED confidence
+        # and cover only the frames a periodic window actually sees.
+        reads: list[tuple[int, float, float]] = []
         while pos + w <= len(seg):
             frame = seg[pos : pos + w]
             frms = float(np.sqrt(np.mean(frame.astype(np.float64) ** 2)))
@@ -185,9 +215,9 @@ def _rescue_swallowed_spans(
                 q = quality.get("quality", 1.0)
                 if hz == hz and q <= MIN_PITCH_QUALITY:
                     covered += 1
-                    read_hz.append(hz)
+                    reads.append((pos, hz, q))
             pos += w // 2
-        if eligible < 2 or covered < RESCUE_COVER * eligible or not read_hz:
+        if eligible < 2 or covered < RESCUE_COVER * eligible or not reads:
             continue
         # 3) the span must read as ONE PLATEAU, not a glide: most readings
         # sit in a one-semitone band around their median, and a ramp that
@@ -196,10 +226,14 @@ def _rescue_swallowed_spans(
         # notes). Subharmonic folds (a reading 2x/3x/4x under another one)
         # are estimator artifacts at a burst's edges, dropped before the
         # vote — a ramp's readings spread along the slide and fail it.
-        kept = [h for h in read_hz if not any(1.97 <= g / h <= 4.06 for g in read_hz if g > h)]
-        if len(kept) < 3:
+        kept_reads = [
+            (pos, hz, q)
+            for pos, hz, q in reads
+            if not any(1.97 <= g / hz <= 4.06 for _, g, _ in reads if g > hz)
+        ]
+        if len(kept_reads) < 3:
             continue
-        read_midi = np.array([69.0 + 12.0 * np.log2(h / 440.0) for h in kept])
+        read_midi = np.array([69.0 + 12.0 * np.log2(hz / 440.0) for _, hz, _ in kept_reads])
         median_m = float(np.median(read_midi))
         inlier = np.abs(read_midi - median_m) <= RESCUE_SPREAD_ST
         if float(inlier.mean()) < RESCUE_INLIER_SHARE:
@@ -215,12 +249,60 @@ def _rescue_swallowed_spans(
             ends_on_next = abs(last_m - next_m) <= RESCUE_BRIDGE_ST
             if starts_on_prev and ends_on_next and abs(prev_m - next_m) > RESCUE_SPREAD_ST:
                 continue
-        # 4) the span is a swallowed voiced note: graft the short reading in
+        # 4) the span is a swallowed voiced note: graft the PLATEAU's short
+        # reading in. Only frames a reading OF THE GRAFTED PLATEAU covers
+        # receive the pitch: the coverage share is of the ELIGIBLE windows,
+        # not of the frames, so the accepted span may still hold a breath/
+        # noise tail. A breath with its own periodicity (a narrowband
+        # formant) reads at another pitch; its frames are NOT supported by
+        # the plateau and stay unvoiced — painting them would invent a note.
+        # A frame's confidence is the best supporting reading's own d',
+        # mapped monotonically (0 = perfect period -> 1.0;
+        # MIN_PITCH_QUALITY -> 0.65), never a constant 1.0. A subharmonic
+        # edge reading still proves the plateau's periodicity when its
+        # unfolded pitch (×2/×3/×4) is inside the band; it supports the
+        # frame but stays out of the PITCH VOTE.
+        plateau_inliers = [
+            (pos, q) for (pos, _hz, q), in_band in zip(kept_reads, inlier, strict=True) if in_band
+        ]
+        plateau_reads = list(plateau_inliers)
+        first_pos = min(pos for pos, _q in plateau_inliers)
+        last_pos = max(pos for pos, _q in plateau_inliers)
+        kept_pos = {pos for pos, _hz, _q in kept_reads}
+        for pos, hz, q in reads:
+            if pos in kept_pos:
+                continue
+            # a subharmonic fold supports the plateau only at its EDGE: a
+            # 110/73 Hz breath 0.10 s later is a pitch fold of 220, but it
+            # is not local to the plateau and must not paint its frames.
+            if not (first_pos - w < pos < last_pos + w):
+                continue
+            read_m = 69.0 + 12.0 * np.log2(hz / 440.0)
+            if any(
+                abs(read_m + 12.0 * np.log2(d) - median_m) <= RESCUE_SPREAD_ST for d in (2, 3, 4)
+            ):
+                plateau_reads.append((pos, q))
+        support_q = np.full(ahi - alo, np.nan)
+        for pos, q in plateau_reads:
+            # the reading's window supports the frames whose CENTRE it
+            # contains: a window that ends 3 ms into a breath frame must
+            # not paint that frame (the old start-based span did).
+            first = max(0, pos // hop - 1)
+            last = min(ahi - alo - 1, (pos + w) // hop + 1)
+            for k in range(first, last + 1):
+                if pos <= k * hop + hop // 2 < pos + w:
+                    if not np.isfinite(support_q[k]) or q < support_q[k]:
+                        support_q[k] = q
         median_hz = 440.0 * 2.0 ** ((median_m - 69.0) / 12.0)
-        for i in range(alo, ahi):
+        grafted = 0
+        for k, i in enumerate(range(alo, ahi)):
+            q = support_q[k]
+            if not np.isfinite(q):
+                continue
             f0[i] = median_hz
-            vprob[i] = 1.0
-        rescued_s += span_s
+            vprob[i] = float(np.clip(1.0 - q, 0.0, 1.0))
+            grafted += 1
+        rescued_s += grafted * hop / sr
     return rescued_s
 
 
@@ -344,6 +426,24 @@ def _pyin_observation_kernel(
     return observation, voiced
 
 
+def _padded_offline_signal(y: np.ndarray) -> np.ndarray:
+    """The offline frame grid's zero-padded signal, centred on each frame.
+
+    Frame i starts at padded[i * hop]: with half-window zero padding, its
+    CENTRE is sample i * hop of the original signal, which is the time
+    `librosa.times_like` reports. pYIN, the fine curve and the low-rumble HF
+    guard all read this one timeline, so no window can measure a different
+    moment than the frame it judges.
+    """
+    half = OFFLINE_FRAME_LENGTH // 2
+    return np.pad(y, (half, half), mode="constant")
+
+
+def _offline_frames(padded: np.ndarray, hop: int) -> np.ndarray:
+    """The shared 2048-sample frame matrix over `_padded_offline_signal`."""
+    return librosa.util.frame(padded, frame_length=OFFLINE_FRAME_LENGTH, hop_length=hop)
+
+
 def _pyin_batched(
     y: np.ndarray,
     sr: int,
@@ -361,11 +461,11 @@ def _pyin_batched(
     """
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
-    frame_length = 2048
+    frame_length = OFFLINE_FRAME_LENGTH
     min_period = int(np.floor(sr / FMAX))
     max_period = min(int(np.ceil(sr / FMIN)), frame_length - 1)
-    padded = np.pad(y, (frame_length // 2, frame_length // 2), mode="constant")
-    frames = librosa.util.frame(padded, frame_length=frame_length, hop_length=hop)
+    padded = _padded_offline_signal(y)
+    frames = _offline_frames(padded, hop)
     librosa.util.valid_audio(y)
     from librosa import sequence
     from librosa.core.pitch import (
@@ -441,31 +541,34 @@ def track_pitch_offline(y: np.ndarray, sr: int, frame_ms: float = 20.0) -> Pitch
 
     # Low rumble is band-limited, unlike voiced notes. Apply the HF check only
     # to low reads; a pure-sine test tone above the boundary is valid evidence.
-    n_fft = 2048
-    if len(y) >= n_fft:
-        from scipy.signal import butter, filtfilt
+    # The window is the SAME 2048-sample frame pYIN read, centred on the frame
+    # by `_offline_frames`, so an end-of-file low note is measured on the
+    # samples that produced its pitch instead of a truncated tail. Every
+    # FINITE low read is checked, including a frame kept by a confident
+    # neighbour but below the confident gate: that neighbour rule exists to
+    # bridge short notes, not to let a low rumble through unchecked.
+    from scipy.signal import butter, filtfilt
 
-        # `output="ba"` is the numpy-array form this filter needs; the cast
-        # states that choice because scipy's stub still offers the SOS tuple
-        # and a `None` path, so the two-name unpack reads as ambiguous.
-        coeffs = cast(
-            "tuple[np.ndarray, np.ndarray]",
-            butter(4, HF_ENERGY_HZ / (sr / 2), "high", output="ba"),
-        )
-        bh, ah = coeffs
-        hf = filtfilt(bh, ah, np.asarray(y, dtype=np.float64))
-        n_frames = min(len(f0), (len(y) - n_fft) // hop + 1)
-        for i in range(n_frames):
-            if not gate[i]:
-                continue
-            frequency = f0[i]
-            if not np.isfinite(frequency) or frequency >= LOW_RUMBLE_MAX_HZ:
-                continue
-            start = i * hop
-            total_rms = float(np.sqrt(np.mean(y[start : start + n_fft] ** 2)))
-            high_rms = float(np.sqrt(np.mean(hf[start : start + n_fft] ** 2)))
-            if high_rms < HF_SHARE_MIN * max(total_rms, 1e-9):
-                f0[i] = np.nan
+    # `output="ba"` is the numpy-array form this filter needs; the cast
+    # states that choice because scipy's stub still offers the SOS tuple
+    # and a `None` path, so the two-name unpack reads as ambiguous.
+    coeffs = cast(
+        "tuple[np.ndarray, np.ndarray]",
+        butter(4, HF_ENERGY_HZ / (sr / 2), "high", output="ba"),
+    )
+    bh, ah = coeffs
+    padded = _padded_offline_signal(y)
+    padded = np.asarray(padded, dtype=np.float64)
+    hf = filtfilt(bh, ah, padded)
+    for i, frequency in enumerate(f0):
+        if not np.isfinite(frequency) or frequency >= LOW_RUMBLE_MAX_HZ:
+            continue
+        start = i * hop
+        frame = padded[start : start + OFFLINE_FRAME_LENGTH]
+        total_rms = float(np.sqrt(np.mean(frame**2)))
+        high_rms = float(np.sqrt(np.mean(hf[start : start + OFFLINE_FRAME_LENGTH] ** 2)))
+        if high_rms < HF_SHARE_MIN * max(total_rms, 1e-9):
+            f0[i] = np.nan
 
     times = librosa.times_like(f0, sr=sr, hop_length=hop)
     confidence = np.where(np.isnan(f0), 0.0, vprob)
@@ -473,16 +576,56 @@ def track_pitch_offline(y: np.ndarray, sr: int, frame_ms: float = 20.0) -> Pitch
         times=np.asarray(times, dtype=float),
         hz=np.asarray(f0, dtype=float),
         confidence=np.asarray(confidence, dtype=float),
+        fine_hz=_fine_pitch_curve(y, sr, hop, len(f0)),
     )
 
 
-class YinBlock:
-    """Incremental YIN estimator with a clock that survives buffer trims."""
+def _fine_pitch_curve(y: np.ndarray, sr: int, hop: int, n_frames: int) -> np.ndarray:
+    """YIN's interpolated pitch on pYIN's own frames, for reporting only.
 
-    def __init__(self, sr: int, window: int = 1024, hop: int = 256):
+    pYIN reports one pitch per 10-cent bin; its candidate curve cannot resolve
+    an intonation report finer than that grid. `yin_pitch` already refines the
+    chosen lag with a parabola, so the same 2048-sample frames re-read by YIN
+    give a continuous reading without moving a single frame. The frame matrix
+    is rebuilt here, with the same padding and hop as `_pyin_batched`, so
+    `fine_hz[i]` describes the same moment as `times[i]`.
+
+    NaN frames stay NaN. These values are never fed back into segmentation or
+    labels; `notes._plateau_fine_pitch` reads them on a note's stable plateau.
+    """
+    padded = _padded_offline_signal(y)
+    frames = _offline_frames(padded, hop)
+    n = min(n_frames, frames.shape[1])
+    out = np.full(n_frames, np.nan, dtype=float)
+    out[:n], _quality = _yin_frames(frames[:, :n], sr)
+    return out
+
+
+class YinBlock:
+    """Incremental YIN estimator with a clock that survives buffer trims.
+
+    `long_window` + `low_hz` enable the live low-pitch re-read: when the
+    short frame reads a finite pitch below `low_hz`, the same frame ending
+    is measured again over the last `long_window` samples. The long read
+    ends at the short frame's end, so it uses only past samples: frame
+    times, the hop and the display latency do not move. A low frame at the
+    very start of a stream falls back to the short window until one full
+    long window exists.
+    """
+
+    def __init__(
+        self,
+        sr: int,
+        window: int = 1024,
+        hop: int = 256,
+        long_window: int | None = None,
+        low_hz: float | None = None,
+    ):
         self.sr = sr
         self.window = window
         self.hop = hop
+        self.long_window = int(long_window) if long_window and long_window > window else None
+        self.low_hz = float(low_hz) if low_hz is not None else None
         self.buffer = np.zeros(0, dtype=np.float32)
         self.pos = 0
         self.offset = 0
@@ -507,6 +650,23 @@ class YinBlock:
             t = (self.offset + self.pos + self.window / 2) / self.sr
             quality: dict[str, float] = {}
             hz = yin_pitch(frame, self.sr, quality_out=quality)
+            if (
+                self.long_window is not None
+                and self.low_hz is not None
+                and np.isfinite(hz)
+                and hz < self.low_hz
+            ):
+                start = self.pos + self.window - self.long_window
+                if start >= 0:
+                    long_quality: dict[str, float] = {}
+                    long_hz = yin_pitch(
+                        self.buffer[start : self.pos + self.window],
+                        self.sr,
+                        quality_out=long_quality,
+                    )
+                    if np.isfinite(long_hz):
+                        hz = long_hz
+                        quality = long_quality
             periodic = np.isfinite(hz) and quality.get("quality", 1.0) <= MIN_PITCH_QUALITY
             if np.isfinite(hz) and not (periodic or self._prev_periodic):
                 hz = float("nan")
@@ -515,7 +675,8 @@ class YinBlock:
             self.pos += self.hop
 
         # The overlap remains in the buffer, but its sample origin moves too.
-        cut = max(0, self.pos - self.window)
+        keep = max(self.window, (self.long_window or self.window) - self.window)
+        cut = max(0, self.pos - keep)
         if cut:
             self.buffer = self.buffer[cut:]
             self.pos -= cut
@@ -532,7 +693,7 @@ def yin_pitch(
 ) -> float:
     """Estimate one frame's pitch; optionally return YIN's periodicity score."""
     x = np.asarray(frame, dtype=np.float64)
-    if np.max(np.abs(x)) < 1e-4:
+    if np.max(np.abs(x)) < YIN_SILENCE_PEAK:
         return float("nan")
     width = len(x)
     tau_min = max(2, int(sr / fmax))
@@ -557,11 +718,11 @@ def yin_pitch(
         cumulative[width - taus] + (total - cumulative[taus]) - 2.0 * correlation[taus]
     ) / (width - taus)
     running_mean = np.cumsum(difference[1:]) / taus
-    d_prime = difference[1:] / np.where(running_mean == 0.0, 1e-12, running_mean)
+    d_prime = difference[1:] / np.where(running_mean == 0.0, YIN_EPS, running_mean)
 
     best = None
     for index in range(tau_min - 1, tau_max - 1):
-        if d_prime[index] < 0.15:
+        if d_prime[index] < YIN_DIP_MIN:
             if index + 1 < len(d_prime) and d_prime[index] > d_prime[index + 1]:
                 continue
             best = index
@@ -571,7 +732,7 @@ def yin_pitch(
         if not len(region):
             return float("nan")
         best = tau_min - 1 + int(np.argmin(region))
-        if d_prime[best] > 0.6:
+        if d_prime[best] > YIN_DIP_REJECT:
             return float("nan")
     if quality_out is not None:
         quality_out["quality"] = float(d_prime[best])
@@ -580,6 +741,93 @@ def yin_pitch(
     if 0 < best < len(d_prime) - 1:
         left, middle, right = d_prime[best - 1], d_prime[best], d_prime[best + 1]
         denominator = 2.0 * (left + right - 2.0 * middle)
-        if abs(denominator) > 1e-12:
+        if abs(denominator) > YIN_EPS:
             tau += (left - right) / denominator
     return float(sr / tau)
+
+
+def _yin_frames(
+    frames: np.ndarray,
+    sr: int,
+    fmin: float = FMIN,
+    fmax: float = FMAX,
+    batch_size: int = 256,
+) -> tuple[np.ndarray, np.ndarray]:
+    """`yin_pitch` over a stack of frames (width, n_frames), in bounded batches.
+
+    The offline fine curve and the attack voicing context read YIN on a fixed
+    frame grid: one Python dispatch per frame dominated the pitch stage. This
+    applies the same closed-form d'(tau), the same thresholds and the same
+    parabolic interpolation to every column; `tests/test_pitch.py` pins the
+    two readings equal, NaN included. Returns (hz, quality), both NaN where
+    `yin_pitch` reads NaN. Batching bounds the temporary arrays' memory on
+    long takes.
+    """
+    x = np.asarray(frames)
+    width, n = x.shape
+    hz = np.full(n, np.nan)
+    quality = np.full(n, np.nan)
+    tau_min = max(2, int(sr / fmax))
+    tau_max = min(width - 1, int(sr / fmin))
+    if tau_max <= tau_min or n == 0:
+        return hz, quality
+    fft_size = 1
+    while fft_size < 2 * width:
+        fft_size <<= 1
+    taus = np.arange(1, tau_max + 1)
+    lo = tau_min - 1
+
+    for first in range(0, n, batch_size):
+        last = min(n, first + batch_size)
+        xa = np.asarray(x[:, first:last], dtype=np.float64)
+        active = np.max(np.abs(xa), axis=0) >= YIN_SILENCE_PEAK
+        if not active.any():
+            continue
+        xa = xa[:, active]
+        power = xa * xa
+        cumulative = np.empty((width + 1, xa.shape[1]))
+        cumulative[0] = 0.0
+        np.cumsum(power, axis=0, out=cumulative[1:])
+        total = cumulative[width]
+        spectrum = np.fft.rfft(xa, fft_size, axis=0)
+        correlation = np.fft.irfft(spectrum * np.conj(spectrum), fft_size, axis=0)[:width]
+        difference = np.empty((tau_max + 1, xa.shape[1]))
+        difference[0] = 0.0
+        difference[1:] = (
+            cumulative[width - taus] + (total - cumulative[taus]) - 2.0 * correlation[taus]
+        ) / (width - taus)[:, None]
+        running_mean = np.cumsum(difference[1:], axis=0) / taus[:, None]
+        d_prime = difference[1:] / np.where(running_mean == 0.0, YIN_EPS, running_mean)
+
+        # the scalar loop's first dip under the threshold, not still descending
+        candidates = d_prime[lo:-1]
+        descending = candidates > d_prime[lo + 1 :]
+        hit = (candidates < YIN_DIP_MIN) & ~descending
+        has_hit = hit.any(axis=0)
+        best = np.where(
+            has_hit,
+            lo + np.argmax(hit, axis=0),
+            lo + np.argmin(d_prime[lo:], axis=0),
+        )
+        columns = np.arange(xa.shape[1])
+        best_quality = d_prime[best, columns]
+        rejected = ~has_hit & (best_quality > YIN_DIP_REJECT)
+        kept = ~rejected
+        kept_columns = columns[kept]
+        found = first + np.flatnonzero(active)
+        quality[found[kept]] = best_quality[kept]
+
+        b = best[kept]
+        c = kept_columns
+        left = d_prime[np.maximum(b - 1, 0), c]
+        middle = d_prime[b, c]
+        right = d_prime[np.minimum(b + 1, tau_max - 1), c]
+        denominator = 2.0 * (left + right - 2.0 * middle)
+        interpolates = (b < tau_max - 1) & (np.abs(denominator) > YIN_EPS)
+        shift = np.where(
+            interpolates,
+            (left - right) / np.where(interpolates, denominator, 1.0),
+            0.0,
+        )
+        hz[found[kept]] = sr / (b + 1.0 + shift)
+    return hz, quality

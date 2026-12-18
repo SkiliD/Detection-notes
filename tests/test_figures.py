@@ -153,3 +153,11 @@ def test_summary_and_short_labels():
         "3N",
         "",
     ]
+
+
+def test_short_label_strips_the_longest_dotted_suffix_first():
+    assert short_label("noire pointée") == "N."
+    assert short_label("noire double-pointée") == "N.."
+    # a space-spelled variant must not leave a dangling "double"
+    assert short_label("noire double pointée") == "N.."
+    assert short_label("blanche") == "B"

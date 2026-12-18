@@ -23,7 +23,7 @@ const VIBRATO_CENTS = 12; // peak: 24 cents peak-to-peak stays inside HOLD_ST
 const PEAK = 0.22;
 const ATTACK_S = 0.012;
 const RELEASE_S = 0.04;
-const GAP_S = 0.07;
+export const GAP_S = 0.07;
 const HARMONICS = [1, 0.45, 0.2, 0.1];
 
 /**
@@ -65,6 +65,20 @@ export const DEMO_NOTES = [
   // real measurement, and the colour scale would go untested in the page.
   { midi: 67, seconds: 0.6, cents: 25 },
 ];
+
+/**
+ * The demo's written score as ghost notes: the prepared notes' heights and
+ * durations, laid out from zero with the same gap the signal leaves.
+ */
+export function demoGhostNotes() {
+  let cursor = 0;
+  return DEMO_NOTES.map(({ midi, seconds }) => {
+    const start = cursor;
+    const end = start + seconds;
+    cursor = end + GAP_S;
+    return { start, end, midi };
+  });
+}
 
 /**
  * The demo take as mono float samples at `sr`, concatenated exactly as a

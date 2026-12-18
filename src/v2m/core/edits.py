@@ -382,15 +382,7 @@ def refresh_result_facts(
         observation=observation,
         previous_rests=previous_rests,
     )
-    result.key = facts.key
-    result.chord = facts.chord
-    result.chord_segments = facts.chord_segments
-    result.grid = facts.grid
-    result.meter = facts.meter
-    result.note_positions = facts.positions
-    result.num_measures = facts.num_measures
-    result.chord_progression = facts.progression
-    result.rests = facts.rests
+    facts.apply_to(result)
 
 
 def correct_note_pitch(result, index: int, midi: int) -> None:
@@ -402,6 +394,7 @@ def correct_note_pitch(result, index: int, midi: int) -> None:
     notes = [replace(note) for note in result.notes]
     notes[index].midi = midi
     notes[index].deviation = 0.0
+    notes[index].fine_deviation = 0.0
     refresh_result_facts(
         result,
         notes,
@@ -444,6 +437,7 @@ def move_note(result, index: int, *, start_s=None, end_s=None, midi=None) -> Non
     if midi is not None:
         note.midi = midi
         note.deviation = 0.0
+        note.fine_deviation = 0.0
     refresh_result_facts(
         result,
         notes,

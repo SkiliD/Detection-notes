@@ -3,10 +3,12 @@
 `web/` runs the live half in the browser and cannot run pYIN (librosa and numba
 are desktop-only), so the page has no tempo, no meter, no key, no notation. This
 module is the OPT-IN bridge: `v2m serve` listens on loopback and answers a client
-that posts a file to `/analyze`. The SHIPPED page has no client for it (2026-11-23):
-the routes are an integration surface for a script, or for a page someone writes
-against them deliberately, and a page client of our own would need its own design
-(what the page does with a desktop reading) before it can be promised.
+that posts a file to `/analyze`. The shipped page has ONE opt-in client
+(`web/companion.js`, ADR 0042 update 2026-12-17): a checkbox, unchecked and
+never persisted, asks `GET /health` first and then posts the take to `POST
+/analyze` as `audio/wav`; the desktop reading is shown beside the page's own
+YIN reading without replacing it or its MIDI/JSON, and its copy names no port.
+`/render` and `/compare` stay script/other-tool surfaces with no page client.
 
 Why it looks the way it does (ADR 0042, and the browser study it records):
 
@@ -26,6 +28,8 @@ Why it looks the way it does (ADR 0042, and the browser study it records):
 
 The routes:
 
+- `/health` — `{app, api, version, features}`: the version handshake in front of
+  every page request, so an old or foreign server is refused before audio moves;
 - `/analyze` — audio bytes in, the export's own report payload out;
 - `/render` — the page's CORRECTED note list in, the MusicXML the desktop would
   engrave out (`musicxml.build_score_xml`, the string half of the export's
@@ -285,7 +289,9 @@ def _exported_reading(document) -> "AnalysisResult":
     and the take archive cannot disagree on a confidence-less or zero-length
     note. The adapter keeps the route's own refusal (`BadCompare("exported")`)
     and still refuses an EMPTY exported reading: the page exported no note to
-    compare, which is a request the route cannot answer.
+    compare, which is a request the route cannot answer. A reading document
+    carries no tuning fields, so this comparison-only result leaves them at
+    their defaults.
     """
     from .pipeline import AnalysisResult
     from .reading_document import InvalidReading, read_reading_document

@@ -160,7 +160,9 @@ def test_file_analysis_outcome_preserves_audio_and_cache_status(qapp, monkeypatc
     monkeypatch.setattr(win, "_coherence_summary", lambda _res: "coherence verdict")
 
     try:
-        win._on_analysis_done(outcome)
+        start = win.workflow.begin_file_analysis("take.wav")
+        assert start is not None
+        win._on_analysis_done(outcome, start.run.token)
         assert win.audio.file_signal("take.wav") is audio
         assert seen_audio == [audio]
         cache_prefix = tr("ui status cache").split("{", 1)[0].strip()
@@ -324,8 +326,22 @@ def test_results_panel_shows_the_tuning_offset_with_advice(qapp):
         txt = panel._values["key tuning offset"].text()
         assert "nettement aigu (+31 c)" in txt
         assert "détendez" not in txt
-        # a take without an offset measure reads 0.0 (the absorbed offset
-        # default) — the line stays informative, never empty
+        # At the semitone cut the offset was NOT absorbed: say ambiguous,
+        # not a direction the singer would wrongly try to follow.
+        panel.set_results(
+            SimpleNamespace(
+                **{
+                    **res.__dict__,
+                    "tuning_offset_cents": 45.0,
+                    "tuning_offset_ambiguous": True,
+                }
+            )
+        )
+        txt = panel._values["key tuning offset"].text()
+        assert "+45,0 c" in txt and "ambigu" in txt
+        assert "aigu" not in txt
+        # a take without an offset measure reads 0.0 (the measured offset
+        # fallback) — the line stays informative, never empty
         panel.set_results(SimpleNamespace(**{**res.__dict__, "tuning_offset_cents": None}))
         assert "+0,0 c" in panel._values["key tuning offset"].text()
     finally:
@@ -388,9 +404,10 @@ def test_results_panel_shows_the_per_take_intonation_report(qapp):
 
 def test_results_panel_names_the_halves_of_a_drifting_take(qapp):
     """A take that starts flat and ends sharp: the take-wide mean is zero, so
-    the tendency reads steady and ONLY the position line locates the drift.
+    the tendency reads steady and the position line locates the drift, while
+    the drift line adds its robust rate.
 
-    Both halves are announced — that is the whole point of the line.
+    Both halves are announced — that is the whole point of the lines.
     """
     from types import SimpleNamespace
 
@@ -398,7 +415,9 @@ def test_results_panel_names_the_halves_of_a_drifting_take(qapp):
     from v2m.gui.panels import ResultsPanel
 
     notes = [
-        SimpleNamespace(midi=60 + index, deviation=deviation, figure="noire")
+        SimpleNamespace(
+            midi=60 + index, deviation=deviation, figure="noire", start=index * 0.5
+        )
         for index, deviation in enumerate([-0.30] * 4 + [0.30] * 4)
     ]
     res = SimpleNamespace(
@@ -412,11 +431,13 @@ def test_results_panel_names_the_halves_of_a_drifting_take(qapp):
         txt = panel._values["key intonation"].text()
         assert "stable" in txt, txt
         assert "position : début -30 c · fin +30 c" in txt, txt
+        assert "dérive : +30,0 c/s (-30 → +30 c)" in txt, txt
 
         set_language("en")
         panel.set_results(res)
         txt = panel._values["key intonation"].text()
         assert "start -30 c · end +30 c" in txt, txt
+        assert "drift: +30.0 c/s (-30 → +30 c)" in txt, txt
     finally:
         set_language("fr")
         panel.deleteLater()
@@ -443,3 +464,28 @@ def test_results_panel_intonation_stays_silent_without_evidence(qapp):
     finally:
         set_language("fr")
         panel.deleteLater()
+
+
+def test_each_page_retranslates_its_own_staff_and_roll_axes(qapp):
+    """The staff tooltip and the roll's axis titles belong to the page.
+
+    The window no longer reaches into `page_results.staff` or
+    `page_live.piano_live`: a page's `retranslate()` alone moves its own
+    painted words, in the current language.
+    """
+    from v2m.gui import main_window as mw
+
+    win = mw.MainWindow()
+    try:
+        set_language("en")
+        win.page_results.retranslate()
+        win.page_live.retranslate()
+
+        for staff_view in (win.page_results.staff, win.page_live.staff_live):
+            assert staff_view.toolTip() == tr("ui staff tooltip")
+        for roll in (win.page_results.piano, win.page_live.piano_live):
+            axis = roll.getPlotItem().getAxis("left")
+            assert tr("ui axis note") in axis.labelText
+    finally:
+        set_language("fr")
+        win.close()

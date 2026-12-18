@@ -3,7 +3,7 @@
 // Three rules from AGENTS.md's "UI craft gates" are checkable without a design
 // review: a control is at least 24×24 CSS px (WCAG 2.2 AA 2.5.8), every control
 // reachable by Tab shows a visible focus state, and `prefers-reduced-motion:
-// reduce` removes the page's transitions. `resolutions.mjs` measures the target
+// reduce` removes the page's transitions and its one entrance. `resolutions.mjs` measures the target
 // floor across eight widths; this file pins it beside the other two, so a
 // control that ships without a focus ring fails a test that names it.
 //
@@ -257,7 +257,7 @@ test("every interactive control matches a :focus-visible rule", async () => {
   assert.ok(group, "the grouped focus rule is gone");
   assert.match(
     group[2],
-    /outline:\s*2px solid var\(--copper\)/,
+    /outline:\s*2px solid var\(--ring\)/,
     "the grouped focus rule still exists but draws no ring",
   );
   const selectors = focusRules.flatMap(([, list]) =>
@@ -300,7 +300,7 @@ test("every interactive control matches a :focus-visible rule", async () => {
  *
  * The ring sits 2 px OUTSIDE the control (`outline-offset`), so the colour
  * that has to carry it is the nearest ancestor painting an opaque background —
- * the paper, or the masthead's night band for its two pills.
+ * the paper, or the masthead's night band for its three words.
  */
 const FOCUS_RING_CONTRAST = `(() => {
   const active = document.activeElement;
@@ -327,12 +327,12 @@ const FOCUS_RING_CONTRAST = `(() => {
   };
 })()`;
 
-test("the focus ring is 2 px of copper and clears 3:1 on both palettes", async () => {
+test("the focus ring is 2 px of ink and clears 3:1 on both palettes", async () => {
   // A renamed selector empties its rule without deleting the file, so the ring
   // is pinned twice: its declaration must still name the controls and the
-  // copper token, and the browser must still paint it at non-text contrast
+  // ring token, and the browser must still paint it at non-text contrast
   // (WCAG 1.4.11 — a ring nobody can see is not a focus state). The surface
-  // behind the ring is measured, not assumed: the pills sit on the night band.
+  // behind the ring is measured, not assumed: the words sit on the night band.
   const css = (await readFile(join(WEB, "style.css"), "utf8")).replace(/\/\*[\s\S]*?\*\//g, "");
   const focusRules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, selectors]) =>
     selectors.includes(":focus-visible"),
@@ -342,7 +342,7 @@ test("the focus ring is 2 px of copper and clears 3:1 on both palettes", async (
   for (const [, selectors, body] of ringRules) {
     assert.match(
       body,
-      /outline:\s*2px solid var\(--copper\)/,
+      /outline:\s*2px solid var\(--ring\)/,
       `${selectors.trim()}: the ring lost its width, its style or its one colour`,
     );
   }
@@ -391,7 +391,7 @@ test("the focus ring is 2 px of copper and clears 3:1 on both palettes", async (
             `${ring.name}: ${ring.line} ${ring.width}px ${ring.colour} on ${ring.background}` +
             ` = ${ring.ratio.toFixed(2)}:1`,
         );
-      assert.deepEqual(faint, [], `${theme}: focus rings that are not 2 px of copper at 3:1`);
+      assert.deepEqual(faint, [], `${theme}: focus rings that are not 2 px of ring ink at 3:1`);
     }
   } finally {
     await page_.evaluate(
@@ -400,14 +400,15 @@ test("the focus ring is 2 px of copper and clears 3:1 on both palettes", async (
   }
 });
 
-test("prefers-reduced-motion silences every transition, the meter's included", async () => {
+test("prefers-reduced-motion silences every transition and the sheet's entrance", async () => {
   const css = await readFile(join(WEB, "style.css"), "utf8");
   const block = css.match(/@media \(prefers-reduced-motion: reduce\)\s*\{([\s\S]*?)\n\}/);
   assert.ok(block, "the reduced-motion block is gone from style.css");
   assert.match(block[1], /transition:\s*none/, "the block no longer removes the transitions");
+  assert.match(block[1], /animation:\s*none/, "the block no longer removes the entrance");
   // Every family that animates anywhere must be named here: a selector left
   // out of the block keeps moving for a reader who asked it not to.
-  for (const selector of ["button", ".link", ".meter-fill"]) {
+  for (const selector of ["button", ".meter-fill", ".guide[open] .guide-steps"]) {
     assert.ok(
       block[1].includes(selector),
       `${selector} animates but the reduced-motion block does not silence it`,
@@ -416,36 +417,45 @@ test("prefers-reduced-motion silences every transition, the meter's included", a
   // The block only silences what these rules declare, so the declarations are
   // pinned too: renaming one would otherwise empty its rule in silence.
   assert.match(ruleBody(css, "button"), /transition:\s*background-color 90ms ease-out/);
-  assert.match(ruleBody(css, ".link"), /transition:\s*background-color 90ms ease-out/);
   assert.match(ruleBody(css, ".meter-fill"), /transition:\s*width 80ms linear/);
+  assert.match(
+    ruleBody(css, ".guide[open] .guide-steps"),
+    /animation:\s*guide-in 140ms ease-out/,
+    "the tutorial's entrance changed shape",
+  );
 });
 
-test("reduced motion really computes 0s, in both palettes", async () => {
+test("reduced motion really computes 0s and no entrance, in both palettes", async () => {
   // Reading the block proves the rule EXISTS; this proves the browser APPLIES
   // it. Chrome emulates the reader's setting, and the computed
   // `transition-duration` is the value the compositor will use — a selector
   // renamed inside the media query leaves the transition at 90/80 ms here even
-  // though the block still names it.
+  // though the block still names it. The tutorial's entrance is read the same
+  // way: named, timed, then silenced.
   const page_ = await readyPage();
-  const readTransitions = () =>
+  // The sheet is display:none while closed, so its animation is read open.
+  await page_.evaluate('document.querySelector("#guide").open = true');
+  const readMotion = () =>
     page_.evaluate(`(() => {
       const read = (selector) => {
         const style = getComputedStyle(document.querySelector(selector));
         return { duration: style.transitionDuration, delay: style.transitionDelay };
       };
+      const sheet = getComputedStyle(document.querySelector(".guide-steps"));
       return {
         button: read("button"),
-        link: read(".link"),
         meter: read(".meter-fill"),
+        guide: { name: sheet.animationName, duration: sheet.animationDuration },
       };
     })()`);
 
   // First the page as every reader gets it: if these were already 0s, the
   // emulated check below would pass on a page that never animates at all.
-  const moving = await readTransitions();
+  const moving = await readMotion();
   assert.equal(moving.button.duration, "0.09s", "the button lost its transition");
-  assert.equal(moving.link.duration, "0.09s", "the masthead pill lost its transition");
   assert.equal(moving.meter.duration, "0.08s", "the level meter lost its smoothing");
+  assert.equal(moving.guide.name, "guide-in", "the tutorial lost its entrance");
+  assert.equal(moving.guide.duration, "0.14s", "the tutorial's entrance changed length");
 
   const original = await page_.evaluate("document.documentElement.dataset.theme ?? ''");
   await page_.send("Emulation.setEmulatedMedia", {
@@ -454,29 +464,47 @@ test("reduced motion really computes 0s, in both palettes", async () => {
   try {
     for (const theme of ["light", "dark"]) {
       await page_.evaluate(`document.documentElement.dataset.theme = "${theme}"`);
-      const still = await readTransitions();
-      for (const [name, value] of Object.entries(still)) {
-        assert.equal(value.duration, "0s", `${theme}: ${name} still transitions for ${value.duration}`);
-        assert.equal(value.delay, "0s", `${theme}: ${name} still waits ${value.delay}`);
+      const still = await readMotion();
+      for (const name of ["button", "meter"]) {
+        assert.equal(
+          still[name].duration,
+          "0s",
+          `${theme}: ${name} still transitions for ${still[name].duration}`,
+        );
+        assert.equal(still[name].delay, "0s", `${theme}: ${name} still waits ${still[name].delay}`);
       }
+      assert.equal(still.guide.name, "none", `${theme}: the tutorial still enters`);
+      assert.equal(
+        still.guide.duration,
+        "0s",
+        `${theme}: the tutorial still runs for ${still.guide.duration}`,
+      );
     }
   } finally {
     await page_.send("Emulation.setEmulatedMedia", { features: [] });
     await page_.evaluate(
       `document.documentElement.dataset.theme = ${JSON.stringify(original)}`,
     );
+    await page_.evaluate('document.querySelector("#guide").open = false');
+    // Closing the sheet moves focus to the notes scroller; hand the page back
+    // with no focus, the way every other test in this file finds it.
+    await page_.evaluate("document.activeElement?.blur?.()");
   }
 
-  // Both borrowings belong to THIS test: every later test in this file drives
-  // the same page, so an emulation or a palette left behind would silence
-  // their transitions and measure the wrong sheet. Restoring without checking
-  // it took effect is how that happens quietly.
+  // Every borrowing belongs to THIS test: every later test in this file drives
+  // the same page, so an emulation, a palette or an open sheet left behind
+  // would silence their transitions and measure the wrong page. Restoring
+  // without checking it took effect is how that happens quietly.
   const handedBack = await page_.evaluate(`(() => ({
     reduced: matchMedia("(prefers-reduced-motion: reduce)").matches,
     theme: document.documentElement.dataset.theme ?? "",
+    guide: document.querySelector("#guide").open,
+    focus: document.activeElement?.id ?? "",
   }))()`);
   assert.equal(handedBack.reduced, false, "the emulated reduced motion outlived its test");
   assert.equal(handedBack.theme, original, "the palette outlived its test");
+  assert.equal(handedBack.guide, false, "the open tutorial outlived its test");
+  assert.equal(handedBack.focus, "", "the closed tutorial kept the focus");
 });
 
 /** WCAG relative luminance of a computed `rgb(r, g, b)` colour. */
@@ -506,6 +534,45 @@ test("headings balance their lines, running prose and hints stay pretty", async 
   for (const selector of [".deck", ".fineprint", ".hints"]) {
     assert.match(ruleBody(css, selector), /text-wrap:\s*pretty/, `${selector} does not wrap pretty`);
   }
+});
+
+test("utility roles survive the cascade", async () => {
+  // The rule-level checks in tests/test_web_build.py prove the declarations;
+  // this reads the page's COMPUTED styles, so a later parent rule cannot put
+  // the serif, italic or tracked caps back while those checks stay green.
+  const page_ = await readyPage();
+  const measured = await page_.evaluate(`(() => {
+    const body = getComputedStyle(document.body).fontFamily;
+    const selectors = [".status", ".hints", ".fineprint", "th", "td:first-child", ".meter-label"];
+    const out = {};
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      if (!element) { out[selector] = null; continue; }
+      const style = getComputedStyle(element);
+      out[selector] = {
+        family: style.fontFamily,
+        style: style.fontStyle,
+        transform: style.textTransform,
+        spacing: style.letterSpacing,
+        weight: style.fontWeight,
+        text: element.textContent.trim(),
+        hidden: element.getAttribute("aria-hidden"),
+      };
+    }
+    return { body, out };
+  })()`);
+  assert.ok(measured.body, "the page has no body font");
+  for (const selector of Object.keys(measured.out)) {
+    const role = measured.out[selector];
+    assert.ok(role, `${selector} is missing from the rendered page`);
+    assert.equal(role.style, "normal", `${selector} is italic again`);
+    assert.equal(role.family, measured.body, `${selector} left the upright sans`);
+  }
+  assert.equal(measured.out.th.transform, "none", "the table header is uppercase again");
+  assert.equal(measured.out.th.spacing, "normal", "the table header is tracked again");
+  assert.equal(measured.out.th.weight, "500", "the table header lost its quiet weight");
+  assert.equal(measured.out[".meter-label"].text, "Niveau");
+  assert.equal(measured.out[".meter-label"].hidden, "true");
 });
 
 test("the disabled balance keeps a quiet track and a readable thumb", async () => {
@@ -662,22 +729,25 @@ test("the vendor-list guard bites on a rule nobody has written yet", () => {
   assert.deepEqual(mixedVendorSelectors(separate), []);
 });
 
-test("both disabled text links keep their word at 4.5:1 and drop the underline", async () => {
-  // `#balance-reset` and the tutorial's `#guide-demo` disable during a take;
-  // they are buttons painted as links, so the inactive state is DECLARED on
-  // them (a quiet `--button-off` field, a readable `--button-off-ink` label)
-  // instead of being faded. The rendered pair is measured in BOTH palettes,
-  // because a palette switch is exactly when inherited ink lands on a field
-  // from the other one. The LINE is measured too: an underlined word reads as
-  // a live link, so the disabled state must drop it — and the enabled state
-  // must keep it, or the check would pass on a page where links lost theirs.
+test("each disabled text link keeps a readable word and drops its underline", async () => {
+  // `#balance-reset`, the tutorial's `#guide-demo` and the transport's `#stop`
+  // and `#demo` disable during a take; they are buttons painted as links, so
+  // the inactive state is DECLARED instead of being faded: a readable label on
+  // the surface behind it, and no underline. The transport's two words also
+  // refuse `button:disabled`'s field — a word that turns into a box when it is
+  // off is a second control next to the plate. Everything is measured in BOTH
+  // palettes, because a palette switch is exactly when inherited ink lands on
+  // a surface from the other one. The LINE is measured too: an underlined word
+  // reads as a live link, so the disabled state must drop it — and the enabled
+  // state must keep it, or the check would pass on a page where links lost
+  // theirs.
   const page_ = await readyPage();
   const original = await page_.evaluate("document.documentElement.dataset.theme ?? ''");
   const painted = [];
   try {
     for (const theme of ["light", "dark"]) {
       await page_.evaluate(`document.documentElement.dataset.theme = "${theme}"`);
-      for (const id of ["balance-reset", "guide-demo"]) {
+      for (const id of ["balance-reset", "guide-demo", "stop", "demo"]) {
         const link = await page_.evaluate(`(() => {
           const element = document.querySelector("#${id}");
           const was = element.disabled;
@@ -685,9 +755,18 @@ test("both disabled text links keep their word at 4.5:1 and drop the underline",
           const enabledUnderline = getComputedStyle(element).textDecorationLine;
           element.disabled = true;
           const style = getComputedStyle(element);
+          const field = style.backgroundColor;
+          // A word owns no field: read the surface it is printed on instead.
+          let node = element.parentElement;
+          let behind = field;
+          while (node && (behind === "rgba(0, 0, 0, 0)" || behind === "transparent")) {
+            behind = getComputedStyle(node).backgroundColor;
+            node = node.parentElement;
+          }
           const painted = {
             color: style.color,
-            background: style.backgroundColor,
+            background: behind,
+            field,
             opacity: style.opacity,
             underline: style.textDecorationLine,
             enabledUnderline,
@@ -702,7 +781,7 @@ test("both disabled text links keep their word at 4.5:1 and drop the underline",
     await page_.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(original)}`);
   }
 
-  assert.equal(painted.length, 4, "both links were not measured in both palettes");
+  assert.equal(painted.length, 8, "the disabled text links were not measured in both palettes");
   const faded = painted
     .filter((link) => link.opacity !== "1")
     .map((link) => `${link.theme} ${link.id}`);
@@ -714,7 +793,11 @@ test("both disabled text links keep their word at 4.5:1 and drop the underline",
         `${link.theme} ${link.id}: ${link.color} on ${link.background}` +
         ` = ${link.ratio.toFixed(2)}:1`,
     );
-  assert.deepEqual(faint, [], "disabled text links under 4.5:1 on their own field");
+  assert.deepEqual(faint, [], "disabled text links under 4.5:1 on the surface behind them");
+  const boxed = painted
+    .filter((link) => ["stop", "demo"].includes(link.id) && link.field !== "rgba(0, 0, 0, 0)")
+    .map((link) => `${link.theme} ${link.id}: ${link.field}`);
+  assert.deepEqual(boxed, [], "a transport word grows a field when it is off");
   const lined = painted
     .filter((link) => link.underline !== "none")
     .map((link) => `${link.theme} ${link.id}: ${link.underline}`);
@@ -730,7 +813,7 @@ test("the readout announces the note, not every frame", async () => {
   const note = html.match(/<p id="note"[^>]*>/)?.[0] ?? "";
   assert.match(note, /aria-live="polite"/, "the note name is not announced");
   assert.match(note, /aria-atomic="true"/, "the note name is announced by fragments");
-  const section = html.match(/<section class="readout"[^>]*>/)?.[0] ?? "";
+  const section = html.match(/<section[^>]*class="readout"[^>]*>/)?.[0] ?? "";
   assert.ok(section, "the readout section is gone");
   assert.ok(
     !section.includes("aria-live"),

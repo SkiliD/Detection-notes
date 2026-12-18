@@ -54,6 +54,46 @@ def _no_real_retention(monkeypatch):
     monkeypatch.setattr("v2m.core.retention.prune_takes", lambda _root: [])
 
 
+def test_every_artifact_path_comes_from_the_contract(tmp_path, monkeypatch):
+    """The writer asks `takes.stem_path` for each suffix it spells itself."""
+    from v2m.core import report
+
+    calls: list[str] = []
+    real = report.stem_path
+
+    def tracked(stem, suffix):
+        calls.append(suffix)
+        return real(stem, suffix)
+
+    monkeypatch.setattr(report, "stem_path", tracked)
+
+    te.write_take(_result("live"), tmp_path / "take")
+
+    assert {".mid", ".musicxml", ".csv", ".coherence.csv"} <= set(calls)
+
+
+def test_a_failed_archive_leaves_no_partial_folder(tmp_path, monkeypatch):
+    """The corrected archive is installed whole or not at all."""
+    stem = tmp_path / "take"
+    te.write_take(_result("live"), stem)
+
+    def broken_copy(_source, _target) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("shutil.copy2", broken_copy)
+    receipt = te.write_take(
+        _result("live"),
+        stem,
+        options=te.ExportOptions(archive_corrected_reading=True),
+    )
+
+    assert receipt.failed is False  # the root export still succeeded
+    assert any(w.kind == "export" for w in receipt.warnings)
+    corrected = tmp_path / "readings" / "corrected"
+    assert not corrected.exists() or list(corrected.iterdir()) == []
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".corrected-")] == []
+
+
 def test_successful_export_orders_and_announces_every_file(tmp_path, monkeypatch):
     """The WAV precedes artifacts and PDF; the receipt matches the disk."""
     order = checks.instrument_write_order(monkeypatch, te)

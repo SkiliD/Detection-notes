@@ -52,6 +52,59 @@ def _note(start, end, midi, conf=0.9):
     return Note(start, end, midi, conf)
 
 
+def test_a_published_index_addresses_the_note_even_when_the_geometry_disagrees():
+    """A row that names its note is read by that index, not by rounding."""
+    from v2m.core.continuity import Suspect
+    from v2m.core.reading_diff import _suspect_note_index
+
+    notes = [_note(0.0, 0.5, 60), _note(0.5, 1.2, 62)]
+    row = Suspect.from_report({"note_index": 1, "start_s": 9.0, "duration_s": 9.0, "midi": 60})
+
+    assert _suspect_note_index(notes, row) == 1
+
+
+def test_an_older_row_without_an_index_is_matched_by_its_rounded_geometry():
+    """A frozen archive from before the index still labels its suspect."""
+    from v2m.core.continuity import Suspect
+    from v2m.core.reading_diff import _suspect_note_index
+
+    notes = [_note(0.0, 0.5, 60), _note(0.5, 1.2, 62)]
+    row = Suspect.from_report({"start_s": 0.5, "duration_s": 0.7, "midi": 62})
+
+    assert _suspect_note_index(notes, row) == 1
+
+
+def test_a_typed_suspect_maps_every_fact_into_the_display_row():
+    from v2m.core.continuity import Suspect
+    from v2m.core.reading_diff import _suspect_row
+
+    notes = [_note(0.0, 0.60, 60, 0.7)]
+    suspect = Suspect(
+        note_index=0,
+        start_s=0.0,
+        duration_s=0.60,
+        midi=60,
+        inner_range_st=1.5,
+        secondary_plateau_frames=20,
+        secondary_plateau_s=0.20,
+        secondary_plateau_start_s=0.20,
+        secondary_plateau_midi=62,
+        secondary_plateau_offset_st=2.0,
+    )
+
+    row = _suspect_row(notes, suspect, 0, SUSPECT_NEW)
+
+    assert row.note_index == 0
+    assert row.start_s == 0.0
+    assert row.duration_s == 0.60
+    assert row.midi == 60
+    assert row.plateau_s == 0.20
+    assert row.plateau_midi == 62
+    assert row.plateau_offset_st == 2.0
+    assert row.confidence == pytest.approx(0.7, abs=1e-3)
+    assert row.status == SUSPECT_NEW
+
+
 # --------------------------------------------------------------------------- #
 # Stable / near / changed pairing
 # --------------------------------------------------------------------------- #

@@ -34,9 +34,10 @@ beat period comes from a bpm-only `BeatGrid`.
 
 Accent evidence wins over the ternary grid, because a 3/4 waltz also aligns
 with that grid (beats 2-3 look like ternary offbeats) while the reverse is not true.
-A dotted pulse skips the accent stage entirely: its onsets straddle the
-quarter grid that stage assumes, and the dotted beats land on two of its
-phases — a false simple meter instead of the ternary one.
+A dotted pulse TRIES the ternary grid first: its onsets straddle the quarter
+grid the accent stage assumes, and the dotted beats land on two of its
+phases — a false simple meter instead of the ternary one. If the ternary
+grid does not conclude, the accent stage still runs as a fallback.
 """
 
 from __future__ import annotations

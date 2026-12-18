@@ -190,3 +190,80 @@ def test_a_close_chord_call_exposes_its_margin_and_names_its_runner_up():
 
     alone = ChordResult(ChordCandidate("C", "", 0.0), [])
     assert (chord_margin(alone), chord_is_close(alone)) == (0.0, False)
+
+
+def test_segments_and_progression_match_a_full_scan_reference():
+    """The incremental overlap scanner returns the same windows as a full scan.
+
+    Same notes, same order, same scores — on sorted input AND on shuffled
+    input (which falls back to the full scan).
+    """
+    import random
+
+    from v2m.core.chords import _classify, _histogram, detect_chord_progression
+    from v2m.core.grid import BeatGrid, Meter
+
+    rng = random.Random(7)
+    notes = []
+    t = 0.0
+    for _ in range(40):
+        dur = rng.uniform(0.2, 1.5)
+        notes.append(Note(start=t, end=t + dur, midi=rng.randrange(48, 72), confidence=0.9))
+        t += rng.uniform(0.05, 0.6)
+    notes.sort(key=lambda n: n.start)
+
+    def naive_segments(ns, segment_s=2.0):
+        t_end = max(n.end for n in ns)
+        out = []
+        t = 0.0
+        while t < t_end:
+            window = [
+                type(n)(
+                    start=max(n.start, t),
+                    end=min(n.end, t + segment_s),
+                    midi=n.midi,
+                    confidence=n.confidence,
+                )
+                for n in ns
+                if n.start < t + segment_s and n.end > t
+            ]
+            res = _classify(_histogram(window), window, 1) if len(window) >= 3 else None
+            if res is not None:
+                out.append((t, min(t + segment_s, t_end), res.best))
+            t += segment_s
+        return out
+
+    def naive_progression(ns, grid, num_measures):
+        measure_s = grid.measure_seconds
+        raw = []
+        for m in range(1, num_measures + 1):
+            m0, m1 = (m - 1) * measure_s, m * measure_s
+            inside = []
+            for n in ns:
+                ov = min(n.end, m1) - max(n.start, m0)
+                if ov > 0:
+                    inside.append(
+                        type(n)(start=m0, end=m0 + ov, midi=n.midi, confidence=n.confidence)
+                    )
+            if len(inside) < 2:
+                continue
+            res = _classify(_histogram(inside), inside, 1)
+            if res is not None:
+                raw.append((m, m + 1, res.best))
+        merged = []
+        for m0, m1, c in raw:
+            if merged and merged[-1][2].label == c.label and merged[-1][1] == m0:
+                merged[-1] = (merged[-1][0], m1, c)
+            else:
+                merged.append((m0, m1, c))
+        return merged
+
+    assert detect_chord_segments(notes) == naive_segments(notes)
+    grid = BeatGrid(120.0, Meter(4, 4))
+    num = int(max(n.end for n in notes) // grid.measure_seconds) + 1
+    assert detect_chord_progression(notes, grid, num) == naive_progression(notes, grid, num)
+    # shuffled input: the full-scan fallback, same windows in list order
+    shuffled = notes[:]
+    rng.shuffle(shuffled)
+    assert detect_chord_segments(shuffled) == naive_segments(shuffled)
+    assert detect_chord_progression(shuffled, grid, num) == naive_progression(shuffled, grid, num)

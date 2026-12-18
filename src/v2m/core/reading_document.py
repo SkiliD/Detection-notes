@@ -1,14 +1,20 @@
 """One reader for the FROZEN exported reading document (`<stem>.json`).
 
-The format has one writer, `report._report_payload`, and three readers: a
-take's archive, the loopback companion, and the phrase comparison. They keep
-their own refusal vocabulary, but this module owns the one acceptance rule
+The format has one writer, `report._report_payload`, and several readers:
+a take's archive, the loopback companion, the phrase comparison, the home
+archive's take summaries and `verify_take`. They keep their own refusal
+vocabulary, but this module owns the one all-or-nothing acceptance rule
 beside the frozen format, so a row means the same thing to every adapter.
-It deliberately does not know what an adapter does with a refusal:
+The field rules themselves live in `reading_rules` (a stdlib-only leaf) so
+the home archive and `verify_take` can apply them without importing the
+engraving stack. This module deliberately does not know what an adapter
+does with a refusal:
 
 - `reading_archives` skips the archive (None);
 - `companion` raises its own `BadCompare("exported")`;
-- `phrase` keeps its line-oriented output and returns no lines.
+- `phrase` keeps its line-oriented output and returns no lines;
+- `takes` skips a refused row in the preview and an unreadable summary;
+- `verify_take` reports `STATUS_UNREADABLE` instead of raising.
 
 The rule, and why each part of it:
 
@@ -32,34 +38,28 @@ The rule, and why each part of it:
   length cannot truncate the comparison, and one that overstates it keeps
   the silence it declares.
 
+`ReadingDocument.rows` keeps the caller's accepted row dicts in document
+order (figure, names, positions intact), so the phrase comparison reads
+the validated rows instead of opening `payload["notes"]` a second time.
+
 Every refused field is named by `InvalidReading.field`, which keeps the
 failure testable without matching a sentence.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 from .notes import Note
-
-DEFAULT_BPM = 120.0
-DEFAULT_CONFIDENCE = 0.0
-DEFAULT_STRENGTH = 0.0
-
-
-class InvalidReading(ValueError):
-    """A document (or one of its rows) the frozen format cannot describe.
-
-    `field` names the input that was refused: the document itself, the
-    `notes` list, a row field (`start_s`, `end_s`, `midi`, `confidence`,
-    `strength`) or `duration_s`. Adapters translate it into their own
-    vocabulary; they never parse the message.
-    """
-
-    def __init__(self, field: str) -> None:
-        super().__init__(field)
-        self.field = field
+from .reading_rules import (
+    DEFAULT_BPM,
+    DEFAULT_CONFIDENCE,
+    DEFAULT_STRENGTH,
+    InvalidReading,
+    declared_duration,
+    note_row,
+    tempo_bpm,
+)
 
 
 @dataclass(frozen=True)
@@ -68,76 +68,19 @@ class ReadingDocument:
 
     `notes` is a tuple in DOCUMENT order (the phrase comparison sorts its
     own copy by onset; the archive keeps the order it was written in).
+    `rows` are the caller's accepted dicts in the same order, unchanged.
     `duration_s` is already the effective duration described above.
     """
 
     notes: tuple[Note, ...]
     bpm: float
     duration_s: float
+    rows: tuple[dict, ...]
 
     @property
     def n_notes(self) -> int:
         """How many rows the document accepted."""
         return len(self.notes)
-
-
-def _finite_number(value: object, field: str) -> float:
-    """`value` as a finite float, or `InvalidReading(field)`.
-
-    A bool is not a number here even though Python's `bool` subclasses
-    `int`: `true` in a timing field is a foreign document, and silently
-    reading it as 1.0 would hide that.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise InvalidReading(field)
-    number = float(value)
-    if not math.isfinite(number):
-        raise InvalidReading(field)
-    return number
-
-
-def _row_note(item: object) -> Note:
-    """One note row, accepted or refused by the frozen-format rule."""
-    if not isinstance(item, dict):
-        raise InvalidReading("notes")
-    if not all(key in item for key in ("start_s", "end_s", "midi")):
-        raise InvalidReading("notes")
-    start = _finite_number(item["start_s"], "start_s")
-    if start < 0.0:
-        raise InvalidReading("start_s")
-    end = _finite_number(item["end_s"], "end_s")
-    if end < start:
-        raise InvalidReading("end_s")
-    midi = item["midi"]
-    if isinstance(midi, bool) or not isinstance(midi, int) or not 0 <= midi <= 127:
-        raise InvalidReading("midi")
-    confidence = _finite_number(item.get("confidence", DEFAULT_CONFIDENCE), "confidence")
-    strength = _finite_number(item.get("strength", DEFAULT_STRENGTH), "strength")
-    return Note(
-        start=start,
-        end=end,
-        midi=midi,
-        confidence=confidence,
-        strength=strength,
-    )
-
-
-def _tempo_bpm(payload: dict) -> float:
-    """The document's BPM, or 120.0 when the tempo is absent or unusable.
-
-    An unusable tempo is a FALLBACK, not a refusal: the archive and phrase
-    readers already treated it as one, and a tempo-less document still
-    carries notes worth comparing. A NaN or a negative value cannot build
-    a grid, so it takes the same fallback.
-    """
-    tempo = payload.get("tempo")
-    if not isinstance(tempo, dict):
-        return DEFAULT_BPM
-    try:
-        bpm = _finite_number(tempo.get("bpm", DEFAULT_BPM), "tempo")
-    except InvalidReading:
-        return DEFAULT_BPM
-    return bpm if bpm > 0.0 else DEFAULT_BPM
 
 
 def read_reading_document(payload: object) -> ReadingDocument:
@@ -150,18 +93,30 @@ def read_reading_document(payload: object) -> ReadingDocument:
     """
     if not isinstance(payload, dict):
         raise InvalidReading("document")
-    rows = payload.get("notes")
-    if not isinstance(rows, list):
+    raw_rows = payload.get("notes")
+    if not isinstance(raw_rows, list):
         raise InvalidReading("notes")
-    notes = tuple(_row_note(item) for item in rows)
-    duration = _finite_number(payload.get("duration_s", 0.0), "duration_s")
-    if duration < 0.0:
-        raise InvalidReading("duration_s")
+    notes: list[Note] = []
+    rows: list[dict] = []
+    for item in raw_rows:
+        row = note_row(item)
+        rows.append(item)
+        notes.append(
+            Note(
+                start=row.start_s,
+                end=row.end_s,
+                midi=row.midi,
+                confidence=row.confidence,
+                strength=row.strength,
+            )
+        )
+    duration = declared_duration(payload)
     effective_duration = max(duration, max((note.end for note in notes), default=0.0))
     return ReadingDocument(
-        notes=notes,
-        bpm=_tempo_bpm(payload),
+        notes=tuple(notes),
+        bpm=tempo_bpm(payload),
         duration_s=effective_duration,
+        rows=tuple(rows),
     )
 
 

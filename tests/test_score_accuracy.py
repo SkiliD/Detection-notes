@@ -99,8 +99,8 @@ def _expect(cond: bool, msg: str, out: str) -> None:
 
 def test_diagnose_reports_the_thresholds_a_take_exercised(tmp_path):
     """The --diagnose mode prints the take's ranges: pitch curve vs reading
-    bounds, absorbed tuning offset, attack strengths (and how many under
-    the floor), ambiguous deviations, and the live path.
+    bounds, the measured tuning offset and its ambiguity, attack strengths
+    (and how many under the floor), ambiguous deviations, and the live path.
     Every announced section must exist in the output — an audit that says
     nothing diagnoses nothing."""
     wav = _wav(tmp_path)
@@ -113,6 +113,68 @@ def test_diagnose_reports_the_thresholds_a_take_exercised(tmp_path):
     assert "confirm_s=0.09" in out  # the live path replayed
     assert "offset" in out or "tuning" in out
     assert "0.2" in out  # the strength floor appears in the report
+
+
+def test_the_diagnosis_reads_the_measured_offset_and_its_ambiguity():
+    """The audit reads the interpretation's offset, not a re-measured zero."""
+    from types import SimpleNamespace
+
+    result = SimpleNamespace(
+        pitch=None,
+        notes=[],
+        tuning_offset_st=0.45,
+        tuning_offset_ambiguous=True,
+    )
+
+    diagnosed = _script.diagnose_thresholds(result)
+
+    assert diagnosed["tuning_offset_cents"] == 45.0
+    assert diagnosed["tuning_offset_ambiguous"] is True
+
+
+def test_the_diagnosis_keeps_key_snap_semitones_and_fine_cents_apart():
+    """A 0.35 st key-snap deviation is not a 35-cent fine reading in a 0.3 band.
+
+    The coarse pYIN values decide `notes_in_ambiguous_band`; the fine values
+    are the report's cents and get their own deciles. Mixing the units made
+    every ordinary sung note look glued to its semitone on chant.wav.
+    """
+    from types import SimpleNamespace
+
+    from v2m.core.notes import Note
+
+    notes = [
+        Note(start=0.0, end=0.4, midi=60, confidence=0.9, deviation=0.35, fine_deviation=0.02),
+        Note(start=0.5, end=0.9, midi=62, confidence=0.9, deviation=0.10, fine_deviation=0.04),
+        Note(start=1.0, end=1.4, midi=64, confidence=0.9, deviation=-0.40, fine_deviation=-0.03),
+    ]
+    diagnosed = _script.diagnose_thresholds(
+        SimpleNamespace(pitch=None, notes=notes, tuning_offset_st=0.0)
+    )
+    assert diagnosed["notes_in_ambiguous_band"] == 2  # 0.35 and -0.40 st
+    assert max(diagnosed["deviations_deciles"]) == 0.35
+    assert max(diagnosed["fine_deviations_cents_deciles"]) == 4.0
+
+
+def test_the_diagnosis_reads_the_pre_snap_notes_and_only_real_fine_readings():
+    """The key-snap band belongs to `raw_notes`; fine deciles exclude fallbacks."""
+    from types import SimpleNamespace
+
+    from v2m.core.notes import Note
+
+    raw = [Note(start=0.0, end=0.4, midi=60, confidence=0.9, deviation=0.40)]
+    final = [
+        Note(start=0.0, end=0.4, midi=59, confidence=0.9, deviation=0.10, fine_deviation=0.02),
+        Note(start=0.5, end=0.9, midi=62, confidence=0.9, deviation=0.05),  # pYIN fallback
+    ]
+    diagnosed = _script.diagnose_thresholds(
+        SimpleNamespace(pitch=None, raw_notes=raw, notes=final, tuning_offset_st=0.0)
+    )
+    assert diagnosed["notes_in_ambiguous_band"] == 1  # raw +0.40, not final +0.10
+    assert max(diagnosed["deviations_deciles"]) == 0.4
+    assert diagnosed["fine_readings"] == 1
+    assert diagnosed["fine_fallback_notes"] == 1
+    assert diagnosed["fine_deviations_cents_deciles"] == [2.0] * 11
 
 
 @pytest.mark.slow
@@ -365,9 +427,27 @@ def test_truth_refuses_a_machine_draft_and_names_the_reason(tmp_path):
     assert "checked_by" in out and "humain" in out
 
 
+def _private_take(tmp_path, take: str) -> Path | None:
+    """A private copy of a repo take and its golden, when the take is present.
+
+    The replay reads and writes the golden fingerprint and the evidence
+    cache (<take>.observation.npz) beside the audio: a private copy keeps
+    parallel workers off the shared repo files.
+    """
+    source = Path(__file__).resolve().parents[1] / take
+    if not source.exists():
+        return None
+    copy = tmp_path / take
+    copy.write_bytes(source.read_bytes())
+    golden = source.with_suffix(".golden.json")
+    if golden.exists():
+        (tmp_path / golden.name).write_bytes(golden.read_bytes())
+    return copy
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("take", ["demo.wav", "chant.wav"])
-def test_real_takes_match_their_golden_fingerprint(take: str):
+def test_real_takes_match_their_golden_fingerprint(take: str, tmp_path):
     """The repo's real takes replay their golden fingerprint (when present).
 
     demo.wav is regenerable (scripts/make_demo.py, see README) and
@@ -376,11 +456,11 @@ def test_real_takes_match_their_golden_fingerprint(take: str):
     fingerprint that drifts = hard failure: that is the --golden net
     wired into the full suite.
     """
-    audio = Path(__file__).resolve().parents[1] / take
-    if not audio.exists():
+    audio = _private_take(tmp_path, take)
+    if audio is None:
         pytest.skip(f"{take} absent (gitignored, regenerable) — fingerprint not replayed")
     rc, out = _run(str(audio), "--golden")
-    if not (audio.parent / audio.with_suffix(".golden.json").name).exists():
+    if not audio.with_suffix(".golden.json").exists():
         # first visit: the test just created the fingerprint, nothing to replay
         _expect(rc == 0, "--golden creation failed on " + take, out)
         pytest.skip(f"{take}'s golden fingerprint created on this pass; replay to verify")

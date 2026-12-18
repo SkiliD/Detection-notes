@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .compare import read_block
+from .continuity import Suspect
 from .takes import LIVE_TAKES_DIR, parse_take_name, read_report, report_path
 from .takes import read_sidecar as _read_sidecar
 from .verify import verify_take
@@ -48,19 +49,6 @@ JOURNAL_NAME = "coherence_journal.json"
 # Two takes more than this far apart belong to two sessions (a pause longer
 # than half an hour is a new practice, not a breath).
 SESSION_GAP_S = 30 * 60
-
-# Per-take CSV columns (superset of what continuity wrote before: the
-# plateau now carries its time and its signed interval).
-CSV_HEADER = (
-    "start_s",
-    "duration_s",
-    "midi",
-    "inner_range_st",
-    "secondary_plateau_s",
-    "secondary_plateau_start_s",
-    "secondary_plateau_midi",
-    "secondary_plateau_offset_st",
-)
 
 # The real-time health REGRESSION threshold, in contour-rate POINTS between
 # two consecutive weeks (0.52 -> 0.68 reads +16 points and rings the bell;
@@ -77,7 +65,7 @@ class TakeAudit:
     date: str
     clock: str
     epoch_s: float  # the take's timestamp, for the gap rule
-    suspects: list[dict] = field(default_factory=list)
+    suspects: list[Suspect] = field(default_factory=list)
     checked: int | None = None
     verify_ok: bool | None = None  # None: nothing to verify (no artifacts)
     verify_lines: list[str] = field(default_factory=list)
@@ -156,32 +144,11 @@ def load_take(csv_path: Path) -> TakeAudit:
     stem = csv_path.name[: -len(CSV_NAME)]
     stamp = parse_take_name(stem)
     date, clock = stamp if stamp else ("", "")
-    suspects: list[dict] = []
+    suspects: list[Suspect] = []
     try:
         with open(csv_path, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                suspects.append(
-                    {
-                        "midi": int(row["midi"]),
-                        "inner_range_st": float(row["inner_range_st"]),
-                        "secondary_plateau_s": float(row["secondary_plateau_s"]),
-                        "secondary_plateau_start_s": (
-                            float(row["secondary_plateau_start_s"])
-                            if row.get("secondary_plateau_start_s") not in (None, "")
-                            else None
-                        ),
-                        "secondary_plateau_midi": (
-                            int(row["secondary_plateau_midi"])
-                            if row.get("secondary_plateau_midi") not in (None, "")
-                            else None
-                        ),
-                        "secondary_plateau_offset_st": (
-                            float(row["secondary_plateau_offset_st"])
-                            if row.get("secondary_plateau_offset_st") not in (None, "")
-                            else None
-                        ),
-                    }
-                )
+                suspects.append(Suspect.from_csv_row(row))
     except (OSError, ValueError, KeyError, csv.Error):
         # a truncated or hand-edited CSV is a broken AUDIT, not a broken
         # table: the take shows as suspect-less (its coherence verdict in
@@ -213,10 +180,10 @@ def load_take(csv_path: Path) -> TakeAudit:
         if parsed.final is not None:
             final_notes = parsed.final
     # no sidecar, no report block: the trend simply waits for a replay
-    ok, lines = verify_take(csv_path.with_name(stem))
-    # the NOTHING-ON-DISK case (`verify_none` is its only line): nothing was
+    verdict = verify_take(csv_path.with_name(stem))
+    # the NOTHING-ON-DISK case is a STATUS, not a line count: nothing was
     # verified, not failed — the table shows "-", it never guesses
-    verified = None if len(lines) <= 1 else ok
+    verified = verdict.verified
     return TakeAudit(
         stem=stem,
         date=date,
@@ -225,7 +192,7 @@ def load_take(csv_path: Path) -> TakeAudit:
         suspects=suspects,
         checked=checked,
         verify_ok=verified,
-        verify_lines=lines if not (ok and verified) else [],
+        verify_lines=verdict.lines() if not (verdict.ok and verified) else [],
         contour_rate=contour_rate,
         live_notes=live_notes,
         final_notes=final_notes,
@@ -289,22 +256,33 @@ def session_rows(takes: list[TakeAudit]) -> list[dict]:
     return rows
 
 
+def _sum_checked(takes: list[TakeAudit]) -> int | None:
+    """The audited-notes total — only when EVERY take's count is known.
+
+    A missing JSON must not read as zero, and an empty list sums to 0 (the
+    previous-session edge relies on that: no verified take means a known
+    total of zero, not an unknown one).
+    """
+    values = [t.checked for t in takes]
+    if not all(c is not None for c in values):
+        return None
+    return sum(c for c in values if c is not None)
+
+
+def _rate_per_100(checked: int | None, suspects: int) -> float | None:
+    """Suspects per 100 audited notes: 0.0 for a known-empty audit, None unknown."""
+    if checked is not None and checked:
+        return round(100.0 * suspects / checked, 2)
+    return 0.0 if checked == 0 else None
+
+
 def _session_row(group: list[TakeAudit], prev: list[TakeAudit]) -> dict:
     # the RATES read only the verified takes: a diverging take's counts
     # describe an unknown signal (it stays in `takes`, flagged in the table)
     trusted = _trusted(group)
-    checked_list = [t.checked for t in trusted]
-    checked = (
-        sum(c for c in checked_list if c is not None)
-        if trusted and all(c is not None for c in checked_list)
-        else None
-    )
+    checked = _sum_checked(trusted) if trusted else None
     suspects = [s for t in trusted for s in t.suspects]
-    rate = (
-        round(100.0 * len(suspects) / checked, 2)
-        if checked is not None and checked
-        else (0.0 if checked == 0 else None)
-    )
+    rate = _rate_per_100(checked, len(suspects))
     # the contour rate: the MEAN of the take rates that exist (a take
     # exported without its live reading does not dilute the average)
     rates = [t.contour_rate for t in trusted if t.contour_rate is not None]
@@ -316,22 +294,11 @@ def _session_row(group: list[TakeAudit], prev: list[TakeAudit]) -> dict:
     prev_rate: float | None = None
     if prev:
         prev_trusted = _trusted(prev)
-        prev_checked = [t.checked for t in prev_trusted]
-        prev_total = (
-            sum(c for c in prev_checked if c is not None)
-            if all(c is not None for c in prev_checked)
-            else None
-        )
-        prev_suspects = sum(len(t.suspects) for t in prev_trusted)
-        prev_rate = (
-            round(100.0 * prev_suspects / prev_total, 2)
-            if prev_total
-            else (0.0 if prev_total == 0 else None)
+        prev_rate = _rate_per_100(
+            _sum_checked(prev_trusted), sum(len(t.suspects) for t in prev_trusted)
         )
     deltas = None if rate is None or prev_rate is None else round(rate - prev_rate, 2)
-    plateaus = [
-        s["secondary_plateau_s"] for s in suspects if s.get("secondary_plateau_s") is not None
-    ]
+    plateaus = [s.secondary_plateau_s for s in suspects]
     return {
         "label": f"{group[0].date} {group[0].clock}",
         "date": group[0].date,
@@ -642,6 +609,9 @@ def practice_time_report(takes: list[TakeAudit]) -> list[dict]:
 # --------------------------------------------------------------------- #
 
 
+TREND_WIDTH = 12  # sparkline columns per session row (sparkline reads only the last `width`)
+
+
 def sparkline(values, width: int = 10) -> str:
     """The one-line trend of a numeric series: ▁▂▃▅▆▇, left = oldest.
 
@@ -684,7 +654,7 @@ def render(
     """
     import io
 
-    from .i18n import format_number, tr
+    from .i18n import agreed_count, format_number, tr
 
     out = io.StringIO()
     if not takes:
@@ -704,14 +674,17 @@ def render(
     )
     # the suspect-rate TREND across sessions: each row's sparkline carries
     # the history UP TO that session (left = oldest, tall = more suspects
-    # per 100 notes) — one column per row, no global line to read sideways
-    trend_by_label = {
-        r["label"]: sparkline(
-            [x["rate_per_100"] for x in rows[: i + 1] if x["rate_per_100"] is not None],
-            width=12,
-        )
-        for i, r in enumerate(rows)
-    }
+    # per 100 notes) — one column per row, no global line to read sideways.
+    # sparkline only reads the last TREND_WIDTH known rates, so a running
+    # capped list gives each row the identical string in O(sessions) total
+    # instead of re-scanning the prefix per row (O(sessions^2)).
+    trend_by_label = {}
+    known_rates: list[float] = []
+    for r in rows:
+        if r["rate_per_100"] is not None:
+            known_rates.append(r["rate_per_100"])
+            del known_rates[:-TREND_WIDTH]
+        trend_by_label[r["label"]] = sparkline(known_rates, width=TREND_WIDTH)
     for r in rows:
         checked = f"{r['checked']}" if r["checked"] is not None else "-"
         rate = (
@@ -737,28 +710,44 @@ def render(
     out.write("-" * 96 + "\n")
     out.write(tr("coh days title") + "\n")
     for d in days:
-        checked = f"{d['checked']}" if d["checked"] is not None else "-"
+        checked = (
+            agreed_count(
+                d["checked"], "unit audited note one", "unit audited note many"
+            )
+            if d["checked"] is not None
+            else "-"
+        )
         rate = (
             format_number(d["rate_per_100"], 2) if d["rate_per_100"] is not None else "-"
         )
         out.write(
             tr("coh day row").format(
                 date=d["date"],
-                sessions=d["sessions"],
-                takes=d["takes"],
+                sessions=agreed_count(
+                    d["sessions"], "unit session one", "unit session many"
+                ),
+                takes=agreed_count(d["takes"], "unit take one", "unit take many"),
                 checked=checked,
-                suspects=d["suspects"],
+                suspects=agreed_count(
+                    d["suspects"], "unit suspect one", "unit suspect many"
+                ),
                 rate=rate,
             )
             + "\n"
         )
     out.write(tr("coh takes title") + "\n")
     for t in takes:
-        checked = f"{t.checked}" if t.checked is not None else "-"
+        checked = (
+            agreed_count(
+                t.checked, "unit audited note one", "unit audited note many"
+            )
+            if t.checked is not None
+            else "-"
+        )
         rate = format_number(t.rate_per_100, 2) if t.rate_per_100 is not None else "-"
         if t.verify_ok is False:
             out.write(
-                tr("coh take divergent").format(stem=t.stem, checked=checked, rate=rate) + "\n"
+                tr("coh take divergent").format(stem=t.stem, checked=checked) + "\n"
             )
             for line in t.verify_lines:
                 out.write(f"      {line}\n")
@@ -768,33 +757,34 @@ def render(
             continue
         out.write(
             tr("coh take suspects").format(
-                stem=t.stem, checked=checked, rate=rate, n=len(t.suspects)
+                stem=t.stem,
+                checked=checked,
+                rate=rate,
+                suspects=agreed_count(
+                    len(t.suspects), "unit suspect one", "unit suspect many"
+                ),
             )
             + "\n"
         )
         for s in t.suspects:
             at = (
-                tr("coh plateau at").format(
-                    t=format_number(s["secondary_plateau_start_s"], 2)
-                )
-                if s.get("secondary_plateau_start_s") is not None
+                tr("coh plateau at").format(t=format_number(s.secondary_plateau_start_s, 2))
+                if s.secondary_plateau_start_s is not None
                 else ""
             )
             out.write(
                 tr("coh suspect row").format(
-                    midi=s["midi"],
-                    span=format_number(s["inner_range_st"], 2),
-                    dur=format_number(s["secondary_plateau_s"], 2),
+                    midi=s.midi,
+                    span=format_number(s.inner_range_st, 2),
+                    dur=format_number(s.secondary_plateau_s, 2),
                     at=at,
                     offset=(
-                        f"{format_number(s['secondary_plateau_offset_st'], 2, sign=True)}st"
-                        if s.get("secondary_plateau_offset_st") is not None
+                        f"{format_number(s.secondary_plateau_offset_st, 2, sign=True)}st"
+                        if s.secondary_plateau_offset_st is not None
                         else "?"
                     ),
                     target=(
-                        s["secondary_plateau_midi"]
-                        if s.get("secondary_plateau_midi") is not None
-                        else "?"
+                        s.secondary_plateau_midi if s.secondary_plateau_midi is not None else "?"
                     ),
                 )
                 + "\n"
@@ -803,18 +793,152 @@ def render(
     known = [t.checked for t in takes if t.checked is not None]
     checked_total = sum(known)
     out.write("-" * 96 + "\n")
+    takes_text = agreed_count(len(takes), "unit take one", "unit take many")
     if total == 0 and checked_total:
-        out.write(tr("coh verdict clean").format(takes=len(takes), notes=checked_total) + "\n")
+        out.write(
+            tr("coh verdict clean").format(
+                takes=takes_text,
+                notes=agreed_count(
+                    checked_total, "unit audited note one", "unit audited note many"
+                ),
+            )
+            + "\n"
+        )
     elif total == 0:
-        out.write(tr("coh verdict clean nonotes").format(takes=len(takes)) + "\n")
+        out.write(tr("coh verdict clean nonotes").format(takes=takes_text) + "\n")
     else:
         out.write(
             tr("coh verdict suspects").format(
-                suspects=total, takes=len(takes), notes=checked_total if known else "-"
+                suspects=agreed_count(total, "unit suspect one", "unit suspect many"),
+                takes=takes_text,
+                notes=(
+                    agreed_count(
+                        checked_total,
+                        "unit audited note one",
+                        "unit audited note many",
+                    )
+                    if known
+                    else "-"
+                ),
             )
             + "\n"
         )
     return out.getvalue()
+
+
+def week_row_text(w: dict) -> str:
+    """One health-trend week row — shared by the CLI table and the weekly recap.
+
+    The rate is an integer percent through `format_number`, so the two
+    renderers can never drift apart (a French recap reads "12", never a
+    dotted variant — zero decimals means no separator at all).
+    """
+    from .i18n import agreed_count, format_number, tr
+
+    live = (
+        agreed_count(w["live_notes"], "unit live note one", "unit live note many")
+        if w["live_notes"] is not None
+        else "-"
+    )
+    final = (
+        agreed_count(w["final_notes"], "unit final note one", "unit final note many")
+        if w["final_notes"] is not None
+        else "-"
+    )
+    return tr("coh week row").format(
+        week=w["week"],
+        takes=agreed_count(w["takes"], "unit take one", "unit take many"),
+        rate=f"{format_number(round(w['contour_rate'] * 100), 0)}%",
+        live=live,
+        final=final,
+    )
+
+
+def _week_click_heading(week: dict) -> str:
+    from .i18n import replayed_take_count, tr
+
+    stems = week.get("stems") or []
+    return tr("ui health click").format(week=week["week"], count=replayed_take_count(len(stems)))
+
+
+def week_detail_status(week: dict) -> str:
+    """The status line for a clicked health-trend week; empty without a replay."""
+    if not week.get("stems"):
+        return ""
+    return _week_click_heading(week)
+
+
+def week_detail_text(week: dict, takes: list[TakeAudit]) -> str:
+    """One clicked health-trend week: its takes, verdicts, suspects and gaps.
+
+    Reads the SAME snapshot the chart was drawn from: `week` names its
+    replayed `stems`, `takes` carries the audits. Empty when the week has no
+    replayed stem; the caller then keeps its "no replayed take" status. The
+    first line is the same sentence as `week_detail_status`, so the status
+    toast and the detail cannot drift.
+    """
+    from .i18n import agreed_count, format_number, tr
+
+    stems = week.get("stems") or []
+    if not stems:
+        return ""
+    lines = [_week_click_heading(week), ""]
+    by_stem = {take.stem: take for take in takes}
+    week_takes = [by_stem[stem] for stem in stems if stem in by_stem]
+    missing = len(stems) - len(week_takes)
+    for take in week_takes:
+        checked = f"{take.checked}" if take.checked is not None else "-"
+        contour = (
+            f"{format_number(round(take.contour_rate * 100), 0)}%"
+            if take.contour_rate is not None
+            else "-"
+        )
+        if take.verify_ok is False:
+            lines.append(tr("coh take divergent").format(stem=take.stem, checked=checked))
+        elif not take.suspects:
+            lines.append(
+                tr("coh take clean").format(stem=take.stem, checked=checked) + f"  ({contour})"
+            )
+        else:
+            rate = format_number(take.rate_per_100, 2) if take.rate_per_100 is not None else "-"
+            lines.append(
+                tr("coh take suspects").format(
+                    stem=take.stem,
+                    checked=checked,
+                    rate=rate,
+                    suspects=agreed_count(
+                        len(take.suspects), "unit suspect one", "unit suspect many"
+                    ),
+                )
+            )
+        for suspect in take.suspects:
+            lines.append(
+                tr("coh suspect row").format(
+                    midi=suspect.midi,
+                    span=format_number(suspect.inner_range_st, 2),
+                    dur=format_number(suspect.secondary_plateau_s, 2),
+                    at=(
+                        tr("coh plateau at").format(
+                            t=format_number(suspect.secondary_plateau_start_s, 2)
+                        )
+                        if suspect.secondary_plateau_start_s is not None
+                        else ""
+                    ),
+                    offset=(
+                        format_number(suspect.secondary_plateau_offset_st, 2, sign=True) + "st"
+                        if suspect.secondary_plateau_offset_st is not None
+                        else "?"
+                    ),
+                    target=(
+                        suspect.secondary_plateau_midi
+                        if suspect.secondary_plateau_midi is not None
+                        else "?"
+                    ),
+                )
+            )
+    if missing:
+        lines.append(tr("ui health click none") if missing == len(stems) else f"  ({missing})")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------- #
@@ -831,7 +955,7 @@ def session_table_text(
     """Render the session table, optionally using a prebuilt evidence snapshot."""
     import io
 
-    from .i18n import format_number, tr
+    from .i18n import agreed_count, format_number, tr
 
     out = io.StringIO()
     rows = rows if rows is not None else session_rows(takes)
@@ -840,7 +964,8 @@ def session_table_text(
         f"{tr('coh col suspects'):>10}{tr('coh col rate'):>8}{tr('coh col delta'):>8}"
         f"{tr('coh col contours'):>9}  {tr('coh col trend')}\n"
     )
-    for i, r in enumerate(rows):
+    known_rates: list[float] = []
+    for r in rows:
         checked = f"{r['checked']}" if r["checked"] is not None else "-"
         rate = (
             format_number(r["rate_per_100"], 2) if r["rate_per_100"] is not None else "-"
@@ -855,15 +980,22 @@ def session_table_text(
             if r["contour_rate"] is not None
             else "-"
         )
-        trend = sparkline(
-            [x["rate_per_100"] for x in rows[: i + 1] if x["rate_per_100"] is not None],
-            width=12,
-        )
+        if r["rate_per_100"] is not None:
+            known_rates.append(r["rate_per_100"])
+            del known_rates[:-TREND_WIDTH]
+        trend = sparkline(known_rates, width=TREND_WIDTH)
         out.write(
             f"{r['label']:<16}{r['takes']:>7}{checked:>12}{r['suspects']:>10}"
             f"{rate:>8}{delta:>8}{contours:>9}  {trend}\n"
         )
-    out.write(tr("coh gui footer").format(takes=len(takes)) + "\n")
+    out.write(
+        tr("coh gui footer").format(
+            takes=agreed_count(
+                len(takes), "unit aggregated take one", "unit aggregated take many"
+            )
+        )
+        + "\n"
+    )
     if weeks is not None:
         selected_weeks = weeks
     elif root is not None:
@@ -874,14 +1006,5 @@ def session_table_text(
         out.write("\n" + tr("coh weeks title") + "\n")
         out.write(sparkline([w["contour_rate"] for w in selected_weeks], width=16) + "\n")
         for w in selected_weeks:
-            out.write(
-                tr("coh week row").format(
-                    week=w["week"],
-                    takes=w["takes"],
-                    rate=f"{format_number(round(w['contour_rate'] * 100), 0)}%",
-                    live=w["live_notes"] if w["live_notes"] is not None else "-",
-                    final=w["final_notes"] if w["final_notes"] is not None else "-",
-                )
-                + "\n"
-            )
+            out.write(week_row_text(w) + "\n")
     return out.getvalue()

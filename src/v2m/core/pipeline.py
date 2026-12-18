@@ -3,24 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
-from . import audio_io, takes
+from . import audio_io
 from .chords import ChordResult
 from .grid import BeatGrid, Meter
 from .i18n import tr
 from .keys import KeyResult
-from .meter import dotted_pulse_tempo
 from .notes import DEFAULT_MIN_NOTE_S, DEFAULT_SEMITONES, Note, interpret
-from .observation import FORMAT_VERSION, VoiceObservation
-from .onsets import compute_onset_strengths
+from .observation import VoiceObservation
 from .pitch import PitchTrack
 from .reading_facts import facts_from_notes
 from .rests import Rest
-from .tempo import BPM_RANGE, TempoResult, detect_tempo, refine_bpm_with_onsets
+from .tempo import BPM_RANGE, TempoResult, detect_tempo, refine_for_notes
 
 # The slice of the progress bar each step of the reading occupies. The steps
 # and their order belong to core.reading_facts; only the fractions are the
@@ -31,6 +28,9 @@ _FACT_STAGE_FRACTIONS = {
     "progress figures": 0.95,
     "progress rests": 0.96,
 }
+# a stage reading_facts adds without a fraction here narrates just before the
+# end instead of crashing the analysis with a KeyError mid-report
+_UNLISTED_STAGE_FRACTION = 0.99
 
 
 @dataclass
@@ -51,12 +51,22 @@ class AnalysisResult:
     grid: BeatGrid | None = None  # the metric frame: seconds <-> beats
     sr: int = audio_io.SR
     observation: VoiceObservation | None = None
-    tuning_offset_st: float = 0.0  # the take's systematic offset, absorbed before rounding
+    # the take's systematic offset: absorbed before rounding when trustworthy,
+    # otherwise reported with tuning_offset_ambiguous and NOT absorbed
+    tuning_offset_st: float = 0.0
+    tuning_offset_ambiguous: bool = False
+    # the same offset re-measured on the fine YIN curve; reporting only (the
+    # labels above stay rounded from the pYIN offset). None when unavailable.
+    tuning_offset_fine_st: float | None = None
     # the live/final decomposition (core.compare.breakdown), attached by
     # LiveTake.finalize when the take has a live reading: ONE source for
     # the JSON block, the results-panel explainer and the per-take archive
     live_vs_final: dict | None = None
     manual_pitch_corrections: bool = False
+    # a derived fact that DEGRADED instead of failing the analysis (today:
+    # "rests"); empty on a clean reading, and published by the report only
+    # when non-empty so a clean export keeps its bytes
+    degraded: tuple[str, ...] = ()
     # the fresh segmentation BEFORE facts_from_notes applies the key snap
     # and figure labels: score_accuracy --truth compares against this
     # reading. Fresh-analysis evidence, not re-derived by edits; a consumer
@@ -85,16 +95,8 @@ class FileAnalysis:
     cache_used: bool
 
 
-# One policy for the analysis thresholds: the dataclass, the CLI parsers,
-# the GUI and LiveTake all read these — a default written twice had already
-# started to drift (the GUI hard-coded its own 0.6).
-FILE_CONF = 0.6  # offline analysis: the whole file refines the pitch
-LIVE_CONF = 0.5  # live capture: keep faint notes while tracking
-
-
 @dataclass
 class AnalyzeOptions:
-    min_conf: float = FILE_CONF
     min_note_s: float = DEFAULT_MIN_NOTE_S  # notes.py owns the floor
     # notes.py owns this threshold too: the hysteresis band is calibrated on
     # the truth corpus at 0.5 (every test and the chant.wav golden
@@ -131,9 +133,7 @@ def analyze_signal(
     # Built once here, consumed by the interpretation below, and kept on the
     # result: a take can be reinterpreted without decoding or re-running pYIN
     # (scripts/reinterpret.py).
-    observation = VoiceObservation.from_signal(
-        y, sr, min_conf=opts.min_conf, use_attacks=opts.use_attacks
-    )
+    observation = VoiceObservation.from_signal(y, sr, use_attacks=opts.use_attacks)
     return interpret_observation(observation, tempo=tempo, source=source, opts=opts, report=report)
 
 
@@ -161,27 +161,14 @@ def interpret_observation(
     )
     # the take's own tuning reference is measured inside interpret (on the
     # plateau pitches, before rounding) and left on the observation it read:
-    # one number, reported in the JSON as cents
+    # one number in cents, plus whether it may be absorbed
     tuning_offset = observation.tuning_offset_st
 
     report(0.92, tr("progress refine"))
-    # Onset strengths feed both dotted-pulse tempo correction and meter
-    # detection, so compute them before refining tempo or detecting meter.
-    compute_onset_strengths(observation, notes)
-    if tempo and tempo.bpm > 0 and len(notes) >= 3:
-        # beat_track returns a rounded BPM (e.g. 117.5 for a true 120):
-        # refine it against note onsets to rebuild an exact grid, required
-        # by figure labeling and the score.
-        refined = refine_bpm_with_onsets(np.array([n.start for n in notes], dtype=float), tempo.bpm)
-        # AFTER the refine, not before: beat_track lands on an INTEGER
-        # multiple of the dotted pulse (the onsets live on its grid), so the
-        # refine stays exact on that grid. The correction is the one the
-        # live estimate applies (meter.dotted_pulse_tempo) — a compound take
-        # publishes the same tempo live and in the final analysis.
-        refined = dotted_pulse_tempo(notes, refined)
-        t0 = float(tempo.beats[0]) if len(tempo.beats) else 0.0
-        beat_times = np.arange(t0, duration_s, 60.0 / refined)
-        tempo = TempoResult(bpm=round(refined, 2), beats=beat_times)
+    # The reading published every note's accent (notes.interpret), and the
+    # whole tempo policy — refine, dotted pulse, rebuilt beats — is tempo.py's:
+    # the pipeline only sequences the stages.
+    tempo = refine_for_notes(notes, tempo, duration_s)
 
     # Freeze the raw segmentation before facts_from_notes mutates the note
     # labels (key snap, figures): the truth score must compare the reading
@@ -199,33 +186,32 @@ def interpret_observation(
         tempo,
         observation=observation,
         snap_key=True,
-        on_stage=lambda key: report(_FACT_STAGE_FRACTIONS[key], tr(key)),
+        on_stage=lambda key: report(
+            _FACT_STAGE_FRACTIONS.get(key, _UNLISTED_STAGE_FRACTION), tr(key)
+        ),
     )
 
     report(1.0, tr("progress done"))
-    return AnalysisResult(
+    result = AnalysisResult(
         tuning_offset_st=tuning_offset,
+        tuning_offset_ambiguous=observation.tuning_offset_ambiguous,
+        tuning_offset_fine_st=observation.tuning_offset_fine_st,
         source=source,
         duration_s=duration_s,
         notes=notes,
         raw_notes=raw_notes,
         tempo=tempo,
-        key=facts.key,
         # the observation's curve is the ONLY one: it is already cleaned (the
         # transition mask included), so the result does not carry a second,
         # unused copy of the raw curve
         pitch=observation.pitch,
-        meter=facts.meter,
-        note_positions=facts.positions,
-        num_measures=facts.num_measures,
-        chord=facts.chord,
-        chord_segments=facts.chord_segments,
-        chord_progression=facts.progression,
-        rests=facts.rests,
-        grid=facts.grid,
+        # the derived facts are projected by their single owner below
+        key=None,
         sr=observation.sample_rate,
         observation=observation,
     )
+    facts.apply_to(result)
+    return result
 
 
 def analyze_file(
@@ -243,32 +229,27 @@ def analyze_file(
     y = audio_io.load_file(path)
     # The take's own cached observation (<take>.observation.npz, written by
     # a previous analysis or by scripts/reinterpret.py --save) skips the
-    # pYIN pass when the audio has not changed since: `matches_take` checks
-    # the sample rate, the decoded duration and the recorded size+mtime. A
-    # stale or absent cache falls back to the full evidence build — the
-    # cache can only ever SAVE time, never change a decision: same evidence
-    # object, same interpretation.
-    observation = cached_observation(path, y, audio_io.SR, opts)
+    # pYIN pass when the audio has not changed since: the observation's
+    # cache verb checks the layout, the sample rate, the decoded duration,
+    # the recorded size+mtime and the attacks guard. A stale or absent
+    # cache falls back to the full evidence build — the cache can only ever
+    # SAVE time, never change a decision: same evidence object, same
+    # interpretation.
+    observation = VoiceObservation.load_cache(
+        path, audio_io.SR, len(y) / audio_io.SR, opts.use_attacks
+    )
     cache_used = observation is not None
     report = progress or (lambda f, m: None)
     report(0.05, tr("progress tempo"))
     if observation is None:
         report(0.20, tr("progress pitch"))
-        observation = VoiceObservation.from_signal(
-            y, audio_io.SR, min_conf=opts.min_conf, use_attacks=opts.use_attacks
-        )
+        observation = VoiceObservation.from_signal(y, audio_io.SR, use_attacks=opts.use_attacks)
         # auto-save: THIS analysis becomes the NEXT one's cache (the pYIN
-        # cost is paid once per take, not once per analysis). Best-effort:
-        # a read-only folder must never cost the analysis the user waited
-        # for. `matches_take` will validate it through the audio's own
-        # size+mtime, recorded here from the file on disk.
-        try:
-            stat = Path(path).stat()
-            observation.source_size = stat.st_size
-            observation.source_mtime = stat.st_mtime
-            observation.save(takes.evidence_path(path))
-        except OSError:
-            pass
+        # cost is paid once per take, not once per analysis). The cache
+        # verb is best-effort: a read-only folder never costs the analysis,
+        # and `matches_take` validates it through the audio's own size+mtime
+        # recorded from the file on disk.
+        observation.save_cache(path)
     result = interpret_observation(
         observation,
         tempo=detect_tempo(y, audio_io.SR, bpm_range=opts.bpm_range),
@@ -277,43 +258,3 @@ def analyze_file(
         report=progress or (lambda f, m: None),
     )
     return FileAnalysis(analysis=result, audio=y, cache_used=cache_used)
-
-
-def cached_observation(
-    path: str,
-    y: np.ndarray,
-    sr: int,
-    opts: AnalyzeOptions,
-) -> VoiceObservation | None:
-    """A take's cached observation, or None when it must be (re)computed.
-
-    The cache does not merely SAVE time: it must read the SAME evidence
-    `from_signal` would have built. Any divergence — attacks absent
-    (`use_attacks=False`), a modified take, a different rate, a `.npz` of
-    another layout — and the cache is ignored: better to re-run pYIN (the
-    cost we wanted to avoid) than to transcribe from wrong evidence.
-    `use_attacks` compares the PRESENCE of attacks (None <-> not-None),
-    never their count: an empty count is legitimate evidence.
-    """
-    cache = takes.evidence_path(path)
-    if not cache.exists():
-        return None
-    try:
-        # a cache of another LAYOUT (an older or future .npz) is refused
-        # HERE, never in `VoiceObservation.load`: the reinterpret script
-        # must stay able to read evidence one version old, while the cache
-        # cannot afford to guess what the arrays mean
-        with np.load(cache, allow_pickle=False) as data:
-            version = int(data["format_version"]) if "format_version" in set(data.files) else 0
-        if version != FORMAT_VERSION:
-            return None
-        observation = VoiceObservation.load(cache)
-    except (OSError, ValueError, KeyError):
-        # an unreadable cache is an absent cache: NEVER let a corrupt file
-        # cost the user their analysis
-        return None
-    if observation.matches_take(path, sr, len(y) / sr):
-        if opts.use_attacks != (observation.attacks is not None):
-            return None
-        return observation
-    return None

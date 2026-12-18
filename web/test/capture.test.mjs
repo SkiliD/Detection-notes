@@ -17,20 +17,19 @@
 // null sink.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 
 import { NOTE_NAMES } from "../constants.js";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const { audioState, exportedBytes, fakeMicrophone, pressDemo, rowTrace, sleep, startBrowser, traceRows } =
+const { audioState, exportedBytes, fakeMicrophone, pressDemo, rowTrace, sleep, startBrowser, traceRows, workDir } =
   await import("./browser.mjs");
 import { tonesWav } from "./tone.mjs";
 
 const WEB = fileURLToPath(new URL("..", import.meta.url));
 const STRINGS = JSON.parse(await readFile(join(WEB, "strings.json"), "utf8"));
-const WORK = await mkdtemp(join(tmpdir(), "v2m-capture-"));
+const WORK = await workDir("v2m-capture-");
 const WAV = join(WORK, "tones.wav");
 
 // Three tones, a gap after each, and a long silence at the end. The fake stream
@@ -291,6 +290,15 @@ test("the fake microphone opens the page's capture and two takes export the same
     assert.ok(
       [STRINGS.fr.listening, STRINGS.en.listening].includes(status),
       `a live capture reads as "${status}"`,
+    );
+    // The level meter belongs to the microphone, and this live take feeds it.
+    assert.ok(
+      await driver.evaluate(
+        "!document.querySelector('#readout').hidden && " +
+          "!document.querySelector('.meter').hidden && " +
+          "!document.querySelector('.meter-label').hidden",
+      ),
+      "a live capture leaves the readout or its level meter hidden",
     );
     // The live readout: `onBlock` writes the confirmed note AND the measured
     // hertz through one `setReadout` call, and empties both slots when the tone

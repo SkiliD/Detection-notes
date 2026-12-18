@@ -18,7 +18,7 @@ Reuse over re-derivation:
 - the pairing is `compare.chronological_pairs` (the chronological
   dynamic program shared with the phrase comparison), so two readings of
   one take and two takes of one phrase never grow a second matching rule;
-- the coherence suspects come from `continuity.coherence_report` for BOTH
+- the coherence suspects come from `continuity.suspect_spans` for BOTH
   readings (this module never re-detects plateaus nor picks thresholds).
 
 The result holds only presentation data (note spans, pairing reasons,
@@ -32,7 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .compare import chronological_pairs, match_window
-from .continuity import coherence_report
+from .continuity import Suspect, suspect_spans
 
 # Pair statuses. "near" is the visible rounding divergence (an off-one
 # neighbour at an unchanged position) — a fact to SHOW, never a fault to
@@ -137,21 +137,24 @@ def _snapshots(notes) -> list[NoteSnapshot]:
     ]
 
 
-def _suspect_note_index(notes, suspect: dict) -> int | None:
-    """The note a suspect row was computed FROM (rounding-aware).
+def _suspect_note_index(notes, suspect: Suspect) -> int | None:
+    """The note a suspect row was computed FROM.
 
-    `coherence_report` rounds the note's start and duration onto the row;
-    matching on the same rounding keeps the mapping exact and honest —
-    a note INDEX ALONE is never an identity across two segmentations.
+    A suspect carrying the published index names that note directly. An
+    OLDER row (a frozen archive, a sidecar from before) carries only the
+    rounded geometry, so the same rounding finds it — a note index alone is
+    never an identity ACROSS two segmentations, but this row addresses the
+    very list it was computed from.
     """
-    start_s = suspect.get("start_s")
-    duration_s = suspect.get("duration_s")
-    midi = suspect.get("midi")
+    count = len(notes or [])
+    published = suspect.note_index
+    if isinstance(published, int) and not isinstance(published, bool) and 0 <= published < count:
+        return published
     for i, n in enumerate(notes or []):
         if (
-            round(float(n.start), 3) == start_s
-            and round(float(n.duration), 3) == duration_s
-            and int(n.midi) == midi
+            round(float(n.start), 3) == suspect.start_s
+            and round(float(n.duration), 3) == suspect.duration_s
+            and int(n.midi) == suspect.midi
         ):
             return i
     return None
@@ -208,7 +211,7 @@ def _pair(b: NoteSnapshot, a: NoteSnapshot, tol: float) -> NotePair:
     return NotePair(b, a, CHANGED, tuple(reasons), pitch_delta, onset_delta, end_delta)
 
 
-def _suspect_row(notes, suspect: dict, index: int | None, status: str | None) -> SuspectRow:
+def _suspect_row(notes, suspect: Suspect, index: int | None, status: str | None) -> SuspectRow:
     confidence: float | None = None
     if index is not None and index < len(notes or []):
         value = getattr(notes[index], "confidence", None)
@@ -216,12 +219,18 @@ def _suspect_row(notes, suspect: dict, index: int | None, status: str | None) ->
             confidence = round(float(value), 3)
     return SuspectRow(
         note_index=index if index is not None else -1,
-        start_s=float(suspect.get("start_s", 0.0)),
-        duration_s=float(suspect.get("duration_s", 0.0)),
-        midi=int(suspect.get("midi", 0)),
-        plateau_s=float(suspect.get("secondary_plateau_s", 0.0)),
-        plateau_midi=int(suspect.get("secondary_plateau_midi", 0)),
-        plateau_offset_st=float(suspect.get("secondary_plateau_offset_st", 0.0)),
+        start_s=suspect.start_s,
+        duration_s=suspect.duration_s,
+        midi=suspect.midi,
+        plateau_s=suspect.secondary_plateau_s,
+        plateau_midi=(
+            suspect.secondary_plateau_midi if suspect.secondary_plateau_midi is not None else 0
+        ),
+        plateau_offset_st=(
+            suspect.secondary_plateau_offset_st
+            if suspect.secondary_plateau_offset_st is not None
+            else 0.0
+        ),
         confidence=confidence,
         status=status,
     )
@@ -247,10 +256,10 @@ def _suspects(
     if not (has_before and has_after):
         return (), ()
 
-    before_block = coherence_report(before_obs, before_notes)
-    after_block = coherence_report(after_obs, after_notes)
-    before_rows: dict[int, dict] = {}
-    for suspect in before_block["suspects"]:
+    before_found = suspect_spans(before_obs, before_notes)
+    after_found = suspect_spans(after_obs, after_notes)
+    before_rows: dict[int, Suspect] = {}
+    for suspect in before_found:
         index = _suspect_note_index(before_notes, suspect)
         if index is not None:
             before_rows[index] = suspect
@@ -258,7 +267,7 @@ def _suspects(
     after_rows: list[SuspectRow] = []
     resolved: list[SuspectRow] = []
     after_seen: set[int] = set()
-    for suspect in after_block["suspects"]:
+    for suspect in after_found:
         index = _suspect_note_index(after_notes, suspect)
         status: str | None = SUSPECT_NEW
         if index is not None:
@@ -270,13 +279,14 @@ def _suspects(
             after_seen.add(index)
 
     # a before suspect is resolved when its note's counterpart in the new
-    # reading (or the note itself, gone) carries no more suspect
+    # reading (or the note itself, gone) carries no more suspect. The
+    # inverse mapping is built ONCE (first key wins, as the scan did) —
+    # a per-suspect rescan was O(before x pairs)
+    after_of_before: dict[int, int] = {}
+    for k, v in note_mapping.items():
+        after_of_before.setdefault(v, k)
     for before_index, suspect in before_rows.items():
-        after_index = None
-        for k, v in note_mapping.items():
-            if v == before_index:
-                after_index = k
-                break
+        after_index = after_of_before.get(before_index)
         if after_index is not None and after_index in after_seen:
             continue
         resolved.append(_suspect_row(before_notes, suspect, before_index, "resolved"))

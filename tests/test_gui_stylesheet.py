@@ -28,7 +28,7 @@ import pyqtgraph as pg
 import pytest
 
 from v2m.gui import widgets
-from v2m.gui.widgets import ACCENT, STYLESHEET
+from v2m.gui.widgets import STYLESHEET
 
 
 @pytest.fixture
@@ -61,8 +61,8 @@ def _contrast(foreground: str, background: str) -> float:
 # table rows (including alternates and selection), headers, tooltip, status bar
 # and progress bar — plus the action/link/quiet button styles and the hint
 # card. The accent appears both as a foreground (titles, link hover, checked
-# link rows) and as a background (the primary plate, which carries the page
-# ink).
+# link rows) and as a background; the primary plate carries its own ivory ink,
+# never the accent as a label colour.
 TEXT_PAIRS = (
     ("text", "bg_app"),
     ("text", "bg_card"),
@@ -78,7 +78,7 @@ TEXT_PAIRS = (
     ("accent", "bg_app"),
     ("accent", "bg_card"),
     ("accent", "accent_soft"),
-    ("bg_app", "accent"),
+    ("plate_ink", "plate"),
 )
 
 
@@ -104,8 +104,9 @@ def test_both_palettes_keep_every_text_pair_readable():
         for foreground, background in TEXT_PAIRS:
             ratio = _contrast(colors[foreground], colors[background])
             assert ratio >= 4.5, f"{theme}: {foreground} on {background} reads {ratio:.2f}:1"
-        for state, plate in widgets.PLATE_STATES[theme].items():
-            ratio = _contrast(colors["bg_app"], plate)
+        states = {"base": colors["plate"], **widgets.PLATE_STATES[theme]}
+        for state, plate in states.items():
+            ratio = _contrast(colors["plate_ink"], plate)
             assert ratio >= 4.5, f"{theme}: the primary plate's {state} reads {ratio:.2f}:1"
     # the error banner keeps its own two colours in both palettes
     assert _contrast(widgets.ERROR_TEXT, widgets.ERROR_BG) >= 4.5
@@ -141,9 +142,10 @@ def test_theme_palettes_rebuild_valid_stylesheets_and_staff_colors(theme, qapp):
 def test_view_tabs_follow_the_active_theme():
     """A palette switch must reach styles built from shared tokens.
 
-    Copying a token with `from .widgets import ACCENT` freezes the value
+    Copying a token with `from .widgets import TEXT` freezes the value
     the module was imported with, so the chosen surface kept the previous
-    theme's underline until a restart.
+    theme's underline until a restart. The underline is ink now; copper is
+    reserved for the primary action.
     """
     from v2m.gui import results_page
 
@@ -151,10 +153,10 @@ def test_view_tabs_follow_the_active_theme():
     try:
         widgets.set_theme("light")
         light = results_page._view_chip_style()
-        assert widgets.ACCENT in light
-        assert widgets.theme_colors("dark")["accent"] not in light
+        assert widgets.TEXT in light
+        assert widgets.theme_colors("dark")["text"] not in light
         widgets.set_theme("dark")
-        assert widgets.theme_colors("dark")["accent"] in results_page._view_chip_style()
+        assert widgets.theme_colors("dark")["text"] in results_page._view_chip_style()
     finally:
         widgets.set_theme(original)
 
@@ -176,8 +178,101 @@ def test_the_shell_is_flat_and_titled_in_the_serif_face():
     # the primary action is one solid plate, the disclosure rows are links
     primary = widgets.action_button_style(primary=True)
     assert "qlineargradient" not in primary
-    assert f"background: {widgets.ACCENT}" in primary  # one solid plate
+    assert f"background: {widgets.PLATE}" in primary  # one solid plate
     assert "border: none" in widgets.link_button_style()
+
+
+def test_the_action_and_quiet_buttons_are_soft_objects():
+    """The action and quiet buttons share one modern corner and one label weight.
+
+    A 2 px corner on a 48 px plate is what made the home action read as a
+    framed banner; the plate and the quiet control now share the control
+    radius, and the plate carries its own ivory label at 500.
+    """
+    sheet = widgets.theme_stylesheet()
+    assert f"border-radius: {widgets.CONTROL_RADIUS}px" in sheet
+    for name, style in (
+        ("primary", widgets.action_button_style(primary=True)),
+        ("plain", widgets.action_button_style(primary=False)),
+        ("quiet", widgets.quiet_button_style()),
+    ):
+        assert f"border-radius: {widgets.CONTROL_RADIUS}px" in style, (
+            f"{name}: the corner is not soft"
+        )
+    primary = widgets.action_button_style(primary=True)
+    assert "font-weight: 500" in primary
+    assert f"color: {widgets.PLATE_INK}" in primary
+
+
+def test_a_focused_finder_chip_keeps_its_box_and_draws_the_ink_ring(qapp):
+    """A widget-level button is a button: it carries the shell's focus ring.
+
+    The history chips styled themselves with a 1 px hover-like edge, so a
+    keyboard user could not see which filter had focus; the chip now draws
+    the shell's 2 px dashed ink ring and pays for it out of its padding.
+    """
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QPushButton
+
+    from v2m.gui import finder_page
+
+    previous = qapp.styleSheet()
+    qapp.setStyleSheet(widgets.theme_stylesheet())
+    chip = QPushButton("tessiture")
+    chip.setStyleSheet(finder_page.chip_style())
+    chip.adjustSize()
+    chip.show()
+    qapp.processEvents()
+    try:
+        before = (chip.sizeHint(), chip.size())
+        chip.setFocus(Qt.FocusReason.OtherFocusReason)
+        qapp.processEvents()
+        after = (chip.sizeHint(), chip.size())
+        image = chip.grab().toImage()
+    finally:
+        chip.close()
+        qapp.setStyleSheet(previous)
+    assert before == after, f"focus resized the chip: {before} -> {after}"
+    ink = widgets.TEXT.lstrip("#").lower()
+    found = any(
+        image.pixelColor(x, y).name().lstrip("#").lower() == ink
+        for y in range(min(2, image.height()))
+        for x in range(image.width())
+    )
+    assert found, "the focused chip drew no ink ring"
+
+
+def test_a_settings_combo_draws_one_ink_chevron(qapp):
+    """The field owns its whole edge, including the chevron.
+
+    The native drop-down painted a square strip over the field's soft
+    corner; the combo now hides it and draws one ink chevron, so the field
+    reads as one object in both palettes.
+    """
+    from v2m.gui import settings_dialog
+
+    previous = qapp.styleSheet()
+    qapp.setStyleSheet(widgets.theme_stylesheet())
+    combo = widgets.InkComboBox()
+    combo.addItem("Sombre")
+    combo.setStyleSheet(settings_dialog._combo_style(widgets.BORDER))
+    combo.resize(200, 40)
+    combo.show()
+    qapp.processEvents()
+    try:
+        image = combo.grab().toImage()
+    finally:
+        combo.close()
+        qapp.setStyleSheet(previous)
+    colors = {
+        image.pixelColor(x, y).name()
+        for x in range(image.width() - 22, image.width() - 8)
+        for y in range(image.height() // 2 - 5, image.height() // 2 + 5)
+    }
+    assert len(colors) > 1, "the combo drew no chevron"
+    style = settings_dialog._combo_style(widgets.BORDER)
+    assert "QComboBox::drop-down" in style
+    assert "QComboBox::down-arrow { image: none; }" in style
 
 
 def test_controls_are_tactile_without_gradients():
@@ -205,14 +300,55 @@ def test_controls_are_tactile_without_gradients():
     assert edge(base, "top") == edge(pressed, "bottom")
     assert edge(base, "bottom") == edge(pressed, "top")
     assert edge(base, "top") != edge(base, "bottom")
-    # the hover is the warm copper wash, never a second accent colour
-    assert f"QPushButton:hover {{ background: {widgets.ACCENT_SOFT};" in sheet
-    assert f"border-color: {widgets.ACCENT};" in sheet
+    # the hover is a quiet sunken field with an ink edge, never copper
+    assert f"QPushButton:hover {{ background: {widgets.BG_SUNKEN};" in sheet
+    assert f"border-color: {widgets.TEXT};" in sheet
 
     primary = widgets.action_button_style(primary=True)
     assert "qlineargradient" not in primary
     assert "border-top-color" in primary and "border-bottom-color" in primary
     assert "border-top-color" in widgets.action_button_style(primary=False)
+
+
+def _declared_padding(style: str, selector: str) -> tuple[int, int, int, int]:
+    """(top, right, bottom, left) of one rule's `padding`, in px."""
+    rule = re.search(rf"{re.escape(selector)} \{{(.*?)\}}", style, re.S)
+    assert rule, f"{selector} is gone from this style"
+    padding = re.search(
+        r"padding: (\d+)px(?: (\d+)px(?: (\d+)px(?: (\d+)px)?)?)?;", rule.group(1)
+    )
+    assert padding, f"{selector} no longer declares a padding: {rule.group(1)!r}"
+    top, right, bottom, left = (int(value) if value else None for value in padding.groups())
+    right = top if right is None else right
+    bottom = top if bottom is None else bottom
+    left = right if left is None else left
+    return top, right, bottom, left
+
+
+def test_every_button_sinks_under_the_press():
+    """A press is FELT: the label moves 1 px down, the box never grows.
+
+    The bevel already inverts, but on a flat plate at arm's length the colour
+    swap alone reads as a flicker. The sink is the second half of the gesture,
+    and it must cost no height: a pressed control that grew would nudge the
+    row it sits in, which is the layout shift the craft floors refuse.
+    """
+    for name, style in (
+        ("the window's buttons", widgets.theme_stylesheet()),
+        ("the primary action", widgets.action_button_style(primary=True)),
+        ("the plain action", widgets.action_button_style(primary=False)),
+        ("the quiet button", widgets.quiet_button_style()),
+    ):
+        base = _declared_padding(style, "QPushButton")
+        pressed = _declared_padding(style, "QPushButton:pressed")
+        assert pressed[0] == base[0] + 1, f"{name}: the label does not sink"
+        assert pressed[2] == base[2] - 1, f"{name}: the label sinks, but the box grows"
+        assert base[0] + base[2] == pressed[0] + pressed[2], (
+            f"{name}: the press changed the button's height"
+        )
+        assert (pressed[1], pressed[3]) == (base[1], base[3]), (
+            f"{name}: the press moved the label sideways"
+        )
 
 
 def test_piano_keys_are_ivory_and_ebony_in_both_themes(qapp):
@@ -320,10 +456,24 @@ def test_every_built_button_style_is_brace_balanced():
         ("primary action", widgets.action_button_style(primary=True)),
         ("plain action", widgets.action_button_style(primary=False)),
         ("link", widgets.link_button_style()),
+        ("take-off link", widgets.link_button_style(ink=True)),
         ("quiet", widgets.quiet_button_style()),
+        ("the flat take row", widgets.take_row_style()),
         ("theme", widgets.theme_stylesheet()),
     ):
         assert style.count("{") == style.count("}"), f"{name} style: {style[-40:]!r}"
+
+
+def test_the_take_row_style_is_a_bare_flat_button():
+    """The row paints its own hover, press and ring, so its QSS stays bare."""
+    style = widgets.take_row_style()
+    for token in (widgets.PLATE, widgets.ACCENT, widgets.PLATE_INK):
+        assert token not in style
+    assert "background: transparent" in style
+    assert "border: 0" in style
+    assert "border" not in style.replace("border: 0", "")
+    assert "solid" not in style.lower()
+    assert "dashed" not in style.lower()
 
 
 def test_stylesheet_actually_applies(qapp):
@@ -443,7 +593,7 @@ def test_the_splitter_handle_is_the_shells_grab_target(theme, qapp):
         qapp.processEvents()
         colours = widgets.theme_colors(theme)
         rest = colours["border_soft"].lstrip("#").lower()
-        hot = colours["accent"].lstrip("#").lower()
+        hot = colours["text_dim"].lstrip("#").lower()
         at_rest = painted(rest)
         qapp.setStyleSheet(
             widgets.theme_stylesheet().replace("QSplitter::handle:hover", "QSplitter::handle")
@@ -609,6 +759,59 @@ def test_the_text_area_keeps_its_inner_rect_under_the_ring(theme, qapp):
     )
 
 
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_the_primary_label_really_sinks_one_pixel(theme, qapp):
+    """The declared padding is not the paint: measure the glyph, not the rule.
+
+    `test_every_button_sinks_under_the_press` reads the sheet; this one renders
+    the plate and finds the label's ink before and after `setDown`. Qt draws the
+    text inside the padding box, so a rule Qt ignores would keep both rows at
+    the same height while the sheet still looked right.
+    """
+    from PyQt6.QtWidgets import QPushButton
+
+    previous = qapp.styleSheet()
+    original = widgets.current_theme()
+    button: QPushButton | None = None
+    try:
+        widgets.set_theme(theme)
+        qapp.setStyleSheet(widgets.theme_stylesheet())
+        ink_hex = widgets.theme_colors(theme)["plate_ink"].lstrip("#").lower()
+        ink = tuple(int(ink_hex[i : i + 2], 16) for i in (0, 2, 4))
+        built = QPushButton("Chanter")
+        button = built
+        built.setStyleSheet(widgets.action_button_style(primary=True))
+        built.resize(160, 48)
+        built.show()
+        qapp.processEvents()
+
+        def first_ink() -> tuple[int, int] | None:
+            image = built.grab().toImage()
+            # The plate's border and its rounded corners are blends of the
+            # copper; scanning inside them keeps the page behind the plate out.
+            for y in range(3, image.height() - 3):
+                for x in range(3, image.width() - 3):
+                    pixel = image.pixelColor(x, y)
+                    if (pixel.red(), pixel.green(), pixel.blue()) == ink:
+                        return x, y
+            return None
+
+        resting = first_ink()
+        built.setDown(True)
+        qapp.processEvents()
+        down = first_ink()
+    finally:
+        if button is not None:
+            button.close()
+        qapp.setStyleSheet(previous)
+        widgets.set_theme(original)
+
+    assert resting is not None and down is not None, "the plate's label was not painted"
+    assert down == (resting[0], resting[1] + 1), (
+        f"{theme}: pressed label at {down}, resting at {resting}"
+    )
+
+
 def test_no_hash_line_comment_in_the_qss():
     """`#` opens an id selector in QSS — a '#' comment drops the whole sheet."""
     offenders = [line for line in STYLESHEET.splitlines() if line.lstrip().startswith("# ")]
@@ -617,9 +820,93 @@ def test_no_hash_line_comment_in_the_qss():
 
 def test_no_double_hash_and_no_placeholder_left(qapp):
     """`##` can only come from the accent substitution going wrong."""
-    assert "##" not in STYLESHEET
-    assert "@ACCENT@" not in STYLESHEET  # placeholder fully substituted
-    assert ACCENT in STYLESHEET  # accent color actually injected
+    sheet = widgets.theme_stylesheet()
+    assert "##" not in sheet
+    assert "@ACCENT@" not in sheet  # placeholder fully substituted
+    assert widgets.ACCENT not in sheet  # copper belongs to the primary plate only
+    assert widgets.PLATE not in sheet
+    assert widgets.PLATE in widgets.action_button_style(primary=True)
+
+
+def test_the_type_scale_has_exactly_four_sizes():
+    """Every shared sheet size is one of caption, body, section or display."""
+    import re
+
+    assert widgets.TYPE_SCALE == (9.0, 11.0, 16.0, 28.0)
+    sizes = {
+        float(value)
+        for value in re.findall(r"font-size:\s*([0-9.]+)pt", widgets.theme_stylesheet())
+    }
+    assert sizes <= set(widgets.TYPE_SCALE), f"the sheet added a type size: {sizes}"
+    assert widgets.display_title_style().endswith(
+        f"{widgets.TYPE_SECTION:g}pt; color: {widgets.TEXT};"
+    )
+    # Painted UI labels obey the same four steps: the piano key names and the
+    # accuracy plot's note names take the caption, never a size of their own.
+    # The page's canvas does the same with `--type-caption` (`web/roll.js`,
+    # pinned by `test_the_page_keeps_four_type_sizes_and_four_spacing_steps`).
+    from pathlib import Path
+
+    gui_dir = Path(__file__).resolve().parents[1] / "src" / "v2m" / "gui"
+    for name in ("keyboard.py", "meters.py"):
+        source = (gui_dir / name).read_text(encoding="utf-8")
+        calls = re.findall(r"setPointSizeF?\(([^)]*)\)", source)
+        assert calls, f"{name} paints no label: this guard has gone blind"
+        off_step = [call.strip() for call in calls if call.strip() != "widgets.TYPE_CAPTION"]
+        assert not off_step, (
+            f"{name} paints a label off the caption step: {', '.join(off_step)}"
+        )
+        assert "setPixelSize" not in source, (
+            f"{name} sizes a painted label in pixels, not on the four type steps"
+        )
+
+
+def test_the_layout_scale_has_exactly_four_spacings():
+    """Every layout gap is tight, related, a section's air or the page's pause."""
+    import re
+    from pathlib import Path
+
+    assert widgets.SPACE_SCALE == (6, 12, 18, 24)
+    allowed = {0, *widgets.SPACE_SCALE}
+    gap = re.compile(
+        r"(?:addSpacing|setSpacing|setHorizontalSpacing|setVerticalSpacing)\(\s*(\d+)\s*\)"
+    )
+    margins = re.compile(r"setContentsMargins\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)")
+    gui_dir = Path(__file__).resolve().parents[1] / "src" / "v2m" / "gui"
+    offenders: list[str] = []
+    for py_file in sorted(gui_dir.glob("*.py")):
+        for number, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), 1):
+            for match in gap.finditer(line):
+                if int(match.group(1)) not in allowed:
+                    offenders.append(f"{py_file.name}:{number}: {line.strip()}")
+            for match in margins.finditer(line):
+                if any(int(value) not in allowed for value in match.groups()):
+                    offenders.append(f"{py_file.name}:{number}: {line.strip()}")
+    assert not offenders, "a layout gap left the four-step scale:\n" + "\n".join(offenders)
+    # The window's edge is the page step, and the guard reads the CONSTANT:
+    # a fifth spacing cannot hide behind a token (the scan above only reads
+    # numbers in layout calls).
+    from v2m.gui.home_page import PAGE_MARGIN
+
+    assert PAGE_MARGIN == widgets.SPACE_PAGE, (
+        f"the home page edge is {PAGE_MARGIN} px, not the page step {widgets.SPACE_PAGE}"
+    )
+
+
+def test_copper_is_reserved_for_the_primary_action():
+    """Chrome uses ink; only the plate the singer must press is copper."""
+    sheet = widgets.theme_stylesheet()
+    primary = widgets.action_button_style(primary=True)
+    for copper in (widgets.ACCENT, widgets.PLATE):
+        assert copper not in sheet
+        for quiet in (
+            widgets.action_button_style(primary=False),
+            widgets.link_button_style(),
+            widgets.quiet_button_style(),
+        ):
+            assert copper not in quiet
+    assert f"background: {widgets.PLATE}" in primary
+    assert widgets.PLATE_INK in primary
 
 
 def test_font_sizes_are_in_points_not_pixels():
@@ -638,3 +925,57 @@ def test_font_sizes_are_in_points_not_pixels():
             if re.search(r"font-size:\s*\d+px", line):
                 offenders.append(f"{py_file.name}:{i}: {line.strip()}")
     assert not offenders, "use pt, not px, for QSS font sizes:\n" + "\n".join(offenders)
+
+
+def test_utility_copy_is_upright_and_sections_have_no_frame(qapp):
+    """No italic utility copy, and no native frame around every section.
+
+    The house style gives the serif face to the title and the sung note only;
+    status lines, hints and data stay upright. A QGroupBox's native frame also
+    survives the QSS border rule, so the page builder must make each section
+    flat or the editorial hairline turns into a card.
+    """
+    from PyQt6.QtWidgets import QGroupBox
+
+    from v2m.gui import finder_page
+    from v2m.gui.main_window import MainWindow
+
+    assert "font-style: italic" not in finder_page.finder_idle_style()
+    assert "font-style: italic" not in widgets.HINT_STYLE
+    assert "background" not in widgets.HINT_STYLE
+
+    gui_dir = Path(__file__).resolve().parents[1] / "src" / "v2m" / "gui"
+    offenders = [
+        f"{py_file.name}:{i}"
+        for py_file in sorted(gui_dir.glob("*.py"))
+        for i, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), 1)
+        if "font-style: italic" in line
+    ]
+    assert not offenders, "utility copy is italic again:\n" + "\n".join(offenders)
+
+    window = MainWindow()
+    try:
+        boxes = window.findChildren(QGroupBox)
+        assert boxes, "the window built no sections"
+        assert all(box.isFlat() for box in boxes), (
+            "a QGroupBox kept its native card frame: "
+            + ", ".join(box.title() for box in boxes if not box.isFlat())
+        )
+        # A QSS border can draw the card back without touching `isFlat`.
+        sheet = widgets.theme_stylesheet()
+        section = re.search(r"\nQGroupBox \{\n(.*?)\n\}", sheet, re.S)
+        assert section, "the section rule left the stylesheet"
+        assert "border: none;" in section.group(1)
+        assert "border-top: 1px solid" in section.group(1)
+        assert "border: 1px solid" not in section.group(1)
+
+        # The results empty/explainer text is prose, not a box inside a box.
+        from v2m.gui.panels import ResultsPanel
+
+        panel = ResultsPanel()
+        for name in ("_waiting", "_lbl_explain", "_lbl_diff"):
+            style = getattr(panel, name).styleSheet()
+            assert "background" not in style, f"{name} is a filled card again"
+            assert "italic" not in style, f"{name} is italic utility copy again"
+    finally:
+        window.close()

@@ -27,6 +27,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.ndimage import median_filter
 from scipy.signal import find_peaks
 
@@ -40,6 +41,7 @@ VOICE_CONTEXT_OUTER_S = 0.160
 VOICE_CONTEXT_SHARE = 0.5
 VOICE_WINDOW_S = 0.02322
 VOICE_HOP_S = 0.005
+VOICE_BATCH = 256  # frames per batched context YIN pass: bounds temporary memory
 # Samples per ACCENT-envelope frame: the envelope the per-note accent is
 # read on. Finer than the detector's 20 ms one, and deliberately separate
 # from it; fusing the two moves strengths without
@@ -97,6 +99,22 @@ SUBWINDOW_DIP = 0.20
 # blocks.
 DEEP_DIP_RATIO = 0.25
 DEEP_DIP_WINDOW_S = 0.25
+# Offline glottal-closure witness (detect_attacks, second pass): a dip is a
+# closure when it is SHORT (a rest is not a closure) and the level RECOVERS
+# within a few frames right after it. Measured contract: <= 3 frames of dip,
+# recovery within the next 3, gaps between dip runs > 2 frames split runs.
+CLOSURE_ROLLING_WINDOW_S = 0.5  # rolling max the dip is compared against
+CLOSURE_RUN_SPLIT_FRAMES = 2  # dip runs further apart are separate events
+CLOSURE_MAX_FRAMES = 3  # longer dips are rests, not closures
+CLOSURE_RECOVER_FRAMES = 3  # recovery must land within this many frames after
+# Live tracker decay/recovery constants (AttackTracker.push): the hf floor
+# recovers at 0.35 per block, the recent level peak decays at 0.02 per block
+# (~1 s), a burst must carry at least 0.3x the recent peak, and the floor
+# re-arms toward the baseline at 0.5 per block.
+HF_FLOOR_RECOVER = 0.35
+PEAK_DECAY = 0.02
+BURST_MIN_PEAK_SHARE = 0.3
+FLOOR_REARM = 0.5
 
 
 @dataclass
@@ -148,32 +166,48 @@ def _voiced_attack_context(y: np.ndarray, sr: int, times: np.ndarray) -> np.ndar
 
     Either flank suffices so phrase-opening attacks remain reference anchors;
     requiring both would let the weak ripples inside a noisy hold anchor themselves.
-    This evidence selects an attack reference, never masks the pitch curve.
+    YIN runs only on the frames inside those flanks — the only frames the
+    context reads — so a long take pays for its attacks, not for its whole
+    frame grid. This evidence selects an attack reference, never masks the
+    pitch curve.
     """
-    from .pitch import MIN_PITCH_QUALITY, yin_pitch
+    from .pitch import MIN_PITCH_QUALITY, _yin_frames
 
+    context = np.zeros(len(times), dtype=bool)
+    if not len(times):
+        return context
     width = max(4, int(VOICE_WINDOW_S * sr))
     hop = max(1, int(VOICE_HOP_S * sr))
     padded = np.pad(y, (width // 2, width // 2))
     frame_times = np.arange(0, len(y), hop) / sr
-    voiced = np.zeros(len(frame_times), dtype=bool)
-    for index, start in enumerate(range(0, len(y), hop)):
-        frame = padded[start : start + width]
-        if float(np.sqrt(np.mean(frame**2))) < MIN_RMS:
-            continue
-        quality: dict[str, float] = {}
-        hz = yin_pitch(frame, sr, quality_out=quality)
-        voiced[index] = np.isfinite(hz) and quality.get("quality", 1.0) < MIN_PITCH_QUALITY
-    context = np.zeros(len(times), dtype=bool)
+    spans: list[tuple[int, int, int]] = []
+    needed = np.zeros(len(frame_times), dtype=bool)
     for index, t in enumerate(times):
         for lo, hi in (
             (t - VOICE_CONTEXT_OUTER_S, t - VOICE_CONTEXT_INNER_S),
             (t + VOICE_CONTEXT_INNER_S, t + VOICE_CONTEXT_OUTER_S),
         ):
-            flank = voiced[(frame_times >= lo) & (frame_times <= hi)]
-            if len(flank) and float(flank.mean()) >= VOICE_CONTEXT_SHARE:
-                context[index] = True
-                break
+            start = int(np.searchsorted(frame_times, lo, side="left"))
+            stop = int(np.searchsorted(frame_times, hi, side="right"))
+            spans.append((index, start, stop))
+            needed[start:stop] = True
+    indices = np.flatnonzero(needed)
+    voiced = np.zeros(len(frame_times), dtype=bool)
+    if len(indices):
+        windows = sliding_window_view(padded, width)[::hop][: len(frame_times)]
+        for first in range(0, len(indices), VOICE_BATCH):
+            batch = indices[first : first + VOICE_BATCH]
+            frames = np.ascontiguousarray(windows[batch].T)
+            rms = np.sqrt(np.mean(frames**2, axis=0))
+            hz, quality = _yin_frames(frames, sr)
+            voiced[batch] = (
+                (rms >= MIN_RMS) & np.isfinite(hz) & (quality < MIN_PITCH_QUALITY)
+            )
+    for index, start, stop in spans:
+        if context[index] or stop <= start:
+            continue
+        if float(voiced[start:stop].mean()) >= VOICE_CONTEXT_SHARE:
+            context[index] = True
     return context
 
 
@@ -240,17 +274,24 @@ def detect_attacks(y: np.ndarray, sr: int, frame_ms: float = FRAME_MS) -> Attack
     if len(rms):
         from scipy.ndimage import maximum_filter1d
 
-        local_peak = maximum_filter1d(rms, size=max(3, int(0.5 / (frame_ms / 1000.0))))
+        local_peak = maximum_filter1d(
+            rms, size=max(3, int(CLOSURE_ROLLING_WINDOW_S / (frame_ms / 1000.0)))
+        )
         deep = np.flatnonzero((rms < DEEP_DIP_RATIO * local_peak) & (local_peak >= MIN_RMS))
         dip_events = []
         if len(deep):
-            splits = np.where(np.diff(deep) > 2)[0]
+            splits = np.where(np.diff(deep) > CLOSURE_RUN_SPLIT_FRAMES)[0]
             for grp in np.split(deep, splits + 1):
                 a, b = int(grp[0]), int(grp[-1])
-                if b - a + 1 > 3:
+                if b - a + 1 > CLOSURE_MAX_FRAMES:
                     continue  # a rest, not a closure
-                if b + 3 < len(rms) and rms[b + 1 : b + 4].max() >= DEEP_DIP_RATIO * local_peak[b]:
-                    dip_events.append(b + int(np.argmax(rms[b + 1 : b + 4])))
+                if b + CLOSURE_RECOVER_FRAMES < len(rms) and (
+                    rms[b + 1 : b + 1 + CLOSURE_RECOVER_FRAMES].max()
+                    >= DEEP_DIP_RATIO * local_peak[b]
+                ):
+                    dip_events.append(
+                        b + int(np.argmax(rms[b + 1 : b + 1 + CLOSURE_RECOVER_FRAMES]))
+                    )
             added = []
             for c in dip_events:
                 t_c = c * frame_ms / 1000.0
@@ -354,8 +395,6 @@ class AttackTracker:
     floor_rms: float = STREAM_FLOOR
     min_gap_s: float = MIN_GAP_S
     strength: float = 0.0  # accent of the LAST attack: level vs recent peak
-    peak_ratio: float = 0.0  # biggest floor rise so far (diagnostic)
-    max_silent_ratio: float = 0.0  # biggest silent-floor rise seen (diagnostic)
     alpha: float = STREAM_ALPHA
     alpha_down: float = STREAM_ALPHA_DOWN
     recent: deque = field(default_factory=lambda: deque(maxlen=MAX_RECENT))
@@ -410,14 +449,14 @@ class AttackTracker:
         if hf < self._hf_floor:
             self._hf_floor = hf
         else:
-            self._hf_floor += 0.35 * (hf - self._hf_floor)
+            self._hf_floor += HF_FLOOR_RECOVER * (hf - self._hf_floor)
         # recent HIGH of the level, rise instant / decay slow (~1 s): the
         # reference of the dip test (see DIP_RATIO — the decaying BASELINE
         # swallows the very dip it should measure).
         if rms > self._peak_rms:
             self._peak_rms = rms
         else:
-            self._peak_rms += 0.02 * (rms - self._peak_rms)
+            self._peak_rms += PEAK_DECAY * (rms - self._peak_rms)
         # a DEEP dip marks the level: the next rise within the window is a
         # re-attack from a gap/closure, not a tremolo cycle (DEEP_DIP_RATIO)
         if rms < max(DEEP_DIP_RATIO * self._peak_rms, self.floor_rms):
@@ -426,7 +465,7 @@ class AttackTracker:
         # a burst rides a live note: the block must carry real energy vs the
         # recent peak (a RATIO, not STREAM_FLOOR — a quiet take's bursts sit
         # an order of magnitude under the floor and every one would be lost)
-        burst_like = hf > FLATNESS_TRIGGER and rms > 0.3 * self._peak_rms
+        burst_like = hf > FLATNESS_TRIGGER and rms > BURST_MIN_PEAK_SHARE * self._peak_rms
         if rms >= self.floor_rms or burst_like:
             # the level reference is the LOW the baseline reached recently:
             # a gap dips the baseline, the next note rises from that dip. A
@@ -436,7 +475,7 @@ class AttackTracker:
             if rms <= self.baseline_rms and not burst_like:
                 self.floor_rms_seen = min(self.floor_rms_seen, rms)
             elif not burst_like:
-                self.floor_rms_seen += 0.5 * (self.baseline_rms - self.floor_rms_seen)
+                self.floor_rms_seen += FLOOR_REARM * (self.baseline_rms - self.floor_rms_seen)
             loud = rms > self.level_ratio * self.floor_rms_seen
             # second voice: the consonant of a re-attacked note leaves the
             # level flat (1.28x) while the block turns NOISE-flat — level
@@ -462,9 +501,6 @@ class AttackTracker:
             # the meter's accent contrast means the same thing live as
             # offline. (A saturating rms/threshold map would flatten every
             # attack to 1.0: the threshold is a floor, not a reference.)
-            ratio = rms / max(self.floor_rms_seen, 1e-9)
-            self.peak_ratio = max(self.peak_ratio, ratio)
-            self.max_silent_ratio = max(self.max_silent_ratio, ratio)
             # The accent measure is the LEVEL against the recent LEVEL PEAK
             # (peak_rms, ~1 s decay), NOT the re-armed floor: every gap
             # empties that floor to silence, so every mid-take attack read
@@ -473,10 +509,6 @@ class AttackTracker:
             # and the meter went blind. Against the peak the measure is
             # bounded 0..1 and keeps the take's dynamics: a note half as
             # loud reads ~0.5, the contrast the meter's thresholds expect.
-            # (An earlier attempt normalized against the loudest
-            # floor-ratio and made the take's first onset — rising from the
-            # pre-take noise floor, ratio 1e8 — flatten every later
-            # strength to ~0; max_silent_ratio keeps that diagnostic.)
             self.strength = min(1.0, rms / max(self._peak_rms, 1e-9))
             # re-arm the flatness reference at the burst's own value: the
             # SAME consonant cannot fire twice while its flatness decays back
@@ -513,8 +545,6 @@ class AttackTracker:
     def reset(self) -> None:
         self.baseline_rms = 0.0
         self.floor_rms_seen = 0.0
-        self.peak_ratio = 0.0
-        self.max_silent_ratio = 0.0
         self.strength = 0.0
         self._hf_floor = self.hf_ratio
         self._peak_rms = 0.0

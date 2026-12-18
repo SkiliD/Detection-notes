@@ -27,8 +27,9 @@ from dataclasses import dataclass, replace
 
 from .music import sane_bpm
 
-# denominator -> unit duration in quarter beats
-UNIT_QUARTERS = {2: 2.0, 4: 1.0, 8: 0.5}
+# denominator -> unit duration in quarter beats (the full table: a meter
+# built by hand with beat_unit 16 must not KeyError on `slot_quarters`)
+UNIT_QUARTERS = {1: 4.0, 2: 2.0, 4: 1.0, 8: 0.5, 16: 0.25, 32: 0.125}
 MUSICXML_DIVISIONS = 24
 
 @dataclass(frozen=True)
@@ -188,11 +189,19 @@ class BeatGrid:
         """Displayed beat in seconds."""
         return self.seconds(self.slot_beats)
 
+    def place_beats(self, onset: float) -> tuple[int, float]:
+        """(measure, displayed beat) of an instant given in quarter beats.
+
+        The beats-domain twin of `position`: the staff layout holds onsets in
+        quarter beats and must not round-trip through seconds to ask the grid.
+        """
+        measure = int(onset // self.measure_beats) + 1
+        beat = (onset - (measure - 1) * self.measure_beats) / self.slot_beats + 1.0
+        return measure, round(beat, 2)
+
     def position(self, seconds: float) -> tuple[int, float]:
         """(measure, displayed beat) of an instant — both 1-based."""
-        measure = int(seconds // self.measure_seconds) + 1
-        beat = (seconds % self.measure_seconds) / self.slot_seconds + 1.0
-        return measure, round(beat, 2)
+        return self.place_beats(self.beats(seconds))
 
     def positions(self, notes) -> list[tuple[int, float]]:
         """(measure, beat) of each note, in the order given."""

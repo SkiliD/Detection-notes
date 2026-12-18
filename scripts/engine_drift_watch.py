@@ -51,6 +51,8 @@ def _stale_takes(root: Path, current: str) -> list[tuple[str, Path, dict]]:
     defend.
     """
     out: list[tuple[str, Path, dict]] = []
+    if not root.is_dir():
+        return out  # no takes folder: nothing is stale, not an error
     for d in sorted(root.iterdir()):
         if not d.is_dir():
             continue

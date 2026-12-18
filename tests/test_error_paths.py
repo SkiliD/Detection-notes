@@ -31,6 +31,7 @@ import pytest
 
 from tests.test_live_gui import FakeMic
 from tests.test_pipeline import _melody
+from tests.test_replay import _fast_stream_factory
 from v2m.core import audio_io, takes
 from v2m.core import coherence as coh
 from v2m.core import take_export as te
@@ -74,17 +75,19 @@ def _sung_wav_module(tmp_path_factory):
 @pytest.fixture(scope="module")
 def fresh_replay_row(sung_wav):
     """The WITHOUT-cache reference reading (finalize path), once per module."""
-    return replay_take(sung_wav)
+    audio = audio_io.load_file(str(sung_wav), sr=44_100)
+    return replay_take(sung_wav, stream_factory=_fast_stream_factory(audio))
 
 
 @pytest.fixture(scope="module")
 def cached_replay_row(sung_wav, fresh_replay_row):
     """The WITH-cache reading (the fresh replay above seeded the cache)."""
     assert sung_wav.with_suffix(".observation.npz").exists()
-    return replay_take(sung_wav)
+    audio = audio_io.load_file(str(sung_wav), sr=44_100)
+    return replay_take(sung_wav, stream_factory=_fast_stream_factory(audio))
 
 
-@pytest.mark.slow  # two full real-time replays of the take
+@pytest.mark.slow  # two replays of the take on a fast feed; the 1x clock has its own test
 def test_cached_reading_and_breakdown_match_finalize(fresh_replay_row, cached_replay_row):
     assert cached_replay_row["final_notes"] == fresh_replay_row["final_notes"]
     assert cached_replay_row["tempo_bpm"] == pytest.approx(fresh_replay_row["tempo_bpm"], abs=1.0)
@@ -97,7 +100,8 @@ def test_a_corrupt_observation_cache_falls_back_without_error(tmp_path):
     wav = _save_sung_wav(tmp_path)
     wav.with_suffix(".observation.npz").write_bytes(b"not an npz at all")
     # the corrupt cache is worth a missing one: no crash, a full audit
-    row = replay_take(wav)
+    audio = audio_io.load_file(str(wav), sr=44_100)
+    row = replay_take(wav, stream_factory=_fast_stream_factory(audio))
     assert row["final_notes"] >= 3
     # ...and the corrupt file was REPLACED by the replay's own auto-save
     assert wav.with_suffix(".observation.npz").stat().st_size > 100

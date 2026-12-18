@@ -108,6 +108,15 @@ def test_the_page_is_also_replayed_in_the_other_two_engines():
     # The rule that catches the WebKit bug: an engine that ADVERTISES raw deflate
     # must be seen USING it — a silent STORED fallback keeps the archive valid.
     assert "deflate-raw" in harness and "method" in harness
+    # An engine with no Web Audio is answered ONCE, before the checks: Windows'
+    # WebKit burned two 30 s timeouts before saying so. The probe and the skips
+    # are what make that one sentence.
+    assert "typeof window.AudioContext" in harness, (
+        "the matrix never asks an engine for Web Audio before its checks"
+    )
+    assert "skipped: no AudioContext in this engine" in harness, (
+        "a check that needs the decoder still runs on an engine without it"
+    )
 
 
 def test_the_runner_gets_time_without_moving_the_tripwire():

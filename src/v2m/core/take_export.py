@@ -44,7 +44,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from .pipeline import AnalysisResult
@@ -53,6 +53,7 @@ from . import audio_io
 from .pdf_export import PdfExportError, PdfToolMissing
 from .report import engrave_pdf, export_result
 from .takes import (
+    ARTIFACTS,
     AUTOMATIC_READING_DIRNAME,
     CORRECTED_READINGS_DIRNAME,
     READINGS_DIRNAME,
@@ -60,6 +61,7 @@ from .takes import (
     corrected_reading_dir,
     has_artifacts,
     sidecar_path,
+    stem_path,
 )
 
 # The PDF outcome, a value on the receipt (never a printed string here).
@@ -187,56 +189,80 @@ def _reading_root(stem: Path) -> Path:
     return stem.parent / READINGS_DIRNAME
 
 
-def _archive_automatic_reading(result: AnalysisResult, stem: Path, options: ExportOptions) -> None:
+# One atomic install for every archive: the staging folder sits BESIDE the
+# target, the builder writes into it, an EMPTY stage is refused, and the
+# rename installs the folder whole — a failed build leaves no folder behind.
+_EMPTY_BUNDLE = "The reading produced no export artifacts"
+
+
+def _install_bundle(target: Path, *, prefix: str, build: Callable[[Path], object]) -> Path:
+    """Stage `build`'s files beside `target`, then install the folder whole.
+
+    `build`'s return value is ignored: a writer that returns its report and a
+    copier that returns nothing are the same step here.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=prefix, dir=target.parent))
+    try:
+        build(stage)
+        if not any(stage.iterdir()):
+            raise OSError(_EMPTY_BUNDLE)
+        os.replace(stage, target)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return target
+
+
+def _copy_bundle(stem: Path, stage: Path, *, pdf_written: bool) -> None:
+    """Copy the current root artifacts (and the requested PDF) into `stage`.
+
+    The PDF rides along only with at least one artifact: a PDF-only archive
+    would describe a reading its folder cannot show. An empty stage is
+    refused by `_install_bundle`, so this helper never repeats that check.
+    """
+    artifacts = [stem_path(stem, suffix) for suffix in ARTIFACTS]
+    artifacts = [path for path in artifacts if path.is_file()]
+    if not artifacts:
+        return
+    for source in artifacts:
+        shutil.copy2(source, stage / source.name)
+    pdf = stem_path(stem, ".pdf")
+    if pdf_written and pdf.is_file():
+        shutil.copy2(pdf, stage / pdf.name)
+
+
+def _archive_automatic_reading(
+    result: AnalysisResult, stem: Path, options: ExportOptions
+) -> None:
     """Write an earlier engine reading once, before a corrected root export."""
     target = _reading_root(stem) / AUTOMATIC_READING_DIRNAME
     if target.is_dir():
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=".automatic-", dir=target.parent))
-    try:
-        export_result(
+    _install_bundle(
+        target,
+        prefix=".automatic-",
+        build=lambda stage: export_result(
             result,
             stage / stem.name,
             quantize_s=options.quantize_s,
             transpose=options.transpose,
             with_pitch_curve=options.pitch_curve,
             live_notes=options.live_notes,
-        )
-        if not any(stage.iterdir()):
-            raise OSError("The automatic reading produced no export artifacts")
-        os.replace(stage, target)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+        ),
+    )
 
 
 def _archive_current_as_automatic(stem: Path, *, pdf_written: bool) -> None:
     """Install the first successful root export as the automatic snapshot."""
-    from .report import ARTIFACT_EXTENSIONS
-
     target = _reading_root(stem) / AUTOMATIC_READING_DIRNAME
     if target.is_dir():
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=".automatic-", dir=target.parent))
-    try:
-        copied = False
-        for suffix in ARTIFACT_EXTENSIONS:
-            source = Path(f"{stem}{suffix}")
-            if source.is_file():
-                shutil.copy2(source, stage / source.name)
-                copied = True
-        if not copied:
-            raise OSError("The current reading has no export artifacts")
-        if pdf_written:
-            source = Path(f"{stem}.pdf")
-            if source.is_file():
-                shutil.copy2(source, stage / source.name)
-        os.replace(stage, target)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+    _install_bundle(
+        target,
+        prefix=".automatic-",
+        build=lambda stage: _copy_bundle(stem, stage, pdf_written=pdf_written),
+    )
 
 
 def _next_corrected_version(stem: Path) -> int:
@@ -256,30 +282,13 @@ def _next_corrected_version(stem: Path) -> int:
 
 def _archive_corrected_reading(stem: Path, *, pdf_written: bool) -> Path:
     """Copy the successful current artifact bundle into a new immutable version."""
-    from .report import ARTIFACT_EXTENSIONS
-
     version = _next_corrected_version(stem)
     target = corrected_reading_dir(_reading_root(stem).parent, version)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=".corrected-", dir=target.parent))
-    try:
-        copied = False
-        for suffix in ARTIFACT_EXTENSIONS:
-            source = Path(f"{stem}{suffix}")
-            if source.is_file():
-                shutil.copy2(source, stage / source.name)
-                copied = True
-        if pdf_written:
-            source = Path(f"{stem}.pdf")
-            if source.is_file():
-                shutil.copy2(source, stage / source.name)
-        if not copied:
-            raise OSError("The current reading has no export artifacts")
-        os.replace(stage, target)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
-    return target
+    return _install_bundle(
+        target,
+        prefix=".corrected-",
+        build=lambda stage: _copy_bundle(stem, stage, pdf_written=pdf_written),
+    )
 
 
 def _delete_sidecar(stem: Path) -> None:
@@ -334,9 +343,9 @@ def _write_selected_file(
         )
         if suffix == ".pdf":
             engrave_pdf(scratch)
-            source = Path(f"{scratch}.pdf")
+            source = stem_path(scratch, ".pdf")
         else:
-            source = Path(f"{scratch}{suffix}")
+            source = stem_path(scratch, suffix)
         if not source.is_file():
             raise OSError(f"Export writer did not create {source.name}")
         os.replace(source, destination)
@@ -348,6 +357,229 @@ def _write_selected_file(
         report=report,
         saved_path=destination,
     )
+
+
+def _write_selected_take(
+    res: AnalysisResult, save_path: Path, options: ExportOptions
+) -> ExportReceipt:
+    """File analysis with a chosen destination: that one artifact, or a refusal."""
+    try:
+        if options.format_suffix is None:
+            raise ValueError("A selected export needs a format suffix")
+        if options.format_suffix not in SELECTABLE_FORMATS:
+            raise ValueError(f"Unsupported export format: {options.format_suffix}")
+        return _write_selected_file(
+            res,
+            selected_destination(save_path, options.format_suffix),
+            options.format_suffix,
+            options,
+        )
+    except PdfToolMissing as error:
+        selected = selected_destination(save_path, options.format_suffix or ".pdf")
+        return ExportReceipt(
+            stem=selected.with_suffix(""),
+            pdf_status=PDF_MISSING_TOOL,
+            warnings=(ExportWarning("pdf", str(error)),),
+            failed=True,
+        )
+    except PdfExportError as error:
+        selected = selected_destination(save_path, options.format_suffix or ".pdf")
+        return ExportReceipt(
+            stem=selected.with_suffix(""),
+            pdf_status=PDF_FAILED,
+            warnings=(ExportWarning("pdf", str(error)),),
+            failed=True,
+        )
+    except Exception as error:
+        return ExportReceipt(
+            stem=Path(save_path).with_suffix(""),
+            warnings=(ExportWarning("export", str(error)),),
+            failed=True,
+        )
+
+
+def _preserve_recorded_wav(
+    stem: Path,
+    *,
+    live: bool,
+    signal: Any,
+    options: ExportOptions,
+    warnings: list[ExportWarning],
+) -> bool:
+    """Write the take's raw WAV once; return whether it exists on disk.
+
+    The first successful write is immutable: corrected notes may be exported
+    repeatedly, but they never replace the recording. A failed encoder cannot
+    leave a partial file behind that later reads as a valid capture.
+    """
+    wav_path = stem_path(stem, ".wav")
+    wav_written = live and wav_path.is_file()
+    if live and options.record_audio and signal is not None and len(signal) > 0 and not wav_written:
+        try:
+            audio_io.save_file(signal, str(wav_path), audio_io.SR)
+            wav_written = True
+        except Exception as e:
+            try:
+                wav_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            warnings.append(ExportWarning("wav", str(e)))
+    return wav_written
+
+
+def _preserve_automatic_reading(
+    stem: Path,
+    *,
+    live: bool,
+    automatic_result: AnalysisResult | None,
+    options: ExportOptions,
+    warnings: list[ExportWarning],
+) -> None:
+    """Archive an earlier engine reading once, before a corrected root export."""
+    if not (live and automatic_result is not None):
+        return
+    try:
+        _archive_automatic_reading(automatic_result, stem, options)
+    except Exception as error:
+        warnings.append(ExportWarning("export", str(error)))
+
+
+def _write_artifacts_and_pdf(
+    res: AnalysisResult,
+    stem: Path,
+    *,
+    live: bool,
+    options: ExportOptions,
+    warnings: list[ExportWarning],
+) -> tuple[dict, str] | None:
+    """Write the artifacts, then the optional PDF; None means the export failed."""
+    pdf_status = PDF_SKIPPED
+    try:
+        report = export_result(
+            res,
+            stem,
+            quantize_s=options.quantize_s,
+            transpose=options.transpose,
+            with_pitch_curve=options.pitch_curve,
+            # the take's live reading, for the report's live/final breakdown:
+            # a file analysis hands over none, and a manual correction makes
+            # the recorded audio describe other notes than the result carries
+            live_notes=(options.live_notes if live and not options.manual_corrections else None),
+        )
+        if options.pdf:
+            try:
+                engrave_pdf(stem)
+                pdf_status = PDF_WRITTEN
+            except PdfToolMissing as e:
+                pdf_status = PDF_MISSING_TOOL
+                warnings.append(ExportWarning("pdf", str(e)))
+            except PdfExportError as e:
+                pdf_status = PDF_FAILED
+                warnings.append(ExportWarning("pdf", str(e)))
+    except Exception as e:  # never crash a caller on a failed export
+        warnings.append(ExportWarning("export", str(e)))
+        return None
+    return report, pdf_status
+
+
+def _archive_unmodified_bundle(
+    stem: Path,
+    *,
+    live: bool,
+    automatic_result: AnalysisResult | None,
+    options: ExportOptions,
+    pdf_written: bool,
+    warnings: list[ExportWarning],
+) -> None:
+    """The first uncorrected bundle becomes the immutable automatic reading."""
+    if not (live and automatic_result is None and not options.manual_corrections):
+        return
+    try:
+        _archive_current_as_automatic(stem, pdf_written=pdf_written)
+    except Exception as error:
+        warnings.append(ExportWarning("export", str(error)))
+
+
+def _archive_corrected_bundle(
+    stem: Path,
+    *,
+    live: bool,
+    options: ExportOptions,
+    pdf_written: bool,
+    warnings: list[ExportWarning],
+) -> None:
+    """Save a corrected transcription as its own immutable numbered version."""
+    if not (live and options.archive_corrected_reading):
+        return
+    try:
+        _archive_corrected_reading(stem, pdf_written=pdf_written)
+    except Exception as error:
+        warnings.append(ExportWarning("export", str(error)))
+
+
+def _publish_sidecar(
+    stem: Path, res: AnalysisResult, *, live: bool, options: ExportOptions
+) -> bool:
+    """Archive the live/final sidecar when due, or remove it when stale."""
+    if not live:
+        return False
+    block = getattr(res, "live_vs_final", None) or {}
+    if options.archive_sidecar and block:
+        return _archive_sidecar(stem, block)
+    if options.manual_corrections:
+        _delete_sidecar(stem)
+    return False
+
+
+def _artifact_suffixes(
+    stem: Path,
+    *,
+    wav_written: bool,
+    pdf_status: str,
+    sidecar_written: bool,
+) -> tuple[str, ...]:
+    """The suffixes the announcement lists, read from what exists on disk."""
+    extras: list[str] = []
+    if wav_written:
+        extras.append(".wav")
+    if pdf_status == PDF_WRITTEN:
+        extras.append(".pdf")
+    if sidecar_written:
+        extras.append(SIDECAR_SUFFIX)
+    return tuple(has_artifacts(stem, tuple(extras)))
+
+
+def _save_selected_live_artifact(
+    stem: Path, save_path: Path, suffix: str
+) -> tuple[Path | None, str | None]:
+    """Copy the requested live artifact to its destination, or name the refusal."""
+    try:
+        if suffix not in SELECTABLE_FORMATS:
+            raise ValueError(f"Unsupported export format: {suffix}")
+        saved_path = selected_destination(save_path, suffix)
+    except (TypeError, ValueError) as error:
+        return None, str(error)
+    archive_path = stem_path(stem, suffix)
+    try:
+        if not archive_path.is_file():
+            raise OSError(f"The take archive has no {suffix} artifact")
+        saved_path.parent.mkdir(parents=True, exist_ok=True)
+        if archive_path.resolve() != saved_path.resolve():
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{saved_path.name}.",
+                suffix=".tmp",
+                dir=saved_path.parent,
+                delete=False,
+            ) as staged:
+                staged_path = Path(staged.name)
+            try:
+                shutil.copy2(archive_path, staged_path)
+                os.replace(staged_path, saved_path)
+            finally:
+                staged_path.unlink(missing_ok=True)
+    except OSError as error:
+        return None, str(error)
+    return saved_path, None
 
 
 def write_take(
@@ -373,148 +605,69 @@ def write_take(
     # File analyses have no take archive to preserve: save exactly the chosen
     # artifact, keeping scratch files beside the destination for atomic replace.
     if not live and options.save_path is not None:
-        try:
-            if options.format_suffix is None:
-                raise ValueError("A selected export needs a format suffix")
-            if options.format_suffix not in SELECTABLE_FORMATS:
-                raise ValueError(f"Unsupported export format: {options.format_suffix}")
-            return _write_selected_file(
-                res,
-                selected_destination(options.save_path, options.format_suffix),
-                options.format_suffix,
-                options,
-            )
-        except PdfToolMissing as error:
-            selected = selected_destination(
-                options.save_path, options.format_suffix or ".pdf"
-            )
-            return ExportReceipt(
-                stem=selected.with_suffix(""),
-                pdf_status=PDF_MISSING_TOOL,
-                warnings=(ExportWarning("pdf", str(error)),),
-                failed=True,
-            )
-        except PdfExportError as error:
-            selected = selected_destination(
-                options.save_path, options.format_suffix or ".pdf"
-            )
-            return ExportReceipt(
-                stem=selected.with_suffix(""),
-                pdf_status=PDF_FAILED,
-                warnings=(ExportWarning("pdf", str(error)),),
-                failed=True,
-            )
-        except Exception as error:
-            return ExportReceipt(
-                stem=Path(options.save_path).with_suffix(""),
-                warnings=(ExportWarning("export", str(error)),),
-                failed=True,
-            )
+        return _write_selected_take(res, options.save_path, options)
 
     # 1. Preserve the first recorded audio as the take's raw reference.
     #    Corrected notes may be exported repeatedly, but they never replace it.
-    wav_path = Path(f"{stem}.wav")
-    wav_written = live and wav_path.is_file()
-    if (
-        live
-        and options.record_audio
-        and signal is not None
-        and len(signal) > 0
-        and not wav_written
-    ):
-        try:
-            audio_io.save_file(signal, str(wav_path), audio_io.SR)
-            wav_written = True
-        except Exception as e:
-            # A failed encoder can leave a partial destination behind. Do not
-            # let its existence masquerade as a successful immutable capture.
-            try:
-                wav_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            warnings.append(ExportWarning("wav", str(e)))
+    wav_written = _preserve_recorded_wav(
+        stem, live=live, signal=signal, options=options, warnings=warnings
+    )
 
     # 2. Preserve the first automatic interpretation before the mutable
     #    root export can be updated by a manually corrected reading.
     automatic_result = options.automatic_result
-    if live and automatic_result is not None:
-        try:
-            _archive_automatic_reading(automatic_result, stem, options)
-        except Exception as error:
-            warnings.append(ExportWarning("export", str(error)))
+    _preserve_automatic_reading(
+        stem,
+        live=live,
+        automatic_result=automatic_result,
+        options=options,
+        warnings=warnings,
+    )
 
     # 3. The artifacts, then the optional PDF (an external tool, always last).
-    pdf_status = PDF_SKIPPED
-    try:
-        report = export_result(
-            res,
-            stem,
-            quantize_s=options.quantize_s,
-            transpose=options.transpose,
-            with_pitch_curve=options.pitch_curve,
-            # the take's live reading, for the report's live/final breakdown:
-            # a file analysis hands over none, and a manual correction makes
-            # the recorded audio describe other notes than the result carries
-            live_notes=(
-                options.live_notes if live and not options.manual_corrections else None
-            ),
-        )
-        if options.pdf:
-            try:
-                engrave_pdf(stem)
-                pdf_status = PDF_WRITTEN
-            except PdfToolMissing as e:
-                pdf_status = PDF_MISSING_TOOL
-                warnings.append(ExportWarning("pdf", str(e)))
-            except PdfExportError as e:
-                pdf_status = PDF_FAILED
-                warnings.append(ExportWarning("pdf", str(e)))
-    except Exception as e:  # never crash a caller on a failed export
-        warnings.append(ExportWarning("export", str(e)))
+    written = _write_artifacts_and_pdf(res, stem, live=live, options=options, warnings=warnings)
+    if written is None:
         return ExportReceipt(
             stem=stem,
             wav_written=wav_written,
-            pdf_status=pdf_status,
             warnings=tuple(warnings),
             failed=True,
         )
+    report, pdf_status = written
 
     # 4. The first uncorrected bundle becomes the immutable automatic reading.
     #    A previously captured automatic result was written before the root
     #    bundle above, so a later correction cannot replace it.
-    if live and automatic_result is None and not options.manual_corrections:
-        try:
-            _archive_current_as_automatic(stem, pdf_written=pdf_status == PDF_WRITTEN)
-        except Exception as error:
-            warnings.append(ExportWarning("export", str(error)))
+    _archive_unmodified_bundle(
+        stem,
+        live=live,
+        automatic_result=automatic_result,
+        options=options,
+        pdf_written=pdf_status == PDF_WRITTEN,
+        warnings=warnings,
+    )
 
     # 5. A corrected transcription is a separate immutable version; the
     #    root bundle remains the latest export for existing tools.
-    if live and options.archive_corrected_reading:
-        try:
-            _archive_corrected_reading(stem, pdf_written=pdf_status == PDF_WRITTEN)
-        except Exception as error:
-            warnings.append(ExportWarning("export", str(error)))
+    _archive_corrected_bundle(
+        stem,
+        live=live,
+        options=options,
+        pdf_written=pdf_status == PDF_WRITTEN,
+        warnings=warnings,
+    )
 
     # 6. The live/final sidecar: archived when due, removed when a manual
     #    correction made the recorded audio stale.
-    sidecar_written = False
-    if live:
-        block = getattr(res, "live_vs_final", None) or {}
-        if options.archive_sidecar and block:
-            sidecar_written = _archive_sidecar(stem, block)
-        elif options.manual_corrections:
-            _delete_sidecar(stem)
+    sidecar_written = _publish_sidecar(stem, res, live=live, options=options)
 
     # 7. The announcement reads the DISK: only what exists is listed.
-    extras: list[str] = []
-    if wav_written:
-        extras.append(".wav")
-    if pdf_status == PDF_WRITTEN:
-        extras.append(".pdf")
-    if sidecar_written:
-        extras.append(SIDECAR_SUFFIX)
-    suffixes = tuple(has_artifacts(stem, tuple(extras)))
+    suffixes = _artifact_suffixes(
+        stem,
+        wav_written=wav_written,
+        pdf_status=pdf_status,
+        sidecar_written=sidecar_written,
+    )
 
     # 8. The retention trim runs at export time (a live take was just
     #    written): the oldest folders go whole under the documented budget.
@@ -522,43 +675,11 @@ def write_take(
 
     saved_path = None
     if live and options.save_path is not None and options.format_suffix is not None:
-        try:
-            if options.format_suffix not in SELECTABLE_FORMATS:
-                raise ValueError(f"Unsupported export format: {options.format_suffix}")
-            saved_path = selected_destination(options.save_path, options.format_suffix)
-        except (TypeError, ValueError) as error:
-            warnings.append(ExportWarning("export", str(error)))
-            return ExportReceipt(
-                stem=stem,
-                suffixes=suffixes,
-                wav_written=wav_written,
-                pdf_status=pdf_status,
-                sidecar_written=sidecar_written,
-                pruned=pruned,
-                warnings=tuple(warnings),
-                report=report,
-                failed=True,
-            )
-        archive_path = Path(f"{stem}{options.format_suffix}")
-        try:
-            if not archive_path.is_file():
-                raise OSError(f"The take archive has no {options.format_suffix} artifact")
-            saved_path.parent.mkdir(parents=True, exist_ok=True)
-            if archive_path.resolve() != saved_path.resolve():
-                with tempfile.NamedTemporaryFile(
-                    prefix=f".{saved_path.name}.",
-                    suffix=".tmp",
-                    dir=saved_path.parent,
-                    delete=False,
-                ) as staged:
-                    staged_path = Path(staged.name)
-                try:
-                    shutil.copy2(archive_path, staged_path)
-                    os.replace(staged_path, saved_path)
-                finally:
-                    staged_path.unlink(missing_ok=True)
-        except OSError as error:
-            warnings.append(ExportWarning("export", str(error)))
+        saved_path, save_error = _save_selected_live_artifact(
+            stem, options.save_path, options.format_suffix
+        )
+        if save_error is not None:
+            warnings.append(ExportWarning("export", save_error))
             return ExportReceipt(
                 stem=stem,
                 suffixes=suffixes,

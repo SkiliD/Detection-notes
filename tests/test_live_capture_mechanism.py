@@ -265,7 +265,44 @@ def test_begin_and_wire_carry_a_capture_with_no_window(qapp):
     assert page.closed == ["closed"]
     assert state.grid is grid and grids == [grid]
     assert page.driver_effects == [False], "a raw open leaves the driver's effects off"
-    assert analyses == [("result", b"\x01", 7)], "the analysis must carry its own take's token"
+    assert analyses == [("result", b"\x01", 7, 1)], (
+        "the analysis must carry its own take's token and generation"
+    )
+
+
+def test_a_stale_queued_analysis_and_failure_are_dropped_after_invalidation(qapp):
+    """A file takeover leaves no live reading queued to repaint its page."""
+    page = _Page()
+    take = _Take()
+    mech = _mechanism(page, take=take)
+    thread = LiveThread(device_name="Generation pin")
+    mech.begin(record_audio=False)
+    mech.wire(thread)
+    analyses: list[tuple] = []
+    mech.analysisArrived.connect(lambda *args: analyses.append(args))
+
+    mech.invalidate_analysis()
+    thread.analysisFinished.emit("late reading", b"\x00\x00\x80\x3f")
+    thread.failed.emit("late failure", b"")
+
+    assert analyses == []
+    assert page.failures == []
+    assert take.calls == []
+
+
+def test_a_direct_failure_with_a_stale_generation_is_not_painted(qapp):
+    """The delivery guard lives in `fail`, not only in the signal lambda."""
+    page = _Page()
+    take = _Take()
+    mech = _mechanism(page, take=take)
+    mech.begin(record_audio=False)
+    old_generation = mech._analysis_generation
+    mech.invalidate_analysis()
+
+    mech.fail("late failure", b"\x00\x00\x80\x3f", generation=old_generation)
+
+    assert page.failures == []
+    assert take.calls == []
 
 
 def test_stop_hands_the_closed_notes_over_and_reports_the_loss(qapp):
@@ -281,12 +318,25 @@ def test_stop_hands_the_closed_notes_over_and_reports_the_loss(qapp):
 
     assert facts == StopFacts(had_take=True, dropped_blocks=3)
     assert state.closed_notes == ["a", "b"]
-    assert page.announced == [tr("ui stopping")]
+    assert page.announced == [tr("ui stopping memory")]
     assert thread.stopped is True and thread.waited == [6000]
     assert mech.thread is None
 
     assert mech.stop() == StopFacts(had_take=False, dropped_blocks=0)
-    assert page.announced == [tr("ui stopping")], "a second stop has nothing to end"
+    assert page.announced == [tr("ui stopping memory")], "a second stop has nothing to end"
+
+
+def test_stop_announces_saved_audio_when_the_take_writes_its_wav(qapp):
+    """The stop sentence follows the take's real audio promise."""
+    page = _Page()
+    mech = _mechanism(page)
+    mech.begin(record_audio=True)
+    thread = _Thread(notes=[])
+    mech.thread = cast("LiveThread", thread)
+
+    mech.stop()
+
+    assert page.announced == [tr("ui stopping saved")]
 
 
 def test_a_refused_block_reaches_the_stop_facts(qapp):

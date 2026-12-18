@@ -9,6 +9,10 @@
 // Content-Security-Policy can be `script-src 'self' blob:` with no inline
 // exception (an inline copy needs `'unsafe-inline'` or a hash that every edit
 // silently invalidates).
+// The page's scripts run: the closed tutorial can wait behind Help. Without
+// them, its summary stays the native fallback that opens the steps.
+document.documentElement.classList.add("js");
+
 try {
   const stored = localStorage.getItem("v2m_theme");
   const dark =

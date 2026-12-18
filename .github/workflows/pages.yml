@@ -94,9 +94,16 @@ jobs:
         # separator, with the same numbers on both sides. A page that showed no
         # number fails too, so an empty inventory cannot pass.
         run: node --test web/test/numbers.test.mjs
+      - name: The opt-in companion only asks when checked and keeps the page's reading
+        # The client is `web/companion.js`: its fake-fetch contract proves every
+        # failure kind without a server, and the browser walk checks the box,
+        # watches the two loopback requests, and requires the demo's notes and
+        # #status to survive an answer, a language switch and an absent server.
+        run: node --test web/test/companion.test.mjs
       - name: The page's own Content-Security-Policy refuses nothing it needs
-        # The head's meta allows 'self' and the ONE blob: the worklet module is
-        # built from. The test pins the directives and drives the page — demo,
+        # The head's meta allows 'self', the ONE blob: the worklet module is
+        # built from, and the loopback companion origin. The test pins the
+        # directives and drives the page — demo,
         # playback, archive, and (where an output exists) the real capture —
         # while the page records every securitypolicyviolation and the browser's
         # own log is read for a refusal.
@@ -142,8 +149,9 @@ jobs:
         # The four CSS queries carry the whole layout and no unit test can see
         # their RESULT: eight classes are measured in a browser (320 px to
         # 2560 px, plus a phone held sideways), and a sideways scroll, a lost
-        # measure, a masthead that eats a landscape phone or a control under the
-        # 24 px tap floor stops the deploy.
+        # measure, the notes back under the roll on a wide page, a masthead that
+        # eats a landscape phone or a control under the 24 px tap floor stops
+        # the deploy.
         run: node web/test/resolutions.mjs
 
       - name: Get axe-core (pinned, never vendored)

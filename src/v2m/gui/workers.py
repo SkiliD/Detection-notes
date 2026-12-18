@@ -126,14 +126,13 @@ class SignalAnalysisThread(BackgroundAnalysisThread):
         self.source = source
 
     def _run_analysis(self) -> None:
-        from ..core.pipeline import LIVE_CONF, analyze_signal
-        from ..core.pipeline import AnalyzeOptions as PipelineOptions
+        from ..core.pipeline import analyze_signal
 
         result = analyze_signal(
             self.signal,
             self.sr,
             source=self.source,
-            opts=PipelineOptions(min_conf=LIVE_CONF),
+            opts=AnalyzeOptions(),
         )
         self.finishedOk.emit(result, self.signal)
 

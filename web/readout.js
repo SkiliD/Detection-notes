@@ -50,6 +50,17 @@ export function formatHz(hz, lang) {
 }
 
 /**
+ * The sentence key for a summary: French makes "note juste" agree with the
+ * in-tune count, while English keeps the noun plural unless the take has one
+ * note in total. Encoding that here keeps the renderer from choosing the
+ * wrong noun in one language.
+ */
+export function intonationLineKey(summary) {
+  if (summary.n === 1) return "intonation_line_single";
+  return summary.inTune === 1 ? "intonation_line_one" : "intonation_line";
+}
+
+/**
  * The three fill values of the intonation sentence.
  *
  * The share is the whole percent the sentence prints, rounded BEFORE it becomes

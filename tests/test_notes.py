@@ -7,8 +7,63 @@ import numpy as np
 import pytest
 from conftest import SR, silence, sine_note
 
-from v2m.core.notes import interpret
+from v2m.core.notes import (
+    BOUNDARY_ANCHOR_TOL_S,
+    Note,
+    _anchor_starts,
+    interpret,
+)
 from v2m.core.observation import VoiceObservation
+from v2m.core.onsets import Attacks
+from v2m.core.pitch import PitchTrack
+
+
+def test_a_weak_attack_does_not_date_a_note_start():
+    """An attack below BOUNDARY_ANCHOR_MIN_STRENGTH is a vowel onset or an
+    echo, not the consonant: it must not move the start."""
+    note = Note(start=0.5, end=1.0, midi=60, confidence=1.0)
+    _anchor_starts([note], Attacks(np.array([0.52]), np.array([0.2])))
+    assert note.start == 0.5
+    _anchor_starts([note], Attacks(np.array([0.52]), np.array([0.9])))
+    assert note.start == pytest.approx(0.52)
+
+
+def test_the_anchor_tolerance_is_inclusive_at_80_ms():
+    """The window is the measured boundary, not an open guess: an attack at
+    exactly BOUNDARY_ANCHOR_TOL_S dates the start; one millisecond beyond
+    does not (the 90 ms neighbour on the aa-aa corpus must stay out)."""
+    note = Note(start=0.5, end=1.0, midi=60, confidence=1.0)
+    edge = 0.5 + BOUNDARY_ANCHOR_TOL_S
+    _anchor_starts([note], Attacks(np.array([edge]), np.array([0.9])))
+    assert note.start == pytest.approx(edge)
+
+    beyond = Note(start=0.5, end=1.0, midi=60, confidence=1.0)
+    _anchor_starts([beyond], Attacks(np.array([edge + 0.001]), np.array([0.9])))
+    assert beyond.start == 0.5
+
+
+def test_an_attack_at_or_after_the_end_cannot_move_the_start():
+    """An attack dates an onset only while it is still inside the note: a
+    move onto the end or past it is refused, never clamped."""
+    note = Note(start=0.5, end=0.56, midi=60, confidence=1.0)
+    _anchor_starts([note], Attacks(np.array([0.56]), np.array([0.9])))
+    assert note.start == 0.5
+    _anchor_starts([note], Attacks(np.array([0.57]), np.array([0.9])))
+    assert note.start == 0.5
+
+
+@pytest.mark.parametrize("overlap_s", [0.010, 0.020, 0.030, 0.040])
+def test_anchored_start_overlaps_are_not_capped_at_thirty_ms(overlap_s):
+    """The articulation may overlap the previous release by the measured
+    10-30 ms; the 40 ms control proves there is no 30 ms cap. The starts
+    stay ordered and the note's end is untouched."""
+    previous = Note(start=0.0, end=0.5, midi=60, confidence=1.0)
+    current = Note(start=0.5, end=1.0, midi=62, confidence=1.0)
+    attack = 0.5 - overlap_s
+    _anchor_starts([previous, current], Attacks(np.array([attack]), np.array([0.9])))
+    assert current.start == pytest.approx(attack)
+    assert previous.start < current.start < previous.end
+    assert current.end == pytest.approx(1.0)
 
 
 def _three_notes_signal() -> np.ndarray:
@@ -133,8 +188,8 @@ def test_clean_pitch_marks_transitions_and_estimates_on_plateaus():
 def test_tuning_offset_pulls_a_flat_take_back_on_the_grid():
     """A singer systematically 30 cents flat: without correction, every
     note rounds to the wrong semitone; the global offset (the deviations'
-    median, bounded ±0.35) re-places the take BEFORE rounding. The
-    measured offset stays on the observation (the JSON reports it in
+    median away from the semitone cut) re-places the take BEFORE rounding.
+    The measured offset stays on the observation (the JSON reports it in
     cents)."""
     from voicetruth import SungNote, synthesize
 
@@ -157,6 +212,66 @@ def test_tuning_offset_pulls_a_flat_take_back_on_the_grid():
     # it on (this is what the seam promises: evidence in, notes out)
     assert observation.tuning_offset_st == pytest_approx_cents(CENTS)
     assert [n.midi for n in notes] == midis  # the flat take reads ON the grid
+
+
+def test_an_ambiguous_offset_withholds_the_fine_reporting_layer():
+    """A take at +40 c is beyond the trust bound on one side: the labels are
+    rounded WITHOUT the offset, and the report must not mix a fine offset
+    with those withheld coarse labels. No fine residual is published."""
+    from voicetruth import SungNote, synthesize
+
+    CENTS = 0.40
+    midis = [60, 62, 64, 65, 67]
+    truth = [SungNote(m, 0.2 + i * 0.6, 0.55) for i, m in enumerate(midis)]
+    y = synthesize(truth, glide_s=0.0, consonant_s=0.05)
+    sr = SR
+    idx = np.arange(len(y)) / sr
+    rate = 2.0 ** (CENTS / 12.0)
+    out_idx = np.arange(int(len(y) / rate)) / sr
+    y_sharp = np.interp(out_idx * rate, idx, y).astype(np.float32)
+
+    observation = VoiceObservation.from_signal(y_sharp, sr, use_attacks=False)
+    notes = interpret(observation)
+    assert observation.tuning_offset_ambiguous is True
+    assert observation.tuning_offset_fine_st is None
+    assert notes and all(n.fine_deviation is None for n in notes)
+
+
+def test_a_fine_only_offset_ambiguity_also_withholds_the_fine_layer():
+    """The coarse offset can be trustworthy while the fine one is not.
+
+    The same five plateaus are +30 c to pYIN (inside the ±0.35 st bound) and
+    +40 c to the fine curve (beyond it). The fine estimate is ambiguous, so
+    it is not published, even though the coarse labels were safely rounded.
+    """
+    step = 0.01
+    times = np.arange(int(2.5 / step)) * step
+    hz = np.full(times.shape, np.nan)
+    fine = np.full(times.shape, np.nan)
+    for i in range(5):
+        start = 0.1 + i * 0.45
+        gate = (times >= start) & (times < start + 0.30)
+        hz[gate] = 440.0 * 2.0 ** (0.30 / 12.0)
+        fine[gate] = 440.0 * 2.0 ** (0.40 / 12.0)
+    observation = VoiceObservation(
+        pitch=PitchTrack(
+            times=times,
+            hz=hz,
+            confidence=np.ones_like(times),
+            transition=np.zeros_like(times, dtype=bool),
+            fine_hz=fine,
+        ),
+        attacks=None,
+        duration_s=float(times[-1] + step),
+        sample_rate=SR,
+        frame_dt=step,
+    )
+
+    notes = interpret(observation)
+
+    assert observation.tuning_offset_ambiguous is False
+    assert observation.tuning_offset_fine_st is None
+    assert notes and all(n.fine_deviation is None for n in notes)
 
 
 def pytest_approx_cents(cents: float) -> float:

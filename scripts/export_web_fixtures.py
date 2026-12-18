@@ -59,6 +59,14 @@ PARITY_WAV = REPO / "tests" / "data" / "parity.wav"
 # an artifact of a run.
 PARITY_GOLDEN = REPO / "tests" / "reference" / "parity.json"
 PARITY_SR = 44_100
+# The synthetic phrase's written landmarks: a held C4, then a glide up to E4.
+# The parity guard reads these instead of restating them in the test.
+PARITY_C4_S = 0.60
+PARITY_GLIDE_S = 0.22
+# The committed phrase's pitch sequence, closing C2 included. The parity guard
+# reads this rather than counting notes: a reading that loses D4 or G4 can
+# still hold six arbitrary notes and pass a count.
+PARITY_PITCHES = (60, 64, 64, 62, 67, 36)
 # The page reads a file in fixed 2048-sample blocks (`FILE_BLOCK` in app.js):
 # the desktop twin must be fed the very same geometry, or the comparison would
 # measure two different FEEDS instead of two implementations.
@@ -76,10 +84,20 @@ PARITY_RATES = (22_050, 44_100, 48_000, 96_000)
 # spelling on both sides: a renamed threshold must fail here, not silently
 # become a different number.
 CONSTANT_SOURCES: dict[str, tuple[str, ...]] = {
-    "v2m.core.pitch": ("FMIN", "FMAX", "MIN_PITCH_QUALITY"),
+    "v2m.core.pitch": (
+        "FMIN",
+        "FMAX",
+        "MIN_PITCH_QUALITY",
+        "YIN_SILENCE_PEAK",
+        "YIN_EPS",
+        "YIN_DIP_MIN",
+        "YIN_DIP_REJECT",
+    ),
     "v2m.core.liveseg": (
         "WINDOW_MS",
         "HOP_MS",
+        "LOW_PITCH_HZ",
+        "LOW_PITCH_WINDOW_MS",
         "HOLD_ST",
         "MEMORY_S",
         "CLEAN_FRAMES",
@@ -141,7 +159,7 @@ DEMO_TAKE = REPO / "demo.wav"
 FRAME_S = 256 / 22_050  # the analysis rate's frame period (a hand-built seg)
 
 
-def _frames(pitches, *, attack_at=(), quality=0.05, start=0.0):
+def _frames(pitches, *, attack_at=(), weak_at=(), quality=0.05, start=0.0):
     """(t, hz, attack, strength, weak, quality) rows, one per frame."""
     rows = []
     t = start
@@ -152,7 +170,7 @@ def _frames(pitches, *, attack_at=(), quality=0.05, start=0.0):
                 None if hz is None else float(hz),
                 1.0 if i in attack_at else 0.0,
                 0.8 if i in attack_at else 0.0,
-                0.0,
+                1.0 if i in weak_at else 0.0,
                 None if hz is None else float(quality),
             ]
         )
@@ -177,6 +195,11 @@ def build_cases() -> dict:
     # 2. A voiced re-attack on ONE pitch splits the note at the attack.
     frames = _frames([220.0] * 16, attack_at=(12,))
     cases["a_re_attack_splits_a_held_note"] = {"frames": frames}
+
+    # 2b. An attack on a WEAK voiced frame is still an onset: the level slice
+    #     can sit before the energy at the attack. The note is articulated.
+    frames = _frames([220.0] * 16, attack_at=(0,), weak_at=(0,))
+    cases["an_attack_on_a_weak_onset_articulates"] = {"frames": frames}
 
     # 3. A mute run longer than MIN_GAP_HOLD_S ends the note at its last
     #    voiced frame (a re-take, not a dropout).
@@ -439,7 +462,7 @@ def piano_reference() -> dict:
 # the take adds bytes, not bands — `tests/test_web_build.py` refuses a cut that
 # loses either end (`_yin_spans_the_take`).
 YIN_EXCERPTS: tuple[tuple[str, int | None, int], ...] = (
-    ("ascent", 0, 92_610),   # 4.2 s from the start: C4 -> C5
+    ("ascent", 0, 92_610),  # 4.2 s from the start: C4 -> C5
     ("tail", None, 28_665),  # 1.3 s at the end: the tonic and the C2 pedal
 )
 
@@ -451,13 +474,14 @@ def yin_reference(take: Path = DEMO_TAKE) -> dict | None:
     arithmetic paths (numpy's rfft against a radix-2 FFT), so the agreement is
     measured rather than assumed: `web/test/yin.test.mjs` recomputes every
     frame from the same samples and holds the difference to a pinned bound.
+    The live low-pitch re-read is part of the reading.
     """
     import hashlib
 
     import numpy as np
 
     from v2m.core.audio_io import SR, load_file
-    from v2m.core.liveseg import HOP_MS, WINDOW_MS
+    from v2m.core.liveseg import HOP_MS, LOW_PITCH_HZ, LOW_PITCH_WINDOW_MS, WINDOW_MS
     from v2m.core.pitch import YinBlock
 
     if not take.exists():
@@ -465,11 +489,14 @@ def yin_reference(take: Path = DEMO_TAKE) -> dict | None:
     signal = load_file(str(take), SR)
     window = max(64, round(SR * WINDOW_MS / 1000))
     hop = max(64, round(SR * HOP_MS / 1000))
+    long_window = max(64, round(SR * LOW_PITCH_WINDOW_MS / 1000))
     excerpts = []
     for name, start, count in YIN_EXCERPTS:
         begin = max(0, len(signal) - count) if start is None else max(0, start)
-        chunk = np.asarray(signal[begin:begin + count], dtype=np.float32)
-        frames = YinBlock(SR, window=window, hop=hop).push_with_quality(chunk)
+        chunk = np.asarray(signal[begin : begin + count], dtype=np.float32)
+        frames = YinBlock(
+            SR, window=window, hop=hop, long_window=long_window, low_hz=LOW_PITCH_HZ
+        ).push_with_quality(chunk)
         excerpts.append(
             {
                 "name": name,
@@ -493,7 +520,14 @@ def yin_reference(take: Path = DEMO_TAKE) -> dict | None:
             "sr": SR,
             "samples": int(len(signal)),
         },
-        "geometry": {"window": window, "hop": hop, "window_ms": WINDOW_MS, "hop_ms": HOP_MS},
+        "geometry": {
+            "window": window,
+            "hop": hop,
+            "long_window": long_window,
+            "low_hz": LOW_PITCH_HZ,
+            "window_ms": WINDOW_MS,
+            "hop_ms": HOP_MS,
+        },
         "excerpts": excerpts,
     }
 
@@ -556,27 +590,37 @@ def constants_source() -> str:
 
 
 def _live_geometry(sr: int) -> dict:
-    """The frame geometry the live path opens at a capture rate, and its FFT.
+    """The frame geometry the live path opens at a capture rate, and its FFTs.
 
     Lifted from the ONE owner (`LivePitchStream` converts the millisecond
     settings into samples) rather than re-deriving the formula here: a drift
     in that conversion must move the fixture, and the Python guard asserts
-    the frozen numbers against the stream itself.
+    the frozen numbers against the stream itself. The 46.44 ms re-read is
+    part of that geometry, not a second conversion in the browser.
     """
-    from v2m.core.liveseg import LivePitchStream
+    from v2m.core.liveseg import LOW_PITCH_HZ, LivePitchStream
     from v2m.core.pitch import FMAX, FMIN
 
     stream = LivePitchStream(sr, gate_rms=0.0)
     window = stream.window
+    long_window = stream.long_window
     fft_size = 1
     while fft_size < 2 * window:
         fft_size <<= 1
+    long_fft_size = 1
+    while long_fft_size < 2 * long_window:
+        long_fft_size <<= 1
     return {
         "window": window,
         "hop": stream.hop,
+        "long_window": long_window,
+        "low_hz": LOW_PITCH_HZ,
         # yin_pitch's own padding rule: the radix-2 transform must hold the
         # whole frame twice, so a non-power-of-two window is zero-padded.
         "fft_size": fft_size,
+        # the re-read's own frame is longer: its transform is the next power of
+        # two that can hold it twice, not the short frame's padded size
+        "long_fft_size": long_fft_size,
         # the lag span yin_pitch searches, in samples at THIS rate
         "tau_min": max(2, int(sr / FMAX)),
         "tau_max": min(window - 1, int(sr / FMIN)),
@@ -614,9 +658,10 @@ def yin_rates_reference(take: Path = DEMO_TAKE) -> dict | None:
     proves the GEOMETRY, which is a different thing: a port that hardcoded the
     512-sample window, or that assumed a power-of-two frame (true at 44.1 kHz,
     false at 48 kHz) would pass the 22 050 Hz comparison and still misread
-    every real capture. Both rates get their own frozen window, hop, FFT size,
-    lag span and frames. The excerpt is the take's TAIL on purpose — but only
-    the part that differs: a short head of the tonic (a short lag and the jump
+    every real capture. Both rates get their own frozen window, hop, long
+    re-read, FFT size, lag span and frames. The excerpt is the take's TAIL on
+    purpose — but only the part that differs: a short head of the tonic (a
+    short lag and the jump
     to the pedal's) and the start of the low C2 pedal, whose period is the only
     one that reaches `tau_max`, so the lag search's low limit is exercised
     instead of merely declared.
@@ -637,12 +682,18 @@ def yin_rates_reference(take: Path = DEMO_TAKE) -> dict | None:
     pedal = max(0, len(signal) - round(PEDAL_S * SR))
     start = max(0, pedal - round(EXCERPT_LEAD_S * SR))
     count = round((EXCERPT_LEAD_S + EXCERPT_PEDAL_S) * SR)
-    excerpt = np.asarray(signal[start:start + count], dtype=np.float32)
+    excerpt = np.asarray(signal[start : start + count], dtype=np.float32)
     rates = []
     for sr in CAPTURE_RATES:
         geometry = _live_geometry(sr)
         samples = _upsample_linear(excerpt, SR, sr)
-        yin = YinBlock(sr, window=geometry["window"], hop=geometry["hop"])
+        yin = YinBlock(
+            sr,
+            window=geometry["window"],
+            hop=geometry["hop"],
+            long_window=geometry["long_window"],
+            low_hz=geometry["low_hz"],
+        )
         frames = yin.push_with_quality(samples)
         rates.append(
             {
@@ -686,7 +737,8 @@ def parity_audio():
     - a LEGATO GLIDE into the next one (followed, never a note of its own),
     - a consonant BURST on the SAME pitch (a re-articulation: two notes),
     - a below-gate breath (silence for the level meter AND the pitch),
-    - two more pitch changes after it.
+    - two more pitch changes after it,
+    - a C2 tail: the live low-pitch re-read's own note, below 100 Hz.
     """
     import numpy as np
 
@@ -734,14 +786,15 @@ def parity_audio():
     c4, d4, e4, g4 = 261.63, 293.66, 329.63, 392.0
     return np.concatenate(
         [
-            voice(c4, c4, 0.60),  # a held C4
-            voice(c4, e4, 0.22),  # a glide up: no note of its own
+            voice(c4, c4, PARITY_C4_S),  # a held C4
+            voice(c4, e4, PARITY_GLIDE_S),  # a glide up: no note of its own
             voice(e4, e4, 0.46),  # the E4 it lands on
             consonant(),  # the consonant of the re-attack
             voice(e4, e4, 0.48, attack=0.005, release=0.04),  # the SAME E4, again
             breath(),  # a breath: silence, not a note
             voice(d4, d4, 0.50),  # D4
             voice(g4, g4, 0.50),  # G4
+            voice(65.41, 65.41, 0.60),  # C2: the low-pitch re-read's note
         ]
     )
 
@@ -765,24 +818,33 @@ def parity_reference() -> dict:
     to be.
 
     One reading per `PARITY_RATES` entry, because the chain is fed the phrase
-    at the rate the BROWSER decoded it to, and the note boundaries of a glide
-    are a function of that rate (measured on this fixture: the C4 hands over
-    to the glide at 0.580 s at 44.1 kHz and 0.650 s at 96 kHz, both engines
-    agreeing at each). A single-rate golden would fail on a desk and pass on
-    CI while saying nothing about either implementation.
+    at the rate the BROWSER decoded it to, and both the boundaries and the
+    attack strengths move with it (measured on this fixture: the glide lands
+    its E4 at 0.8243 s at 44.1 kHz and 0.8355 s at 48 kHz, and the clipped
+    re-attack reads 0.7998 at 44.1 kHz against 0.0 at 48 kHz). A single-rate
+    golden would pass on one desk and fail on CI while saying nothing about
+    either implementation.
     """
     import hashlib
+
+    import soundfile as sf
 
     from v2m.core.audio_io import GATE_RMS
     from v2m.core.liveseg import LivePitchStream
 
-    signal = parity_audio()
+    # The base is the COMMITTED WAV, never `parity_audio()`: the phrase's
+    # consonant peaks at 1.79, so PCM16 clips 62 of its samples and the page
+    # only ever decodes the clipped file. A golden read from the float signal
+    # describes audio no reader can supply — at 44.1 kHz it reported the
+    # re-attack at strength 0.0 where the same chain on the WAV reads 0.7998,
+    # and D4 at 0.8464 against 0.8797, the same clipping.
+    signal, wav_sr = sf.read(io.BytesIO(parity_wav_bytes()), dtype="float32")
+    if wav_sr != PARITY_SR:
+        raise ValueError(f"{PARITY_WAV.name} decodes at {wav_sr} Hz, not {PARITY_SR}")
     rates = []
     for sr in PARITY_RATES:
         samples = (
-            signal
-            if sr == PARITY_SR
-            else _upsample_linear(signal, PARITY_SR, sr).astype("float32")
+            signal if sr == PARITY_SR else _upsample_linear(signal, PARITY_SR, sr).astype("float32")
         )
         stream = LivePitchStream(sr, gate_rms=GATE_RMS)
         last_t = 0.0

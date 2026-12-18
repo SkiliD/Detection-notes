@@ -16,6 +16,10 @@
 export const FMIN = 65.0;
 export const FMAX = 2100.0;
 export const MIN_PITCH_QUALITY = 0.35;
+export const YIN_SILENCE_PEAK = 0.0001;
+export const YIN_EPS = 1e-12;
+export const YIN_DIP_MIN = 0.15;
+export const YIN_DIP_REJECT = 0.6;
 
 // v2m.core.liveseg
 export const HOLD_ST = 0.6;
@@ -26,6 +30,8 @@ export const SPLIT_FRAMES = 6;
 export const HOLD_RAW_FRAMES = 5;
 export const WINDOW_MS = 23.22;
 export const HOP_MS = 11.61;
+export const LOW_PITCH_HZ = 100.0;
+export const LOW_PITCH_WINDOW_MS = 46.44;
 export const REARTIC_ST = 0.3;
 export const BREAKOUT_ST = 3.0;
 export const WEAK_RATIO = 0.35;

@@ -9,9 +9,10 @@
 // - only a bare Space (no Ctrl/Meta/Alt, and no Shift: Shift+Space is the
 //   page-scroll gesture);
 // - never while a control that owns the key has focus — a button, an input
-//   (the file picker), a textarea, a select, a link, or editable content.
+//   (the file picker), a textarea, a select, a link, a summary (its own Space
+//   opens or closes its details), or editable content.
 
-const OWNS_SPACE = new Set(["BUTTON", "INPUT", "TEXTAREA", "SELECT", "A"]);
+const OWNS_SPACE = new Set(["BUTTON", "INPUT", "TEXTAREA", "SELECT", "A", "SUMMARY"]);
 
 export function spaceTogglesPlayback({
   key,

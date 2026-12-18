@@ -12,7 +12,7 @@ from .audio_io import LiveCapture
 from .grid import BeatGrid
 from .i18n import tr
 from .liveseg import LiveNote, LiveNoteSegmenter, LivePitchStream
-from .pipeline import LIVE_CONF, AnalysisResult, AnalyzeOptions, analyze_signal
+from .pipeline import AnalysisResult, AnalyzeOptions, analyze_signal
 
 # The captured length under which `finalize` refuses to analyze (a shorter
 # take has nothing readable: `err ui too short`). The failure-vocabulary
@@ -59,14 +59,12 @@ class LiveTake:
 
     def __init__(
         self,
-        min_conf: float = LIVE_CONF,
         sr: int = audio_io.SR,
         on_event: Callable[[LiveEvent], None] | None = None,
         stream_factory: "audio_io.StreamFactory | None" = None,
         device: int | None = None,
         exclusive: bool = False,
     ) -> None:
-        self.min_conf = min_conf
         self.sr = sr
         self.on_event = on_event
         # None = the real microphone; a replay injects its own stream opener
@@ -275,7 +273,7 @@ class LiveTake:
                 signal,
                 self.sr,
                 source="live",
-                opts=AnalyzeOptions(min_conf=self.min_conf),
+                opts=AnalyzeOptions(),
             )
         except Exception as exc:
             self._fail(exc)

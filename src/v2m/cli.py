@@ -23,7 +23,7 @@ from .core.i18n import (
 from .core.live_session import LiveEvent, LiveTake
 from .core.notes import DEFAULT_MIN_NOTE_S
 from .core.pdf_export import PdfExportError
-from .core.pipeline import FILE_CONF, LIVE_CONF, AnalyzeOptions, analyze_file
+from .core.pipeline import AnalyzeOptions, analyze_file
 from .core.take_export import PDF_FAILED, PDF_MISSING_TOOL, ExportOptions, ExportReceipt, write_take
 from .core.takes import live_export_dir, live_take_name
 
@@ -38,17 +38,13 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         fmts = ", ".join(sorted(e.lstrip(".") for e in AUDIO_EXTS))
         print(tr("err bad format").format(ext=path.suffix or "?", fmts=fmts), file=sys.stderr)
         return 1
-    if args.min_conf < 0.0 or args.min_conf > 1.0:
-        print(tr("err minconf").format(v=args.min_conf), file=sys.stderr)
-        return 1
-
     pdf_failed = False
     receipt: ExportReceipt | None = None
     try:
         print(tr("cli analyzing").format(path=path))
         file_analysis = analyze_file(
             str(path),
-            opts=AnalyzeOptions(min_conf=args.min_conf, min_note_s=args.min_note / 1000.0),
+            opts=AnalyzeOptions(min_note_s=args.min_note / 1000.0),
             progress=lambda fraction, message: print(
                 f"  [{int(fraction * 100):3d}%] {message}", end="\r"
             ),
@@ -125,16 +121,10 @@ class LiveSession:
     stays unambiguous when navigating. Consumption-only, per ADR 0001.
     """
 
-    def __init__(
-        self,
-        min_conf: float = LIVE_CONF,
-        transpose: int = 0,
-        out_stem: str | None = None,
-    ):
-        self.min_conf = min_conf
+    def __init__(self, transpose: int = 0, out_stem: str | None = None):
         self.transpose = transpose
         self.out_stem = out_stem or live_take_name()
-        self.take = LiveTake(min_conf=min_conf, on_event=self._on_event)
+        self.take = LiveTake(on_event=self._on_event)
 
     def _on_event(self, event: LiveEvent) -> None:
         if event.kind == "note_closed" and event.note is not None:
@@ -214,7 +204,7 @@ class LiveSession:
 
 def _cmd_live(args: argparse.Namespace) -> int:
     try:
-        session = LiveSession(min_conf=args.min_conf, transpose=args.transpose)
+        session = LiveSession(transpose=args.transpose)
         session.run()
     except KeyboardInterrupt:
         print("\n" + tr("cli interrupted"))
@@ -233,7 +223,7 @@ def _cmd_gui(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The CLI surface. Threshold defaults come from pipeline's one policy."""
+    """The CLI surface. Threshold defaults come from their domain modules."""
     parser = argparse.ArgumentParser(
         prog="v2m",
         description="Voice -> MIDI: notes, tempo, key and chords (fr / en).",
@@ -249,10 +239,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("input", help="Audio file (WAV/MP3/FLAC/OGG)")
     p_an.add_argument("-o", "--output", help="Output stem (default: same name as input)")
     p_an.add_argument(
-        "--min-conf", type=float, default=FILE_CONF,
-        help="Pitch confidence threshold (0..1)",
-    )
-    p_an.add_argument(
         "--min-note", type=int, default=int(DEFAULT_MIN_NOTE_S * 1000),
         help="Minimum note duration in ms",
     )
@@ -267,10 +253,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_live = sub.add_parser("live", help="Real-time mode: sing, Ctrl+C to export")
-    p_live.add_argument(
-        "--min-conf", type=float, default=LIVE_CONF,
-        help="Pitch confidence threshold (0..1)",
-    )
     p_live.add_argument("--transpose", type=int, default=0, help="Transpose in semitones")
 
     sub.add_parser("gui", help="Launch the graphical interface")

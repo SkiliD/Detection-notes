@@ -32,7 +32,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests"))
 
-# CLI flags (--min-conf): preceded by a non-word character so the match
+# CLI flags (--min-note): preceded by a non-word character so the match
 # cannot swallow a word's hyphens or a sentence's punctuation.
 FLAG = re.compile(r"(?<![\w-])(--[a-z][a-z0-9-]+)\b")
 SCRIPT = re.compile(r"scripts/[a-z_]+\.py")
@@ -145,8 +145,8 @@ def _parser_flags() -> set[str]:
                 for a in sub._actions:
                     if a.option_strings:
                         flags.update(a.option_strings)
-    for script in ("score_accuracy.py", "profile_analysis.py", "confirm_s_sweep.py",
-                   "liveseg_sweep.py",
+    for script in ("score_accuracy.py", "measure_transcription.py", "profile_analysis.py",
+                   "confirm_s_sweep.py", "liveseg_sweep.py",
                    "guide_capture.py", "reinterpret.py", "replay_takes.py",
                    "engine_drift_watch.py", "compare_takes.py",
                    "key_signature_corpus.py"):
@@ -257,8 +257,8 @@ def test_the_subcommand_net_refuses_a_name_that_is_not_there():
 def _script_flags() -> set[str]:
     """The flags the diagnostic scripts define themselves."""
     flags: set[str] = set()
-    for script in ("score_accuracy.py", "profile_analysis.py", "confirm_s_sweep.py",
-                   "liveseg_sweep.py",
+    for script in ("score_accuracy.py", "measure_transcription.py", "profile_analysis.py",
+                   "confirm_s_sweep.py", "liveseg_sweep.py",
                    "guide_capture.py", "reinterpret.py", "replay_takes.py",
                    "compare_takes.py", "key_signature_corpus.py"):
         text = (REPO / "scripts" / script).read_text(encoding="utf-8")

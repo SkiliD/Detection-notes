@@ -110,6 +110,20 @@ test("YIN reads a clean sine and keeps its clock absolute", () => {
   assert.ok(frames[0].t < 0.05, `the clock starts at ${frames[0].t}`);
 });
 
+test("a live stream builds its YIN after its longWindow is final", () => {
+  // The desktop builds it lazily for the same reason: a test or a caller that
+  // disables the re-read by setting `longWindow = window` before the first
+  // block must not leave an already-built YinBlock holding the old width.
+  const sr = 48000;
+  const stream = new LivePitchStream(sr, { gateRms: 0 });
+  assert.equal(stream.yin, null);
+  stream.longWindow = stream.window;
+  const block = new Float32Array(4800);
+  stream.feed(block, block.length / sr);
+  assert.ok(stream.yin, "the first block did not build a YinBlock");
+  assert.equal(stream.yin.longWindow, null, "the disabled re-read is still built in");
+});
+
 test("the piano renders the desktop's take", () => {
   // Dry render (the room's noise seed is the browser's own): the digest
   // samples the SAME signal the Python renderer produced, so a changed
@@ -351,7 +365,7 @@ test("Space toggles playback, but never steals a control's own Space", () => {
   assert.equal(spaceTogglesPlayback({ key: "Spacebar" }), true, "old browsers");
   assert.equal(spaceTogglesPlayback({ key: "Enter" }), false);
   // a focused control already acts on Space: taking it would fire twice
-  for (const tagName of ["button", "INPUT", "TEXTAREA", "select", "A"]) {
+  for (const tagName of ["button", "INPUT", "TEXTAREA", "select", "A", "summary"]) {
     assert.equal(spaceTogglesPlayback({ key: " ", tagName }), false, tagName);
   }
   assert.equal(spaceTogglesPlayback({ key: " ", editable: true }), false);

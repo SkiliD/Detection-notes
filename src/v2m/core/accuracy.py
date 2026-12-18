@@ -52,6 +52,13 @@ class AccuracyHistory:
                 (self.points[-1][1] * count + absolute) / (count + 1),
             )
             self._point_count[-1] = count + 1
+        else:
+            # no onset to merge on and a different midi than the last point:
+            # the sample is still a point of its own (nan onset never matches,
+            # so a later real onset starts a fresh point)
+            self.points.append((midi, absolute))
+            self._point_count.append(1)
+            self.onsets.append(float("nan"))
         count = self._count.get(midi, 0)
         self.means[midi] = (self.means.get(midi, 0.0) * count + absolute) / (count + 1)
         self._count[midi] = count + 1

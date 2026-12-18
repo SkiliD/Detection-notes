@@ -47,6 +47,32 @@ def _save_sung_wav(tmp_path: Path) -> Path:
     return wav
 
 
+def _fast_stream_factory(audio: np.ndarray):
+    """Deliver a take at once — for checks that are not the clock contract."""
+
+    class FastFeed:
+        def __init__(self, samplerate, channels, blocksize, callback, **kwargs):  # noqa: ANN001
+            self._block = blocksize
+            self._callback = callback
+            self._audio = audio
+            self._stopped = False
+
+        def start(self) -> None:
+            for i in range(0, len(self._audio), self._block):
+                if self._stopped:
+                    return
+                blk = self._audio[i : i + self._block]
+                self._callback(blk.reshape(-1, 1), len(blk), None, None)
+
+        def stop(self) -> None:
+            self._stopped = True
+
+        def close(self) -> None:
+            pass
+
+    return FastFeed
+
+
 @pytest.mark.slow  # a full real-time replay of the take (~2 s audio + analysis)
 def test_replay_feeds_the_real_chain_in_real_time(tmp_path):
     """A replay goes through LiveCapture (blocks on the real clock), not in bulk."""
@@ -118,7 +144,8 @@ def test_the_worker_replays_and_archives_the_breakdown(qapp, tmp_path, monkeypat
     monkeypatch.setattr(audio_io, "sd", SimpleNamespace(InputStream=FakeMic))
     wav = _save_sung_wav(tmp_path)
     stem = wav.with_suffix("")
-    worker = ReplayWorker(stem)
+    fast = _fast_stream_factory(audio_io.load_file(str(wav), sr=44_100))
+    worker = ReplayWorker(stem, stream_factory=fast)
     rows: list[dict] = []
     errors: list[str] = []
     worker.done.connect(rows.append)
@@ -161,11 +188,10 @@ def test_a_cancelled_worker_archives_nothing(qapp, tmp_path, monkeypatch):
 def test_replay_reuses_valid_cache_without_pyin(tmp_path, monkeypatch):
     from v2m.core import pipeline
     from v2m.core.observation import VoiceObservation
-    from v2m.core.pipeline import LIVE_CONF
 
     wav = _save_sung_wav(tmp_path)
     signal = audio_io.load_file(str(wav))
-    obs = VoiceObservation.from_signal(signal, audio_io.SR, min_conf=LIVE_CONF)
+    obs = VoiceObservation.from_signal(signal, audio_io.SR)
     obs.source_size = wav.stat().st_size
     obs.source_mtime = wav.stat().st_mtime
     obs.save(wav.with_suffix(".observation.npz"))
@@ -183,7 +209,8 @@ def test_replay_reuses_valid_cache_without_pyin(tmp_path, monkeypatch):
 
     monkeypatch.setattr(VoiceObservation, "from_signal", forbidden)
     monkeypatch.setattr(pipeline, "detect_tempo", detect_tempo)
-    row = replay_take(wav)
+    fast = _fast_stream_factory(audio_io.load_file(str(wav), sr=44_100))
+    row = replay_take(wav, stream_factory=fast)
     assert row["final_notes"] >= 3
     assert measured_durations == pytest.approx([len(signal) / audio_io.SR], abs=0.001)
 
@@ -200,7 +227,7 @@ def test_replay_counts_the_note_closed_at_stop(tmp_path, monkeypatch):
     sf.write(wav, signal, sr)
     # The live count must include the flush independently of offline analysis.
     monkeypatch.setattr(replay, "_final_reading", lambda *args: None)
-    row = replay_take(wav)
+    row = replay_take(wav, stream_factory=_fast_stream_factory(signal))
     assert row["live_notes"] == 1
 
 

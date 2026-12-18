@@ -64,27 +64,27 @@ MACHINE_NUMBERS = (
         "the level bar's CSS width: a layout length, never a word",
     ),
     (
-        "app.js",
+        "table.js",
         "notes[notes.length - 1].end.toFixed(3)",
         "the table's rebuild signature: a dedupe key, never displayed",
     ),
     (
-        "app.js",
+        "playback.js",
         "Math.min(position, take.duration).toFixed(1)",
         "aria-valuenow: assistive tech parses a number, not prose",
     ),
     (
-        "app.js",
+        "playback.js",
         '"aria-valuemax", end.toFixed(1)',
         "aria-valuemax of the seek surface: a machine bound",
     ),
     (
-        "app.js",
+        "playback.js",
         '"aria-valuenow", (take.playhead ?? 0).toFixed(1)',
         "aria-valuenow of the seek surface: a machine position",
     ),
     (
-        "app.js",
+        "playback.js",
         "String(Math.round(balance * 100))",
         "the balance input's own value (0-100), not a sentence",
     ),
@@ -261,6 +261,8 @@ def test_the_number_census_bites(tmp_path):
         shutil.copy2(source, web / source.name)
     app = web / "app.js"
     original = app.read_text(encoding="utf-8")
+    table = web / "table.js"
+    table_original = table.read_text(encoding="utf-8")
 
     app.write_text(original + '\n$("hz").textContent = hz.toFixed(1) + " Hz";\n', encoding="utf-8")
     with pytest.raises(AssertionError, match="not in the census"):
@@ -275,5 +277,5 @@ def test_the_number_census_bites(tmp_path):
 
     # A named machine value that is gone: the census would keep blessing a line
     # nobody writes any more.
-    app.write_text(original.replace(".toFixed(3)", ""), encoding="utf-8")
+    table.write_text(table_original.replace(".toFixed(3)", ""), encoding="utf-8")
     assert any("stale census entry" in line for line in _census_trouble(web))

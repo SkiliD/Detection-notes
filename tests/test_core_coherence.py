@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from v2m.core import coherence as coh
+from v2m.core.continuity import CSV_HEADER
 from v2m.core.i18n import set_language
 
 
@@ -40,7 +41,7 @@ def _take_dir(tmp_path: Path, stem: str) -> Path:
 def _write_csv(take_dir: Path, stem: str, suspects: list[tuple]) -> None:
     with open(take_dir / f"{stem}{coh.CSV_NAME}", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(coh.CSV_HEADER)
+        w.writerow(CSV_HEADER)
         for s in suspects:
             w.writerow(s)
 
@@ -181,6 +182,60 @@ def test_a_diverging_take_is_flagged_and_excluded_from_the_rate(tmp_path):
     assert "DIVERG" in text or "diverg" in text
 
 
+def test_an_old_csv_without_note_index_still_reads(tmp_path):
+    """A CSV written before the index was published loads, with no guess."""
+    stem = "live_20260926_120000"
+    d = _take_dir(tmp_path, stem)
+    with open(d / f"{stem}{coh.CSV_NAME}", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([column for column in CSV_HEADER if column != "note_index"])
+        w.writerow([1.0, 0.6, 57, 2.0, 0.20, 0.2, 55, 2.0])
+    _write_json(d, stem, 20)
+
+    audit = coh.load_take(d / f"{stem}{coh.CSV_NAME}")
+
+    assert audit.suspects[0].note_index is None
+
+
+def test_the_report_counts_agree_on_one_take_and_one_note(tmp_path):
+    stem = "live_20260926_200000"
+    d = _take_dir(tmp_path, stem)
+    _write_csv(d, stem, [])
+    _write_json(d, stem, 1)
+    takes = coh.takes_under(tmp_path)
+    text = coh.render(takes)
+    assert "1 session" in text
+    assert "1 prise" in text
+    assert "1 note contrôlée" in text
+    assert "propre" in text or "clean" in text
+    assert "(s)" not in text
+    table = coh.session_table_text(takes)
+    assert "1 prise agrégée" in table
+    assert "(s)" not in table
+
+    set_language("en")
+    english = coh.render(takes)
+    assert "1 take" in english
+    assert "1 audited note" in english
+    assert "(s)" not in english
+    set_language("fr")
+
+
+def test_the_suspect_verdict_counts_agree_on_one_take(tmp_path):
+    stem = "live_20260926_201000"
+    d = _take_dir(tmp_path, stem)
+    _write_csv(
+        d,
+        stem,
+        [(4.2, 0.8, 60, 2.5, 0.30, 4.5, 62, 2.0)],
+    )
+    _write_json(d, stem, 1)
+    text = coh.render(coh.takes_under(tmp_path))
+    assert "1 suspect au total sur 1 prise (1 note contrôlée)" in text
+    assert "1 suspect" in text
+    assert "(s)" not in text
+
+
 def test_the_session_row_carries_the_mean_contour_rate(tmp_path):
     """The per-session contour rate: the mean of the takes that have a
     live_vs_final block — a blockless take does not dilute the mean."""
@@ -268,9 +323,9 @@ def test_a_suspect_carries_time_pitch_and_signed_offset(tmp_path):
     _write_json(d, "live_20260926_150000", 8)
     takes = coh.takes_under(tmp_path)
     s = takes[0].suspects[0]
-    assert s["secondary_plateau_start_s"] == 4.5   # WHERE inside the note
-    assert s["secondary_plateau_midi"] == 62       # at WHICH pitch
-    assert s["secondary_plateau_offset_st"] == 2.0 # SIGNED interval to the label
+    assert s.secondary_plateau_start_s == 4.5   # WHERE inside the note
+    assert s.secondary_plateau_midi == 62       # at WHICH pitch
+    assert s.secondary_plateau_offset_st == 2.0 # SIGNED interval to the label
     text = coh.render(takes)
     from v2m.core.i18n import format_number
 
@@ -382,3 +437,25 @@ def test_cli_and_weekly_reuse_one_snapshot(tmp_path, monkeypatch):
     data = weekly.build_weekly(tmp_path)
     assert data["takes"] == 0
     assert data["health"] == []
+
+
+def test_a_previous_session_without_verified_takes_reads_zero_not_unknown(tmp_path):
+    # session 1: one DIVERGING take (WAV/JSON mismatch) -> no trusted notes;
+    # the previous-session total is still a KNOWN zero, so the next session's
+    # delta reads against 0.0 — while a session's OWN empty trusted set is
+    # None (never a fake 0.0 rate)
+    d1 = _take_dir(tmp_path, "live_20260926_090000")
+    _write_csv(d1, "live_20260926_090000", [])
+    _write_json(d1, "live_20260926_090000", 30, duration=5.0)
+    _write_wav(d1, "live_20260926_090000", seconds=9.0)
+    d2 = _take_dir(tmp_path, "live_20260926_100000")
+    _write_csv(d2, "live_20260926_100000",
+               [(1.0, 0.6, 57, 2.0, 0.20, 0.2, 55, 2.0)])
+    _write_json(d2, "live_20260926_100000", 20)
+
+    rows = coh.session_rows(coh.takes_under(tmp_path))
+    assert len(rows) == 2
+    assert rows[0]["checked"] is None and rows[0]["rate_per_100"] is None
+    assert rows[0]["delta_vs_prev"] is None  # no previous session at all
+    assert rows[1]["rate_per_100"] == 5.0
+    assert rows[1]["delta_vs_prev"] == 5.0  # against the known-zero previous

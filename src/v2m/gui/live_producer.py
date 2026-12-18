@@ -1,7 +1,7 @@
 """The live take's commands: WHAT the window asks a capture to do, and WHEN.
 
 `LiveTakeSession` is what `MainWindow` drives — `start`, `stop_take`,
-`apply_analysis`, `seek`, `apply_grid` — and each one decides WHEN the
+`leave`, `apply_analysis`, `seek`, `apply_grid` — and each one decides WHEN the
 application wants a capture, then applies the mechanism's facts on the
 window's pages. The mechanism itself (the thread, the render state, the
 signal wiring, the stop's hand-over, the failure's own sentence) lives in
@@ -18,11 +18,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..core.compare import match as compare_match
-from ..core.i18n import tr
+from ..core.i18n import (
+    agreed_count,
+    dropped_block_count,
+    note_count,
+    refused_block_count,
+    tr,
+)
 from .analysis_workflow import WorkflowPhase
 from .live_capture import CaptureMechanism
 from .live_host import LiveHost
 from .live_outcome import finished_outcome, start_gate
+from .live_page import clock
 from .live_session_controller import LiveSessionController
 
 if TYPE_CHECKING:
@@ -87,7 +94,7 @@ class LiveTakeSession(CaptureMechanism):
         w.stack.setCurrentWidget(self._page)
         replacing = gate.replacing
         self._page.set_replacement_mode(replacing)
-        self._page.accuracy.reset()
+        self._page.reset_accuracy()
         previous = self.state
         self.begin(gate.record_audio)
         if replacing:
@@ -109,11 +116,13 @@ class LiveTakeSession(CaptureMechanism):
         else:
             self._take.begin_replacement()
         self._page.refresh_accuracy()
-        w._refresh_expected_note(0.0)
+        self._page.refresh_expected(0.0)
         self._page.announce(
-            tr("ui live progress").format(
-                t="00:00", notes=0, meter=self.state.grid.meter.label
-            )
+                            tr("ui live progress").format(
+                    t=clock(0.0),
+                    count=note_count(0),
+                    meter=self.state.grid.meter.label,
+                )
         )
         self._page.set_input_state("ui mic waiting")
         w.page_home.set_input_device_status(
@@ -129,11 +138,7 @@ class LiveTakeSession(CaptureMechanism):
         )
         self.attach(thread, replacement_token)
         # clicking a plot point seeks the live roll to that note
-        try:
-            self._page.accuracy_plot.pointClicked.disconnect()
-        except TypeError:
-            pass
-        self._page.accuracy_plot.pointClicked.connect(self.seek)
+        self._page.bind_accuracy_seek(self.seek)
 
     def stop_take(self) -> None:
         """End the take on the page, then hand its facts over (StopFacts)."""
@@ -153,14 +158,19 @@ class LiveTakeSession(CaptureMechanism):
         notices: list[str] = []
         if facts.dropped_blocks:
             # the honesty counter, read where the eye is
-            notices.append(tr("ui dropped blocks").format(n=facts.dropped_blocks))
+            notices.append(
+                tr("ui dropped blocks").format(
+                    count=dropped_block_count(facts.dropped_blocks or 0)
+                )
+            )
         if facts.failed_blocks:
             # a block the live DSP REFUSED: the WAV keeps it (the final
             # analysis reads the take whole) while the LIVE reading has a
             # hole there — the take's own count and message name it
             notices.append(
                 tr("ui block errors").format(
-                    n=facts.failed_blocks, err=facts.last_block_error
+                    count=refused_block_count(facts.failed_blocks or 0),
+                    err=facts.last_block_error,
                 )
             )
         if notices:
@@ -173,11 +183,43 @@ class LiveTakeSession(CaptureMechanism):
             except Exception:
                 pass  # nicety: a failed pump is reported by the replay queue itself
 
-    def apply_analysis(
-        self, res, signal_bytes: bytes = b"", replacement_token: int | None = None
-    ) -> None:
-        """Show the completed live analysis and retain it until explicit export."""
+    def leave(self) -> None:
+        """Leave the live page for home: stop the capture, publish no reading.
+
+        Going home is not finishing the take. A running capture must release
+        the microphone, and its late final analysis must not reopen the
+        results page behind the home page's back — the generation bump makes
+        that delivery a no-op.
+        """
         w = self._window
+        self._page.exit_review()
+        self._page.stop_timer()
+        self._page.clear_preview()
+        self._page.end_take_render()
+        if self.thread is not None:
+            self.invalidate_analysis()
+            self.stop()
+        if w.metronome is not None:
+            w.metronome.stop()
+            self._page.show_beat(tr("ui beat count").format(beat="—"))
+        w._apply_audition_transition(w.auditions.cancel())
+
+    def apply_analysis(
+        self,
+        res,
+        signal_bytes: bytes = b"",
+        replacement_token: int | None = None,
+        generation: int | None = None,
+    ) -> None:
+        """Show the completed live analysis and retain it until explicit export.
+
+        `generation` is checked when the GUI slot RUNS, not only when the worker
+        emitted: a file takeover can land between those two moments. Direct
+        callers that already own the current session may omit it.
+        """
+        w = self._window
+        if generation is not None and generation != self._analysis_generation:
+            return
         if replacement_token is not None and not self._workflow.is_current(
             replacement_token, WorkflowPhase.REPLACEMENT_CAPTURE
         ):
@@ -269,9 +311,17 @@ class LiveTakeSession(CaptureMechanism):
             assert bar is not None, "the window's status bar exists on first access"
             bar.showMessage(
                 tr("ui replay done").format(
-                    live=row.get("live_notes", 0),
-                    final=row.get("final_notes", 0),
-                    rate=float(row.get("rate", 0.0)) * 100,
+                    live=agreed_count(
+                        int(row.get("live_notes") or 0),
+                        "unit replayed live note one",
+                        "unit replayed live note many",
+                    ),
+                    final=agreed_count(
+                        int(row.get("final_notes") or 0),
+                        "unit final note one",
+                        "unit final note many",
+                    ),
+                    rate=float(row.get("rate") or 0.0) * 100,
                 ),
                 8_000,
             )
@@ -283,5 +333,5 @@ class LiveTakeSession(CaptureMechanism):
         w = self._window
         # the calibration card only reads a live pitch while it is shown, and
         # only a SUSTAINED one: a passing glide never counts
-        if w.page_home.calibration_card.isVisible():
+        if w.page_home.calibration_open():
             w.remember_calibration_pitch(hz)

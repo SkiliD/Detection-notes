@@ -27,7 +27,7 @@ writes, `sync_play_buttons`, `retranslate`) are the page's whole face.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, cast
+from typing import TYPE_CHECKING, Callable, ClassVar, cast
 
 import numpy as np
 from PyQt6.QtCore import QEvent, QItemSelectionModel, Qt
@@ -57,12 +57,14 @@ from PyQt6.QtWidgets import (
 from ..core.audio_io import SR
 from ..core.continuity import coherence_report
 from ..core.grid import BeatGrid
-from ..core.i18n import format_number, key_fact_text, tr
+from ..core.i18n import format_number, key_fact_text, note_count, tr
 from ..core.notes import Note
 from . import widgets
 from .keyboard import PianoView
 from .panels import ResultsPanel, WaveformView
 from .qt_stubs import plot_item
+from .results_guide import GuideIntent, GuideStage, ResultsGuide
+from .retheme import retheme_tree
 from .roll import PianoRoll
 from .staff import StaffView
 from .widgets import (
@@ -121,12 +123,28 @@ def _view_chip_style() -> str:
         "QPushButton {"
         " background: transparent; border: none; border-radius: 0;"
         " border-bottom: 2px solid transparent;"
-        f" padding: 6px 10px 5px 10px; color: {widgets.TEXT_DIM}; font-size: 9.5pt;"
+        f" padding: 6px 10px 5px 10px; color: {widgets.TEXT_DIM}; "
+        f"font-size: {widgets.TYPE_CAPTION:g}pt;"
         "}"
         f"QPushButton:hover {{ color: {widgets.TEXT}; }}"
-        f"QPushButton:focus {{ border-bottom: 2px dashed {widgets.ACCENT}; }}"
+        f"QPushButton:focus {{ border-bottom: 2px dashed {widgets.TEXT}; }}"
         f"QPushButton:checked {{ color: {widgets.TEXT};"
-        f" border-bottom: 2px solid {widgets.ACCENT}; font-weight: 600; }}"
+        f" border-bottom: 2px solid {widgets.TEXT}; font-weight: 600; }}"
+    )
+
+
+def _source_style() -> str:
+    """A checked listen source: an INK plate, never a second copper action.
+
+    The three sources are a selector: the sounding one is checked. That state
+    is a reading of the take, not the screen's one action, so it takes the
+    palette's ink as its plate and its paper as the label; the pair flips with
+    the theme, while copper stays on the guide's or export's plate.
+    """
+    return (
+        f"QPushButton:checked {{ background: {widgets.TEXT}; color: {widgets.BG_APP};"
+        f" border-color: {widgets.TEXT}; }}"
+        f"QPushButton:checked:focus {{ border: 2px dashed {widgets.BG_APP}; }}"
     )
 
 
@@ -253,6 +271,46 @@ class ArchiveComparisonDialog(QDialog):
 class ResultsPage(QWidget):
     """The analysis page's widgets (built here) and its rendering behavior."""
 
+    SURFACE: ClassVar[frozenset[str]] = frozenset(
+        {
+            "ack_export",
+            "activate",
+            "begin_analysis",
+            "clear_reading_diff",
+            "finish_full_reanalysis",
+            "min_note_ms",
+            "pdf_checked",
+            "piano_gain",
+            "quantize_checked",
+            "refresh_theme",
+            "reset_play_buttons",
+            "retranslate",
+            "selected_note_indices",
+            "set_archive_comparison_available",
+            "set_edit_history_state",
+            "set_edit_states",
+            "set_file_label",
+            "set_full_reanalysis",
+            "set_full_reanalysis_progress",
+            "set_keys_playhead",
+            "set_playhead",
+            "set_progress",
+            "set_reading_diff",
+            "set_replacement_active",
+            "set_replacement_analyzing",
+            "set_replacement_pending",
+            "set_result",
+            "set_source_name",
+            "set_wave_position",
+            "show_archived_comparison",
+            "show_note_audition",
+            "show_playback_position",
+            "stop_note_audition",
+            "sync_play_buttons",
+            "transpose_st",
+        }
+    )
+
     def __init__(
         self,
         on_seek: Callable[[float], None],
@@ -338,9 +396,13 @@ class ResultsPage(QWidget):
         self._summary_facts: (
             tuple[int, float, float | None, "KeyResult | None"] | None
         ) = None
+        # the steps a reading lost instead of failing (set_result writes it,
+        # retranslate re-renders it in the active language)
+        self._degraded: tuple[str, ...] = ()
         self._replacement_analyzing = False
         self._replacement_pending_ui = False
         self._full_reanalysis_active = False
+        self._pdf_tool_checked = False
         # the before/after reading diff kept across a retranslate (the core
         # comparison object, or None before any re-analysis succeeded)
         self._reading_diff = None
@@ -353,13 +415,7 @@ class ResultsPage(QWidget):
         # kept so _update_edit_controls can re-disable after any refill and
         # retranslate can relabel in place without a re-push
         self._edit_states: list[tuple] = []
-        self._guide_stage = "listen"
-        self._guide_target: list[int] = []
-        self._guide_targets: list[list[int]] = []
-        self._guide_index = 0
-        self._guide_has_audio = False
-        self._guide_listening = False
-        self._guide_adjusting = False
+        self.guide = ResultsGuide()
         self._build()
 
     # ------------------------------------------------------------------
@@ -391,6 +447,22 @@ class ResultsPage(QWidget):
         self._render_play_buttons()
         self._render_guidance()
         self._refresh_theme_styles()
+        widgets.flatten_sections(self)
+
+    def activate(self) -> None:
+        """Probe the PDF tool once, when the page reaches the screen."""
+        if self._pdf_tool_checked:
+            return
+        from ..core.pdf_export import find_notation_tool
+
+        available = find_notation_tool() is not None
+        self._pdf_tool_checked = True
+        self.chk_pdf.setEnabled(available)
+        self.lbl_pdf_note.setVisible(not available)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt's own name
+        super().showEvent(event)
+        self.activate()
 
     def _build_header(self) -> QHBoxLayout:
         """Way back, the frozen live roll, the comparison switch, the file name."""
@@ -452,7 +524,7 @@ class ResultsPage(QWidget):
         # cost the roll its height (49 px on a short window) and gave the
         # waveform a slice nobody asked for.
         views = QHBoxLayout()
-        views.setSpacing(6)
+        views.setSpacing(widgets.SPACE_TIGHT)
         self.btn_view_notes = QPushButton("")
         self.btn_view_staff = QPushButton("")
         self.btn_view_wave = QPushButton("")
@@ -470,17 +542,18 @@ class ResultsPage(QWidget):
             button.clicked.connect(lambda _checked=False, view=name: self.set_view(view))
             views.addWidget(button)
         views.addStretch(1)
-        left.addLayout(views)
         # the roll's own display option: coloured figures belong to the notes
-        # view, so the checkbox lives with it and hides with it
+        # view, so the checkbox sits at the right end of the SAME row as the
+        # view chips (its own line cost the reading a whole row) and hides
+        # with the view
         self.notation_row = QWidget()
         notation_row = QHBoxLayout(self.notation_row)
         notation_row.setContentsMargins(0, 0, 0, 0)
-        notation_row.addStretch(1)
         self.chk_notation = QCheckBox("")
         self.chk_notation.toggled.connect(self._on_notation_toggled)
         notation_row.addWidget(self.chk_notation)
-        left.addWidget(self.notation_row)
+        views.addWidget(self.notation_row)
+        left.addLayout(views)
         # the diff legend ABOVE the roll: names "before" vs "after" so the
         # ghost wash reads without a second look (hidden until a diff exists)
         self.label_diff_legend = QLabel("")
@@ -523,7 +596,7 @@ class ResultsPage(QWidget):
         self._add_export(right)
         self._add_details(right)
         # the leftover height belongs AFTER the column, not inside whichever
-        # card happens to be visible: without it the sections grew apart and
+        # section happens to be visible: without it the sections grew apart and
         # the summary, guide and listen blocks floated in empty space
         right.addStretch(1)
 
@@ -539,7 +612,7 @@ class ResultsPage(QWidget):
         return self.right_scroll
 
     def _add_notes_column(self, right: QVBoxLayout) -> None:
-        """The notes table's panel, its one-line summary, and the guide card."""
+        """The notes table's panel, its one-line summary, and the guide section."""
         self.results = ResultsPanel()
         self.results._notes_table.setSelectionBehavior(
             self.results._notes_table.SelectionBehavior.SelectRows
@@ -553,8 +626,17 @@ class ResultsPage(QWidget):
         summary = QVBoxLayout(self.summary_card)
         self.label_summary = QLabel("")
         self.label_summary.setWordWrap(True)
-        self.label_summary.setStyleSheet("font-size: 11pt; font-weight: 600;")
+        self.label_summary.setStyleSheet(
+            f"font-size: {widgets.TYPE_BODY:g}pt; font-weight: 600;"
+        )
         summary.addWidget(self.label_summary)
+        # a reading whose rest detection failed NAMES the loss here, under
+        # the facts the singer reads first: the analysis carries on, so a
+        # silent degradation would look like a take with no breaths
+        self.label_degraded = QLabel("")
+        self.label_degraded.setWordWrap(True)
+        self.label_degraded.setVisible(False)
+        summary.addWidget(self.label_degraded)
         # the summary is one line of facts, never a panel: without a Maximum
         # policy the column hands it the leftover height and the card opens
         # an empty trough under the count
@@ -594,9 +676,9 @@ class ResultsPage(QWidget):
         listen = QVBoxLayout(self.group_listen)
         sources = QHBoxLayout()
         self.btn_play = QPushButton("")
-        # the piano reading is what a singer checks first: it is the group's
-        # primary action, Voice and Together stay named alternatives beside it
-        self.btn_play.setStyleSheet(action_button_style(primary=True))
+        # three NAMED sources, equal weight: the sounding one is CHECKED with
+        # an ink plate, never a copper one (the page's one plate is the
+        # guide's action)
         self.btn_play.setMinimumWidth(64)
         self.btn_play.clicked.connect(self._toggle_play)
         self.btn_voice = QPushButton("")
@@ -606,6 +688,11 @@ class ResultsPage(QWidget):
         self.btn_both.setMinimumWidth(72)
         self.btn_both.clicked.connect(self._toggle_both)
         for button in (self.btn_play, self.btn_voice, self.btn_both):
+            button.setCheckable(True)
+            button.setStyleSheet(_source_style())
+            # the check follows the PLAYER, not the click: a start that never
+            # happens (no take, no output) must not leave an ink plate
+            button.clicked.connect(self._render_play_buttons)
             sources.addWidget(button)
         sources.addStretch(1)
         listen.addLayout(sources)
@@ -657,7 +744,10 @@ class ResultsPage(QWidget):
         adjust.addWidget(self.btn_replace_phrase)
         self.btn_audition_original = QPushButton("")
         self.btn_audition_original.clicked.connect(self._audition_original)
-        adjust.addWidget(self.btn_audition_original)
+        # hearing the ORIGINAL is a way out of the edit, not a second action on
+        # it: a text link, like the other leaving rows
+        self.btn_audition_original.setStyleSheet(link_button_style())
+        adjust.addWidget(self.btn_audition_original, 0, Qt.AlignmentFlag.AlignLeft)
         self.btn_finish_replacement = QPushButton("")
         self.btn_finish_replacement.clicked.connect(self._finish_replacement)
         self.btn_finish_replacement.setVisible(False)
@@ -665,7 +755,9 @@ class ResultsPage(QWidget):
         # the toolbar's live readout: how many notes over which seconds —
         # the concrete "what am I about to delete/replace" under the actions
         self.label_selection = QLabel("")
-        self.label_selection.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_selection.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.label_selection.setVisible(False)
         adjust.addWidget(self.label_selection)
         # the take's edit history as one dropdown: every state (what it was
@@ -705,13 +797,10 @@ class ResultsPage(QWidget):
         self.btn_export.clicked.connect(self._export_again)
         export.addWidget(self.btn_export)
         self.chk_pdf = QCheckBox("")
-        from ..core.pdf_export import find_notation_tool
-
-        self.chk_pdf.setEnabled(find_notation_tool() is not None)
         export.addWidget(self.chk_pdf)
         self.lbl_pdf_note = QLabel("")
         self.lbl_pdf_note.setStyleSheet(
-            f"color: {widgets.TEXT_DIM}; font-size: 8pt; font-style: italic;"
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
         )
         self.lbl_pdf_note.setWordWrap(True)
         export.addWidget(self.lbl_pdf_note)
@@ -842,16 +931,30 @@ class ResultsPage(QWidget):
         for first, second in zip(self._focus_order, self._focus_order[1:], strict=False):
             QWidget.setTabOrder(first, second)
 
+    def _style_guide_action(self) -> None:
+        """The guide's action is a plate, or a link while the tools are open.
+
+        ONE accent plate per screen: the open export group owns the copper,
+        so the guide's action steps down to a link instead of painting a
+        second plate beside it.
+        """
+        if self.tools_toggle.isChecked():
+            self.btn_guide.setStyleSheet(link_button_style())
+        else:
+            self.btn_guide.setStyleSheet(action_button_style(primary=True))
+
     def _render_guidance(self) -> None:
         expanded = self.tools_toggle.isChecked()
+        self._style_guide_action()
         self.tools_toggle.setText(tr("ui guide hide tools" if expanded else "ui guide tools"))
         self.guide_card.setTitle(tr("ui guide title"))
         self.btn_guide_skip.setText(tr("ui guide skip"))
         # Listening is not a tool to unfold: the piano reading is available as
         # soon as a result is shown, and the guide only points at WHERE to
         # listen. Adjust and Export keep their disclosure.
+        guide = self.guide
         self.group_listen.setVisible(True)
-        self.group_adjust.setVisible(expanded or self._guide_adjusting)
+        self.group_adjust.setVisible(expanded or guide.adjusting)
         self.group_export.setVisible(expanded)
         busy = (
             self._full_reanalysis_active
@@ -862,19 +965,17 @@ class ResultsPage(QWidget):
         self.guide_card.setVisible(not busy)
         if busy:
             self.group_adjust.setVisible(True)
-        self.btn_guide_skip.setVisible(self._guide_stage != "export")
-        if self._guide_stage == "listen":
-            key = "ui guide listen passage" if self._guide_target else "ui guide listen take"
-            self.label_guide.setText(
-                tr("ui guide doubt" if self._guide_target else "ui guide listen")
-            )
-            self.btn_guide.setText(tr("ui guide stop" if self._guide_listening else key))
-            self.btn_guide.setEnabled(self._guide_has_audio)
-        elif self._guide_stage == "next":
+        self.btn_guide_skip.setVisible(guide.stage is not GuideStage.EXPORT)
+        if guide.stage is GuideStage.LISTEN:
+            key = "ui guide listen passage" if guide.target else "ui guide listen take"
+            self.label_guide.setText(tr("ui guide doubt" if guide.target else "ui guide listen"))
+            self.btn_guide.setText(tr("ui guide stop" if guide.listening else key))
+            self.btn_guide.setEnabled(guide.has_audio)
+        elif guide.stage is GuideStage.NEXT:
             self.label_guide.setText(tr("ui guide next hint"))
             self.btn_guide.setText(tr("ui guide next"))
             self.btn_guide.setEnabled(True)
-        elif self._guide_stage == "review":
+        elif guide.stage is GuideStage.REVIEW:
             self.label_guide.setText(tr("ui guide review hint"))
             self.btn_guide.setText(tr("ui guide review"))
             self.btn_guide.setEnabled(bool(self._notes))
@@ -882,47 +983,44 @@ class ResultsPage(QWidget):
             self.label_guide.setText(tr("ui guide export hint"))
             self.btn_guide.setText(tr("ui export"))
             self.btn_guide.setEnabled(self.btn_export.isEnabled() and bool(self._notes))
-        if self._guide_targets and self._guide_stage != "export":
+        if guide.targets and guide.stage is not GuideStage.EXPORT:
             counter = tr("ui guide progress").format(
-                current=self._guide_index + 1, total=len(self._guide_targets)
+                current=guide.index + 1, total=len(guide.targets)
             )
             self.label_guide.setText(f"{counter} — {self.label_guide.text()}")
 
     def _activate_guidance(self) -> None:
-        if self._guide_stage == "listen":
-            if self._guide_listening:
-                self._stop_audition_cb()
-                return
-            self._on_roll_selection(self._guide_target or list(range(len(self._notes))))
+        action = self.guide.activate()
+        self.guide = action.state
+        if action.intent is GuideIntent.STOP:
+            self._stop_audition_cb()
+            return
+        if action.intent is GuideIntent.AUDITION:
+            target = list(self.guide.target) or list(range(len(self._notes)))
+            self._on_roll_selection(target)
             if self._audition_original():
-                self._guide_listening = True
+                self.guide = self.guide.audition_started()
                 self._render_guidance()
-        elif self._guide_stage == "review":
+            return
+        if action.intent is GuideIntent.REVIEW:
             self.set_view(VIEW_NOTES)
-            self._on_roll_selection(self._guide_target or list(range(len(self._notes))))
+            self._on_roll_selection(list(self.guide.target) or list(range(len(self._notes))))
             self.details_toggle.setChecked(True)
             self.piano_keys.setFocus()
-            self._guide_stage = (
-                "next" if self._guide_index + 1 < len(self._guide_targets) else "export"
-            )
-            self._guide_adjusting = True
             self._render_guidance()
-        elif self._guide_stage == "next":
-            self._guide_index += 1
-            self._guide_target = self._guide_targets[self._guide_index]
-            self._guide_adjusting = False
-            self._guide_stage = "listen" if self._guide_has_audio else "review"
-            self._on_roll_selection(self._guide_target)
+            return
+        if action.intent is GuideIntent.NEXT:
+            self._on_roll_selection(list(self.guide.target))
             self._render_guidance()
             self.btn_guide.setFocus()
-        else:
+            return
+        if action.intent is GuideIntent.EXPORT:
             self.btn_export.click()
 
     def _skip_guidance(self) -> None:
-        if self._guide_listening:
+        if self.guide.listening:
             self._stop_audition_cb()
-        self._guide_stage = "export"
-        self._guide_listening = False
+        self.guide = self.guide.skip()
         self._render_guidance()
         self.btn_guide.setFocus()
 
@@ -1018,12 +1116,23 @@ class ResultsPage(QWidget):
         tempo = f"{format_number(bpm, 0)} BPM" if bpm is not None else "—"
         self.label_summary.setText(
             tr("ui summary facts").format(
-                notes=notes,
+                count=note_count(notes),
                 duration=format_number(duration, 1),
                 tempo=tempo,
                 key=key_fact_text(key),
             )
         )
+
+    def _render_degraded(self) -> None:
+        """Name the steps the reading lost, in the active language.
+
+        The analysis publishes a degraded step instead of failing, so the
+        surface says which step is missing: only "rests" exists today, and
+        an unknown name stays silent rather than printing a raw identifier.
+        """
+        text = tr("ui degraded rests") if "rests" in self._degraded else ""
+        self.label_degraded.setText(text)
+        self.label_degraded.setVisible(bool(text))
 
     def _toggle_details(self, expanded: bool) -> None:
         """Show or hide the diagnostic table without hiding the summary."""
@@ -1074,6 +1183,10 @@ class ResultsPage(QWidget):
     # ------------------------------------------------------------------
     # strings
     # ------------------------------------------------------------------
+    def retheme(self) -> None:
+        """Re-ink the page's painted widgets from the active palette."""
+        retheme_tree(self)
+
     def refresh_theme(self) -> None:
         """Refresh locally assembled colors without changing reading facts."""
         self._refresh_theme_styles()
@@ -1082,33 +1195,38 @@ class ResultsPage(QWidget):
         """Rebuild the page-local styles from the current shared palette."""
         for button in self._view_buttons.buttons():
             button.setStyleSheet(_view_chip_style())
-        self.label_selection.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
-        self.lbl_pdf_note.setStyleSheet(
-            f"color: {widgets.TEXT_DIM}; font-size: 8pt; font-style: italic;"
+        for source in (self.btn_play, self.btn_voice, self.btn_both):
+            source.setStyleSheet(_source_style())
+        self.label_selection.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
         )
-        self.btn_guide.setStyleSheet(action_button_style(primary=True))
+        self.lbl_pdf_note.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
+        # the degraded line is an ALERT, so it takes the accent ink: readable
+        # on both themes, unlike the error plate's fixed pale-on-red pair
+        self.label_degraded.setStyleSheet(
+            f"color: {widgets.ACCENT}; font-size: {widgets.TYPE_BODY:g}pt; font-weight: 600;"
+        )
+        self._style_guide_action()
         self.btn_export.setStyleSheet(action_button_style(primary=True))
-        self.btn_play.setStyleSheet(action_button_style(primary=True))
         for link in (
             self.btn_guide_skip,
             self.tools_toggle,
             self.details_toggle,
             self.btn_open,
+            self.btn_audition_original,
         ):
             link.setStyleSheet(link_button_style())
-        self.piano.setBackground(widgets.BG_APP)
-        self.waveform.setBackground(widgets.BG_APP)
-        self.piano.set_notes(self.piano._last_notes, force=True)
-        self.piano._render_selection()
-        self.staff.update()
-        self.piano_keys.update()
-        self.waveform.update()
 
     def retranslate(self) -> None:
         """The page's user-facing strings (the window's retranslate calls it)."""
+        self.staff.setToolTip(tr("ui staff tooltip"))
+        self.piano.set_axis_labels(tr("ui axis note"), tr("ui axis time"))
         self.btn_back.setText(tr("ui back home"))
         self.summary_card.setTitle(tr("ui take summary"))
         self._render_summary()
+        self._render_degraded()
         self.details_toggle.setText(
             tr("ui hide details") if self.details_toggle.isChecked() else tr("ui show details")
         )
@@ -1279,8 +1397,9 @@ class ResultsPage(QWidget):
         if not chosen:
             self.label_selection.setVisible(False)
             return
+        key = "ui selection label one" if len(chosen) == 1 else "ui selection label"
         self.label_selection.setText(
-            tr("ui selection label").format(
+            tr(key).format(
                 n=len(chosen),
                 t0=format_number(min(n.start for n in chosen), 1),
                 t1=format_number(max(n.end for n in chosen), 1),
@@ -1528,7 +1647,10 @@ class ResultsPage(QWidget):
         self._update_edit_controls()
 
     def set_replacement_analyzing(self, analyzing: bool) -> None:
+        """The splice re-reads: the position line names the update while it runs."""
         self._replacement_analyzing = analyzing
+        if analyzing:
+            self.label_play_pos.setText(tr("ui replacement analyzing"))
         self._update_edit_controls()
 
     def set_replacement_pending(self, pending: bool) -> None:
@@ -1628,6 +1750,8 @@ class ResultsPage(QWidget):
             res.key,
         )
         self._render_summary()
+        self._degraded = tuple(getattr(res, "degraded", ()) or ())
+        self._render_degraded()
         self.set_progress(100)
         self.details_toggle.setChecked(False)
         self._toggle_details(False)
@@ -1640,35 +1764,22 @@ class ResultsPage(QWidget):
         )
         self.chk_live_comparison.setVisible(self._has_live_result)
         self.chk_live_comparison.setChecked(self._has_live_result)
-        was_replacing = self.btn_finish_replacement.isVisible()
         self.results.set_results(res)
         self.results.set_chord_progression(res)
         self._notes = list(res.notes)
-        self._guide_stage = "listen"
-        self._guide_listening = False
-        self._guide_adjusting = False
-        self._guide_has_audio = signal is not None and bool(len(signal))
-        if not self._guide_has_audio or not self._notes:
-            self._guide_stage = "export"
-        self._guide_targets = []
-        self._guide_index = 0
+        suspects = []
         if res.observation is not None:
             suspects = coherence_report(res.observation, res.notes)["suspects"]
-            for suspect in sorted(suspects, key=lambda item: item["start_s"]):
-                start = suspect["start_s"]
-                target = [
-                    i
-                    for i, note in enumerate(res.notes)
-                    if note.start < start + suspect["duration_s"] and note.end > start
-                ]
-                if target and target not in self._guide_targets:
-                    self._guide_targets.append(target)
-        self._guide_target = self._guide_targets[0] if self._guide_targets else []
+        self.guide = ResultsGuide.for_take(
+            self._notes,
+            suspects,
+            has_audio=signal is not None and bool(len(signal)),
+        )
         self.tools_toggle.setChecked(False)
         self.results._notes_table.clearSelection()
         self.piano.set_selection([])  # a new result starts with no highlight
         self._update_selection_label()
-        self.set_replacement_active(was_replacing)
+        self._update_edit_controls()
         if signal is not None and len(signal):
             self.waveform.set_signal(signal, SR)
         self.piano.set_notation_mode(self.chk_notation.isChecked())
@@ -1747,18 +1858,19 @@ class ResultsPage(QWidget):
     def sync_play_buttons(self, mode: str | None) -> None:
         """The three buttons reflect the sounding mode (None = stopped)."""
         self._play_mode = mode
-        if self._guide_listening and mode != "voice":
-            self._guide_listening = False
-            self._guide_stage = "review"
+        before = self.guide
+        self.guide = self.guide.playback_mode(mode)
+        if self.guide != before:
             self._render_guidance()
         self._render_play_buttons()
 
     def _render_play_buttons(self) -> None:
-        """ONE writer: the square marks the sounding mode, the words name it.
+        """ONE writer: the square and the checked plate mark the sounding mode.
 
         The prefix is state, the label is language: rendering both here
         means a retranslate during playback cannot put an arrow back on the
-        button that is currently playing.
+        button that is currently playing, and the checked source stays the
+        one the take is playing.
         """
         for button, mode, key in (
             (self.btn_play, "piano", "ui play piano"),
@@ -1767,6 +1879,7 @@ class ResultsPage(QWidget):
         ):
             prefix = "■" if self._play_mode == mode else "▶"
             button.setText(f"{prefix} {tr(key)}")
+            button.setChecked(self._play_mode == mode)
         self.btn_play.setToolTip(tr("ui play tooltip"))
         self.btn_voice.setToolTip(tr("ui play voice tooltip"))
         self.btn_both.setToolTip(tr("ui play both tooltip"))

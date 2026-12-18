@@ -239,8 +239,6 @@ def test_summary_speaks_the_selected_language(lang, tmp_path, monkeypatch, capsy
 @pytest.mark.parametrize("lang", LANGS)
 def test_input_validation_speaks_the_selected_language(lang, tmp_path, capsys):
     """The CLI's input errors come out as they are, in the language."""
-    wav = _wav(tmp_path)
-
     assert cli.main(["--lang", lang, "analyze", "nope.wav"]) == 1
     err = capsys.readouterr().err.strip()
     expect_or_dump(
@@ -257,14 +255,6 @@ def test_input_validation_speaks_the_selected_language(lang, tmp_path, capsys):
     expect_or_dump(
         err == _expected(lang, "err bad format", ext=".txt", fmts=fmts),
         f"[lang={lang}] bad-format message is not the i18n key",
-        err=err,
-    )
-
-    assert cli.main(["--lang", lang, "analyze", wav, "--min-conf", "1.5"]) == 1
-    err = capsys.readouterr().err.strip()
-    expect_or_dump(
-        err == _expected(lang, "err minconf", v=1.5),
-        f"[lang={lang}] min-conf message is not the i18n key",
         err=err,
     )
 

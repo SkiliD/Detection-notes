@@ -36,9 +36,10 @@ determinism defect, and the exit code becomes 1.
 ranges the take actually exercised, so a threshold is never recalibrated
 on a take that does not test it: curve pitch range (cleaned raw f0) vs the
 reading bounds (65 Hz..2100 Hz); normalized attack strength (0..1,
-deciles) vs MIN_STRENGTH; the absorbed tuning offset (cents); residual
-pitch deviations by deviation — the bands that decide the key snap
-(AMBIGUOUS_DEV_ST). And the LIVE path replayed in stream: real display
+deciles) vs MIN_STRENGTH; the measured tuning offset (cents) and its
+ambiguity; the coarse semitone deviations that decide the key snap
+(AMBIGUOUS_DEV_ST) and the fine reporting deciles in cents. And the LIVE
+path replayed in stream: real display
 latency (confirm_s), the note in progress, and where real time is spent.
 """
 
@@ -67,6 +68,7 @@ from v2m.core.notes import ATTACK_TOL_S, MIN_UNCONFIRMED_S
 from v2m.core.onsets import detect_attacks
 from v2m.core.pipeline import AnalysisResult, AnalyzeOptions, analyze_signal
 from v2m.core.report import export_result
+from v2m.core.rests import MIN_REST_S
 from v2m.core.truth import TruthError, TruthTake, load_truth
 
 DEFAULT_AUDIO = "demo.wav"
@@ -133,7 +135,7 @@ def rests_line(result) -> str:
 
     rests = getattr(result, "rests", None) or []
     if not rests:
-        return "  breaths: none (glued notes, or gaps < 70 ms)"
+        return f"  breaths: none (glued notes, or gaps < {MIN_REST_S * 1000:.0f} ms)"
     counts = Counter(r.figure or "off grid" for r in rests)
     brief = ", ".join(f"{tr_figure(f)} ×{c}" for f, c in counts.items())
     times = ", ".join(f"{r.start:.2f}s ({r.duration:.2f}s)" for r in rests[:8])
@@ -192,7 +194,8 @@ def diagnose_thresholds(result) -> dict:
     the most common misstep — the diagnosis makes it visible.
     `result.pitch.transition` carries the derivative mask.
     """
-    from v2m.core.notes import AMBIGUOUS_DEV_ST, _measure_tuning_offset
+    from v2m.core.intonation import reported_tuning_offset_st
+    from v2m.core.notes import AMBIGUOUS_DEV_ST
     from v2m.core.onsets import MIN_STRENGTH as ONSET_MIN_STRENGTH
     from v2m.core.pitch import FMAX, FMIN
 
@@ -205,11 +208,24 @@ def diagnose_thresholds(result) -> dict:
         trans_share = float(np.mean(transitions[voiced_ok])) if voiced_ok.any() else 0.0
     else:
         trans_share = 0.0
-    deviations = [float(getattr(n, "deviation", 0.0)) for n in result.notes]
-    strengths = [float(getattr(n, "strength", 0.0)) for n in result.notes]
-    tuning = _measure_tuning_offset(
-        [float(n.midi) + float(getattr(n, "deviation", 0.0)) for n in result.notes]
+    # The key snap's band is defined in SEMITONES and reads the coarse pYIN
+    # deviation BEFORE the snap: `raw_notes` is the segmentation the snap
+    # decided on. The fine report reading is in CENTS, on the final labels,
+    # and only where a real fine reading exists — a fallback is not fine data.
+    source_notes = (
+        result.raw_notes if getattr(result, "raw_notes", None) is not None else result.notes
     )
+    key_deviations = [float(getattr(n, "deviation", 0.0)) for n in source_notes]
+    fine_deviation_values = [
+        float(n.fine_deviation)
+        for n in result.notes
+        if getattr(n, "fine_deviation", None) is not None and np.isfinite(float(n.fine_deviation))
+    ]
+    fine_deviations = [100.0 * value for value in fine_deviation_values]
+    strengths = [float(getattr(n, "strength", 0.0)) for n in result.notes]
+    # read the offset the interpretation measured and (when unambiguous)
+    # applied; re-measuring the corrected notes would only ever read 0.0
+    tuning = reported_tuning_offset_st(result)
     return {
         "pitch_range_hz": (
             [round(float(voiced_hz.min()), 1), round(float(voiced_hz.max()), 1)]
@@ -219,12 +235,16 @@ def diagnose_thresholds(result) -> dict:
         "reading_bounds_hz": [FMIN, FMAX],
         "transition_share": round(trans_share, 3),
         "tuning_offset_cents": round(100.0 * tuning, 1),
+        "tuning_offset_ambiguous": bool(getattr(result, "tuning_offset_ambiguous", False)),
         "strengths_deciles": _deciles(strengths),
         "strength_floor": ONSET_MIN_STRENGTH,
         "weak_attacks_under_floor": sum(1 for s in strengths if s < ONSET_MIN_STRENGTH),
-        "deviations_deciles": _deciles(deviations),
+        "deviations_deciles": _deciles(key_deviations),
+        "fine_deviations_cents_deciles": _deciles(fine_deviations),
+        "fine_readings": len(fine_deviation_values),
+        "fine_fallback_notes": len(result.notes) - len(fine_deviation_values),
         "ambiguous_dev_threshold": AMBIGUOUS_DEV_ST,
-        "notes_in_ambiguous_band": sum(1 for d in deviations if abs(d) >= AMBIGUOUS_DEV_ST),
+        "notes_in_ambiguous_band": sum(1 for d in key_deviations if abs(d) >= AMBIGUOUS_DEV_ST),
         # published doubt, never a filter: how many notes rested on frames
         # whose voicing probability sat under the reading's own line
         "voice_doubt_notes": sum(1 for n in result.notes if getattr(n, "voice_doubt", False)),
@@ -382,12 +402,18 @@ def main(argv: list[str] | None = None) -> int:
             else "  hauteur courbe   : aucune trame voisée"
         )
         print(f"  trames transition: {d['transition_share'] * 100:.1f} % (dérivée f0)")
-        print(f"  accordage absorbé: {d['tuning_offset_cents']:+.1f} cents (offset global)")
+        amb = " (ambigu, non absorbé)" if d["tuning_offset_ambiguous"] else ""
+        print(f"  accordage mesuré : {d['tuning_offset_cents']:+.1f} cents{amb} (offset global)")
         st = d["strengths_deciles"]
         print(f"  forces d'attaque : déciles {st} (plancher {d['strength_floor']})")
         print(f"  attaques faibles : {d['weak_attacks_under_floor']} sous le plancher")
         dv = d["deviations_deciles"]
         print(f"  déviations pitch : déciles {dv} (seuil ambigu ±{d['ambiguous_dev_threshold']})")
+        print(
+            f"  déviations fines : déciles {d['fine_deviations_cents_deciles']} cents "
+            f"(YIN fin: {d['fine_readings']} lues, "
+            f"{d['fine_fallback_notes']} repli pYIN)"
+        )
         print(f"  notes ambiguës   : {d['notes_in_ambiguous_band']} dans la bande de collage")
         lv = d["live"]
         print(

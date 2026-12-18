@@ -33,7 +33,7 @@ audio stack.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, ClassVar
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
@@ -49,7 +49,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..core.accuracy import AccuracyHistory
-from ..core.i18n import format_number, note_display_pair, tr
+from ..core.i18n import format_number, note_count, note_display_pair, tr
 from ..core.intonation import LiveIntonation
 from ..core.liveseg import LiveNote
 from ..core.music import on_piano
@@ -59,6 +59,7 @@ from .display_stabilizer import DisplayStabilizer
 from .keyboard import PianoView
 from .live_take_facts import LowLevelWatch, SilenceWatch, live_frame
 from .meters import AccuracyPlot, LevelMeter, LiveIndicator
+from .retheme import retheme_tree
 from .roll import PianoRoll
 from .staff import StaffView
 from .widgets import (
@@ -89,6 +90,49 @@ if TYPE_CHECKING:
 class LivePage(QWidget):
     """The live page: its widgets (built here) and its behavior (the tick)."""
 
+    SURFACE: ClassVar[frozenset[str]] = frozenset(
+        {
+            "announce",
+            "begin_take_render",
+            "bind_accuracy_seek",
+            "bpm",
+            "clear_preview",
+            "end_take_render",
+            "enter_review",
+            "exit_review",
+            "on_block",
+            "on_failed",
+            "on_live_note_closed",
+            "on_note",
+            "on_pitch",
+            "play_beat_click",
+            "record_audio_checked",
+            "refresh_accuracy",
+            "refresh_expected",
+            "refresh_theme",
+            "reset_accuracy",
+            "retranslate",
+            "review_active",
+            "set_bpm_enabled",
+            "set_bpm_silently",
+            "set_comparison_notes",
+            "set_comparison_visible",
+            "set_cursor",
+            "set_driver_effects",
+            "set_input_device_status",
+            "set_input_state",
+            "set_replacement_mode",
+            "show_beat",
+            "show_note_audition",
+            "start_clicker",
+            "start_timer",
+            "stop_clicker",
+            "stop_note_audition",
+            "stop_timer",
+            "timer_active",
+        }
+    )
+
     def __init__(
         self,
         window: "QMainWindow",
@@ -104,6 +148,7 @@ class LivePage(QWidget):
         on_review_back: Callable[[], None],
         audition_note: Callable[[int], None],
         stop_audition: Callable[[], None],
+        go_home: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._win = window
@@ -121,6 +166,7 @@ class LivePage(QWidget):
         self._on_review_back = on_review_back
         self._audition_note = audition_note
         self._stop_audition = stop_audition
+        self._go_home = go_home if go_home is not None else (lambda: None)
         self._replacement_mode = False
         self._reviewing = False
         self._details_expanded = False
@@ -144,6 +190,7 @@ class LivePage(QWidget):
         self.intonation = LiveIntonation()
         self._input_state_key = "ui mic waiting"
         self._input_state_values: dict[str, object] = {}
+        self._note_confirm: str | None = None
         # the big NAME channel is vibration-tolerant (a ±0.5-st beginner
         # vibrato must not flicker the name across the seam): the needle
         # stays instantaneous, the name takes the stabilizer's decision
@@ -188,6 +235,13 @@ class LivePage(QWidget):
     def _build_top_bar(self, root: QVBoxLayout) -> None:
         """The stop/review actions, the status line and the capture facts."""
         top = QHBoxLayout()
+        # the quiet way out and the take's primary action are two controls:
+        # leaving for home is not finishing the take
+        self.btn_home = QPushButton("")
+        self.btn_home.setStyleSheet(widgets.link_button_style())
+        self.btn_home.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_home.clicked.connect(self._leave_for_home)
+        top.addWidget(self.btn_home)
         self.btn_stop_live = QPushButton("")
         self.btn_stop_live.setStyleSheet(action_button_style(primary=True))
         self.btn_stop_live.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -202,16 +256,22 @@ class LivePage(QWidget):
         self.label_status = QLabel("")
         top.addWidget(self.label_status, stretch=1)
         self.label_input_device = QLabel("")
-        self.label_input_device.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_input_device.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.label_input_device.setWordWrap(True)
         # the driver's effects chain, when THIS capture did not get a raw
         # stream: the take may have been filtered before the app heard it
         self.label_driver_effects = QLabel("")
-        self.label_driver_effects.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_driver_effects.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.label_driver_effects.setWordWrap(True)
         self.label_driver_effects.setVisible(False)
         self.label_expected = QLabel("")
-        self.label_expected.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_expected.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         self.label_expected.setWordWrap(True)
         # the frozen roll's audition: which CAPTURED note is sounding, and
         # the stop action (hidden until Space picks a note — Qt skips it)
@@ -228,12 +288,12 @@ class LivePage(QWidget):
         root.addWidget(self.label_expected)
 
     def _build_hint(self) -> None:
-        """The disclosure's hint card (read by retranslate on every switch)."""
+        """The disclosure's hint line (read by retranslate on every switch)."""
         self.label_hint = QLabel("")
         # the tokens are read THROUGH the module: a `from .widgets import`
         # copy keeps the palette it was imported with, so a saved light theme
         # opened with this card still painted in the dark sheet (#0D1218)
-        self.label_hint.setStyleSheet(widgets.HINT_CARD_STYLE)
+        self.label_hint.setStyleSheet(widgets.HINT_STYLE)
         self.label_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.label_hint.setWordWrap(True)  # one sentence per line, never a width floor
 
@@ -258,7 +318,7 @@ class LivePage(QWidget):
         self.label_bpm = QLabel("")
         metro.addWidget(self.label_bpm)
         self.label_beat = QLabel("")
-        self.label_beat.setStyleSheet(f"color: {widgets.ACCENT}; font-weight: bold;")
+        self.label_beat.setStyleSheet(f"color: {widgets.TEXT}; font-weight: bold;")
         metro.addWidget(self.label_beat, stretch=1)
         metro.addStretch(1)
         controls.addLayout(metro)
@@ -307,7 +367,7 @@ class LivePage(QWidget):
         # the page's smaller counter plate (the widget's own is 30 pt):
         # `refresh_theme` reapplies it, or a switch would grow the count
         self.live_indicator.label_note_count.setStyleSheet(
-            f"font-size: 16pt; color: {widgets.ACCENT};"
+            f"font-size: {widgets.TYPE_SECTION:g}pt; color: {widgets.TEXT};"
         )
         self.live_indicator.label_input_state.setWordWrap(True)
         self.live_indicator.label_rms.setVisible(False)
@@ -321,12 +381,16 @@ class LivePage(QWidget):
         self.box_feedback = QGroupBox("")
         feedback = QVBoxLayout(self.box_feedback)
         self.label_accuracy = QLabel("")
-        self.label_accuracy.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_accuracy.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         feedback.addWidget(self.label_accuracy)
         self.accuracy_plot = AccuracyPlot()
         feedback.addWidget(self.accuracy_plot)
         self.label_intonation = QLabel("")
-        self.label_intonation.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
+        self.label_intonation.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
         feedback.addWidget(self.label_intonation)
         self.staff_live = StaffView(live=True)
         self.piano_live_keys = PianoView()
@@ -339,7 +403,7 @@ class LivePage(QWidget):
         details.setContentsMargins(0, 0, 0, 0)
         # the disclosure packs its sections: every pixel it adds below the
         # roll is a pixel of the take the singer can no longer see
-        details.setSpacing(4)
+        details.setSpacing(widgets.SPACE_TIGHT)
         details.addWidget(self.label_hint)
         details.addWidget(self.box_controls)
         details.addWidget(self.box_feedback)
@@ -356,6 +420,7 @@ class LivePage(QWidget):
         stop: it only draws what is sounding and has no action of its own.
         """
         focus_order = (
+            self.btn_home,
             self.btn_stop_live,
             self.btn_review_back,
             self.piano_live,
@@ -371,33 +436,43 @@ class LivePage(QWidget):
         for first, second in zip(focus_order, focus_order[1:], strict=False):
             QWidget.setTabOrder(first, second)
 
+    def retheme(self) -> None:
+        """Re-ink the page's painted widgets from the active palette."""
+        retheme_tree(self)
+
     def refresh_theme(self) -> None:
         """Refresh page-local text and meter colors from the active palette."""
-        self.label_input_device.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
-        self.label_driver_effects.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
-        self.label_expected.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
-        self.label_accuracy.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
-        self.label_intonation.setStyleSheet(f"color: {widgets.TEXT_DIM}; font-size: 9pt;")
-        self.label_beat.setStyleSheet(f"color: {widgets.ACCENT}; font-weight: bold;")
-        self.label_hint.setStyleSheet(widgets.HINT_CARD_STYLE)
-        self.live_indicator.set_theme()
+        self.label_input_device.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
+        self.label_driver_effects.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
+        self.label_expected.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
+        self.label_accuracy.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
+        self.label_intonation.setStyleSheet(
+            f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
+        )
+        self.label_beat.setStyleSheet(f"color: {widgets.TEXT}; font-weight: bold;")
+        self.label_hint.setStyleSheet(widgets.HINT_STYLE)
         # the widget restores its own 30 pt counter; the page's plate is local
         self.live_indicator.label_note_count.setStyleSheet(
-            f"font-size: 16pt; color: {widgets.ACCENT};"
+            f"font-size: {widgets.TYPE_SECTION:g}pt; color: {widgets.TEXT};"
         )
-        self.piano_live.setBackground(widgets.BG_APP)
-        self.piano_live.set_notes(self.piano_live._last_notes, force=True)
-        self.piano_live.set_live_preview(getattr(self.piano_live, "_live_preview", None))
-        self.piano_live._render_selection()
-        self.piano_live_keys.update()
-        self.staff_live.update()
-        self.accuracy_plot.update()
         self.level_meter.refresh_theme()
 
     def retranslate(self) -> None:
         """The page's user-facing strings (the window's retranslate calls it)."""
+        self.staff_live.setToolTip(tr("ui staff tooltip"))
+        self.piano_live.set_axis_labels(tr("ui axis note"), tr("ui axis time"))
+        self.btn_home.setText(tr("ui back home"))
+        self.btn_home.setToolTip(tr("ui live home tooltip"))
         self.btn_stop_live.setText(
-            tr("ui finish replacement") if self._replacement_mode else tr("ui stop live")
+            tr("ui finish replacement") if self._replacement_mode else tr("ui finish take")
         )
         self.set_input_device_status(
             self._input_device_name or tr("ui input device default name"),
@@ -428,6 +503,8 @@ class LivePage(QWidget):
         self.btn_review_back.setToolTip(tr("ui back to results tooltip"))
         self.btn_live_audition_stop.setText(tr("ui piano stop audition"))
         self.btn_live_audition_stop.setToolTip(tr("ui piano stop audition tooltip"))
+        self.live_indicator.retranslate()
+        self._render_note_state()
         self._render_note_audition()  # the readout follows the language
         self.refresh_intonation()  # the feedback line follows the language
         if self._reviewing:
@@ -505,7 +582,12 @@ class LivePage(QWidget):
 
     def set_replacement_mode(self, active: bool) -> None:
         self._replacement_mode = active
+        self.btn_home.setVisible(not active)
         self.retranslate()
+
+    def _leave_for_home(self) -> None:
+        """The quiet home link: the window stops a capture and shows home."""
+        self._go_home()
 
     def set_comparison_notes(self, notes, moved=None) -> None:
         """Remember the final reading beside the frozen captured roll."""
@@ -590,6 +672,30 @@ class LivePage(QWidget):
         """The metronome's beat counter line ("" = hidden)."""
         self.label_beat.setText(text)
 
+    def start_clicker(self) -> None:
+        """Start the metronome's beat click."""
+        self.clicks.start()
+
+    def stop_clicker(self) -> None:
+        """Stop the metronome's beat click."""
+        self.clicks.stop()
+
+    def play_beat_click(self, accent: bool) -> None:
+        """Play one metronome beat click (accented on the first beat)."""
+        self.clicks.play(accent)
+
+    def bind_accuracy_seek(self, callback: Callable[[float], None]) -> None:
+        """Bind the accuracy plot's point click to `callback`, replacing any prior slot."""
+        try:
+            self.accuracy_plot.pointClicked.disconnect()
+        except TypeError:
+            pass
+        self.accuracy_plot.pointClicked.connect(callback)
+
+    def reset_accuracy(self) -> None:
+        """Clear the take's accuracy history (a new take starts empty)."""
+        self.accuracy.reset()
+
     def set_bpm_enabled(self, on: bool) -> None:
         """The metronome's BPM control follows the click's state."""
         self.spin_bpm.setEnabled(on)
@@ -620,6 +726,8 @@ class LivePage(QWidget):
         self._comparison_visible = True
         self.piano_live.clear_comparison()
         self.set_input_state("ui mic waiting")
+        self._note_confirm = None
+        self._render_note_state()
         self.accuracy.reset()
         self.intonation.reset()
         self.refresh_intonation()
@@ -641,16 +749,17 @@ class LivePage(QWidget):
         piano_live.set_live_pitch_range(frame.midis)
         piano_live.set_live_cursor(frame.t)
         self.staff_live.set_live(frame.notes, frame.preview, grid=live.grid)
-        self._refresh_expected(frame.t)
+        self.refresh_expected(frame.t)
         # the big counter answers "is it following me?" at a glance
         self.live_indicator.set_note_count(frame.count)
         self.label_status.setText(
             tr("ui live progress").format(
-                t=clock(frame.t), notes=frame.count, meter=live.grid.meter.label
+                t=clock(frame.t), count=note_count(frame.count), meter=live.grid.meter.label
             )
         )
 
-    def _refresh_expected(self, t: float) -> None:
+    def refresh_expected(self, t: float) -> None:
+        """Name the note the take expects at `t`, or the no-expected line."""
         expected = self._expected_note(t)
         if expected is None:
             self.label_expected.setText(tr("ui expected none"))
@@ -671,10 +780,13 @@ class LivePage(QWidget):
         if state.low_watch.heard_once:
             if rms > self._gate_rms():
                 self.set_input_state("ui mic received")
-            elif state.silence_watch.since is not None:
-                silent_for = t - state.silence_watch.since
-                if silent_for >= SilenceWatch.THRESHOLD_S:
+            else:
+                silent_since = state.silence_watch.since
+                silent_for = t - silent_since if silent_since is not None else 0.0
+                if silent_since is not None and silent_for >= SilenceWatch.THRESHOLD_S:
                     self.set_input_state("ui mic silence", s=int(silent_for))
+                else:
+                    self.set_input_state("ui mic waiting")
             self.watch_silence(t, rms)  # the take has started: phrase gaps
         else:
             if rms > self._gate_rms():
@@ -683,7 +795,7 @@ class LivePage(QWidget):
                 low_since = state.low_watch.since
                 silent_for = t - low_since if low_since is not None else 0.0
                 if silent_for >= LowLevelWatch.THRESHOLD_S:
-                    self.set_input_state("ui mic low level", s=int(silent_for))
+                    self.set_input_state("ui mic low level")
                 else:
                     self.set_input_state("ui mic waiting")
             self.watch_low_level(t, rms)  # pre-take: name a weak mic early
@@ -729,6 +841,8 @@ class LivePage(QWidget):
         seg = thr.segmenter if thr is not None else None
         inst = seg.recent_midi() if seg is not None else None
         cents_inst = cents_deviation(inst) if inst is not None else None
+        confirmed_fn = getattr(seg, "confirmed", None)
+        confirmed_note = confirmed_fn() if callable(confirmed_fn) else None
         # the NAME comes from the stabilized reading (a ±0.5-st vibrato
         # must not flicker the name across the seam every ~90 ms); the
         # hz line and the tuning needle stay INSTANTANEOUS — correcting
@@ -739,6 +853,13 @@ class LivePage(QWidget):
         if shown is not None:
             shown_float = float(shown) if cur is None else self._blend(shown, cur[0])
         self.live_indicator.update_note(shown_float, hz, cents_inst)
+        if not cur:
+            self._note_confirm = None
+        elif confirmed_note is None:
+            self._note_confirm = "pending"
+        else:
+            self._note_confirm = "confirmed"
+        self._render_note_state()
         midi = midi if midi is not None and on_piano(midi) else None
         cents = cents_deviation(cur[0]) if cur else None
         onset = None
@@ -775,6 +896,15 @@ class LivePage(QWidget):
         """
         excursion = max(-0.5, min(0.5, midi_float - shown))
         return shown + excursion
+
+    def _render_note_state(self) -> None:
+        """Name whether the displayed note is provisional or confirmed."""
+        if self._note_confirm == "pending":
+            self.live_indicator.set_note_state("· " + tr("ui live note pending"))
+        elif self._note_confirm == "confirmed":
+            self.live_indicator.set_note_state("· " + tr("ui live note confirmed"))
+        else:
+            self.live_indicator.set_note_state("")
 
     def refresh_accuracy(self) -> None:
         """Per-note mean deviation so far: the text line and the plot.
@@ -823,6 +953,8 @@ class LivePage(QWidget):
 
     def on_failed(self, msg: str) -> None:
         self._timer.stop()
+        self._note_confirm = None
+        self._render_note_state()
         self.set_input_state("ui mic waiting")
         self.label_status.setText(tr("ui mic preparing"))
         self._error_message(msg)  # the window's persistent error surface

@@ -14,26 +14,27 @@ import json
 from pathlib import Path
 from typing import cast
 
-from .coherence import CSV_HEADER
 from .compare import breakdown as live_final_breakdown
-from .continuity import coherence_report
+from .continuity import CSV_HEADER, CoherenceAudit, Suspect, audit_take
 from .figures import figures_summary
 from .grid import BeatGrid, Meter
 from .i18n import tr
+from .intonation import deviation_cents as note_deviation_cents
+from .intonation import reported_tuning_offset_st
 from .intonation import summarize as summarize_intonation
 from .midi_export import build_midi
 from .music import midi_to_name, midi_to_name_fr
 from .musicxml import save_musicxml
 from .pdf_export import export_pdf
-from .takes import report_path
+from .takes import ARTIFACTS, report_path, stem_path
 
 # What ONE export writes, in announcement order: the three data files, the
 # notes CSV and the swallowed-phrase audit. The live .wav (a user choice) and
 # the .pdf (an external tool) are absent on purpose — the callers append them
-# once they know. ONE owner: the writers below, the CLI announcements, the
-# GUI status line and the coherence tools all read this tuple, so a new
-# artifact reaches every announcement instead of being written and forgotten.
-ARTIFACT_EXTENSIONS = (".mid", ".musicxml", ".json", ".csv", ".coherence.csv")
+# once they know. `core.takes` owns the artifact set; this name is the one
+# existing readers already import, so a new artifact reaches the writer, the
+# CLI announcements, the GUI status line and the coherence tools at once.
+ARTIFACT_EXTENSIONS = ARTIFACTS
 
 
 class IncompleteAnalysis(ValueError):
@@ -80,8 +81,10 @@ def _report_payload(
     transpose,
     with_pitch_curve,
     live_notes,
-):
-    """The JSON report's payload: ONE schema, built without touching the disk."""
+) -> tuple[dict, tuple[Suspect, ...]]:
+    """The JSON report's payload plus its typed suspects for the CSV writer."""
+    observation = getattr(res, "observation", None)
+    audit = audit_take(observation, res.notes) if observation is not None else CoherenceAudit(0, ())
     rep = {
         "source": res.source,
         "duration_s": round(res.duration_s, 3),
@@ -96,7 +99,14 @@ def _report_payload(
             ],
         },
         "n_notes": len(res.notes),
-        "tuning_offset_cents": round(100.0 * getattr(res, "tuning_offset_st", 0.0), 1),
+        "tuning_offset_cents": round(100.0 * reported_tuning_offset_st(res), 1),
+        # only a take whose offset was withheld needs the flag: an absent key
+        # keeps every unambiguous export byte-identical
+        **(
+            {"tuning_offset_ambiguous": True}
+            if getattr(res, "tuning_offset_ambiguous", False)
+            else {}
+        ),
         # the singer's intonation: per-note deviation (signed cents, on each
         # note below) and the systematic tendencies read from them. A habit is
         # only announced when the evidence supports it (see intonation.py).
@@ -105,11 +115,7 @@ def _report_payload(
         # long note, what the curve actually held INSIDE it — a secondary
         # plateau away from the label is a re-sung phrase glued into one
         # continuity, made visible here instead of silently written
-        "coherence": (
-            coherence_report(getattr(res, "observation", None), res.notes)
-            if getattr(res, "observation", None) is not None
-            else {"checked": 0, "suspects": []}
-        ),
+        "coherence": audit.report_form(),
         **(
             {"manual_pitch_corrections": True}
             if getattr(res, "manual_pitch_corrections", False)
@@ -125,6 +131,14 @@ def _report_payload(
             }
             for r in (getattr(res, "rests", None) or [])
         ],
+        # a reading that lost a derived fact instead of failing (a failed
+        # rest detection): published only when degraded, so a clean export
+        # keeps every byte it had
+        **(
+            {"degraded": list(getattr(res, "degraded", ()) or ())}
+            if getattr(res, "degraded", ())
+            else {}
+        ),
         "figures_summary": figures_summary(res.notes),
         # the live/final gap, DECOMPOSED (core.compare): what the singer
         # watched in real time vs what the final pass wrote — the ±1
@@ -193,8 +207,12 @@ def _report_payload(
                 "voice_doubt": bool(getattr(n, "voice_doubt", False)),
                 "strength": round(getattr(n, "strength", 0.0), 2),
                 # signed residual mistune in cents, after the global tuning
-                # offset was absorbed: how far THIS note sat from its semitone
-                "deviation_cents": round(100.0 * getattr(n, "deviation", 0.0), 1),
+                # offset was applied when unambiguous (a near-cut offset is
+                # withheld, so this keeps the full mistune): how far THIS
+                # note sat from its semitone. The fine YIN measurement wins
+                # when it covered the plateau; the pYIN-grid deviation is
+                # the fallback, never a second note.
+                "deviation_cents": round(float(note_deviation_cents(n) or 0.0), 1),
                 # semitones the key-aware snap moved this label (0 = none):
                 # the audit trail that separates a relabelled note from a miss
                 "snap_st": round(float(getattr(n, "snap_st", 0.0)), 2),
@@ -212,7 +230,7 @@ def _report_payload(
             for v in res.pitch.hz[::2]
         ]
         rep["pitch_times_s"] = [round(float(t), 4) for t in res.pitch.times[::2]]
-    return rep
+    return rep, audit.suspects
 
 
 def report_dict(
@@ -243,7 +261,7 @@ def report_dict(
         transpose=transpose,
         with_pitch_curve=with_pitch_curve,
         live_notes=live_notes,
-    )
+    )[0]
 
 
 def export_result(
@@ -282,17 +300,17 @@ def export_result(
         quantize_s=quantize_s,
         transpose=transpose,
     )
-    mid.save(str(stem) + ".mid")
+    mid.save(str(stem_path(stem, ".mid")))
     save_musicxml(
         res.notes,
         grid,
         res.key,
-        str(stem) + ".musicxml",
+        str(stem_path(stem, ".musicxml")),
         chord_progression=getattr(res, "chord_progression", None),
         rests=getattr(res, "rests", None),
     )
 
-    rep = _report_payload(
+    rep, suspects = _report_payload(
         res,
         grid,
         meter,
@@ -307,7 +325,7 @@ def export_result(
     # reference could then only ever match the OS it was frozen on.
     with open(report_path(stem), "w", newline="\n", encoding="utf-8") as f:
         json.dump(rep, f, indent=2, ensure_ascii=False)
-    with open(str(stem) + ".csv", "w", newline="", encoding="utf-8") as f:
+    with open(stem_path(stem, ".csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(
             [
@@ -344,23 +362,11 @@ def export_result(
     # the swallowed-phrase audit as its own CSV (a spreadsheet reads it
     # directly, session over session): one line per suspect note, empty file
     # with the header when the take is clean
-    coherence = rep["coherence"]
-    with open(str(stem) + ".coherence.csv", "w", newline="", encoding="utf-8") as f:
+    with open(stem_path(stem, ".coherence.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(CSV_HEADER)
-        for s in coherence["suspects"]:
-            w.writerow(
-                [
-                    s["start_s"],
-                    s["duration_s"],
-                    s["midi"],
-                    s["inner_range_st"],
-                    s["secondary_plateau_s"],
-                    s.get("secondary_plateau_start_s", ""),
-                    s["secondary_plateau_midi"],
-                    s.get("secondary_plateau_offset_st", ""),
-                ]
-            )
+        for suspect in suspects:
+            w.writerow(suspect.csv_row())
     return rep
 
 
@@ -374,4 +380,6 @@ def engrave_pdf(stem: str | Path) -> str:
     environment a second time.
     """
     stem = Path(stem)
-    return export_pdf(str(stem) + ".musicxml", str(stem) + ".pdf")
+    return export_pdf(
+        str(stem_path(stem, ".musicxml")), str(stem_path(stem, ".pdf"))
+    )

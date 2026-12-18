@@ -19,8 +19,9 @@ ready meter:
 - `snap_to_key` moves the label of the note that just CLOSED, and only that
   one — published labels and measured deviations stay stable when the
   take's detected key changes. This is the live twin of pipeline's
-  `snap_to_key`: the offline pass absorbs the global tuning offset BEFORE
-  rounding, the live segmenter rounds its running median raw, and the same
+  `snap_to_key`: the offline pass absorbs its global tuning offset BEFORE
+  rounding when the estimator trusts it (a near-cut offset is withheld),
+  while the live segmenter rounds its running median raw, and the same
   plateau read by two roundings is the dominant family of live/final diffs
   (the ±1 labels measured on the real takes). Snapping toward the key's
   degree as soon as the evidence can read one closes that gap where the

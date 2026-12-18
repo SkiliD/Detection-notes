@@ -80,7 +80,10 @@ def short_label(figure: str | None) -> str:
     if figure.startswith("triolet de "):
         base = figure.removeprefix("triolet de ")
         return f"3{_SHORT.get(base, '?')}"
-    dots = 2 if "double-pointée" in figure else 1 if "pointée" in figure else 0
-    base = figure.removesuffix(" pointée").removesuffix(" double-pointée")
-    label = _SHORT.get(base, "?")
-    return label + "." * dots
+    # longest suffix first: " double-pointée" before " pointée", so the
+    # base never keeps a dangling "double" (a space-spelled variant is
+    # covered too — removesuffix alone would stop at the first match)
+    for suffix, dots in ((" double-pointée", 2), (" double pointée", 2), (" pointée", 1)):
+        if figure.endswith(suffix):
+            return _SHORT.get(figure[: -len(suffix)], "?") + "." * dots
+    return _SHORT.get(figure, "?")

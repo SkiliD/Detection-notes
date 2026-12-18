@@ -92,6 +92,7 @@ def _contrast(foreground: str, background: str) -> float:
 # is the QGraphicsView frame, and they are not sized like a control.
 CONTROL_TYPES = (
     "QPushButton",
+    "TakeRow",
     "QCheckBox",
     "QComboBox",
     "QSpinBox",
@@ -180,6 +181,97 @@ def test_a_dead_child_fails_the_measure_instead_of_shrinking_it(qapp):
         _children(_StalePage([alive, gone]))
 
 
+def test_the_home_views_keep_the_twenty_four_pixel_floor(qapp, tmp_path, monkeypatch):
+    """Start, Column and Spread keep every visible control at or above 24 px."""
+    import json
+
+    from v2m.core import coherence as coh
+    from v2m.core import takes as takes_mod
+    from v2m.gui.home_page import HomePage
+    from v2m.gui.home_views import ColumnView, SpreadView, StartView
+
+    root = tmp_path / "home_floor_takes"
+    root.mkdir()
+    monkeypatch.setattr(takes_mod, "LIVE_TAKES_DIR", root)
+    monkeypatch.setattr(coh, "LIVE_TAKES_DIR", root)
+    page = HomePage(
+        open_file=lambda: None,
+        start_live=lambda: None,
+        open_finder=lambda: None,
+        toggle_language=lambda: None,
+        snapshot_factory=lambda: None,
+        show_status=lambda *_: None,
+        open_take=lambda _path: None,
+    )
+
+    def settle() -> None:
+        for _ in range(4):
+            qapp.processEvents()
+            page._relayout()
+            content = page.scroll_area.widget()
+            content.layout().activate()
+            page.scroll_area.updateGeometry()
+        qapp.processEvents()
+
+    def measure(view_type) -> list[tuple[str, int, int]]:
+        settle()
+        assert isinstance(page.active_view, view_type)
+        controls = _visible_controls(page)
+        assert controls
+        return controls
+
+    try:
+        page.resize(1280, 780)
+        page.show()
+        qapp.processEvents()
+        start_controls = measure(StartView)
+        assert len(start_controls) == 4
+
+        stems = (
+            "live_20261027_184400",
+            "live_20261027_183000",
+            "live_20261027_181300",
+            "live_20261013_132700",
+            "live_20261012_124400",
+            "live_20261010_190700",
+        )
+        for index, stem in enumerate(stems):
+            folder = root / stem
+            folder.mkdir()
+            report = {
+                "n_notes": 12 + index,
+                "duration_s": 10.0 + index,
+                "notes": [{"start_s": 0.2, "end_s": 0.8, "midi": 60}],
+            }
+            (folder / f"{stem}.json").write_text(json.dumps(report), encoding="utf-8")
+            (folder / f"{stem}.wav").write_bytes(b"RIFF")
+
+        page.resize(900, 780)
+        page._refresh_archive()
+        column_controls = measure(ColumnView)
+        assert len(column_controls) == 10
+
+        page.resize(1280, 780)
+        spread_controls = measure(SpreadView)
+        assert len(spread_controls) == 10
+
+        short: list[str] = []
+        for name, controls in (
+            ("Start", start_controls),
+            ("Column", column_controls),
+            ("Spread", spread_controls),
+        ):
+            for kind, width, height in controls:
+                if width < FLOOR or height < FLOOR:
+                    short.append(f"{name} {kind} {width}x{height}")
+        assert short == [], (
+            f"home controls under the {FLOOR} px floor:\n  " + "\n  ".join(short)
+        )
+    finally:
+        page.settings_dialog.close()
+        page.close()
+
+
 def test_every_visible_control_clears_the_twenty_four_pixel_floor(window, qapp):
     measured: list[tuple[str, str, int, int]] = []
     for page_name in ("page_home", "page_live", "page_finder", "page_results"):
@@ -226,11 +318,11 @@ def test_every_focusable_family_draws_the_same_ring():
         ring = [body for selectors, body in rules if f"{family}:focus" in selectors]
         assert ring, f"{family} can take focus but no rule draws its ring"
         # The ring is 2 px (the page's floor), not a 1 px hairline, and it is
-        # the SAME copper: a family that picks its own colour drifts at the
-        # first theme switch.
+        # the SAME ink: a family that picks its own colour drifts at the first
+        # theme switch. Copper belongs to the primary action, not to focus.
         for body in ring:
             assert "2px dashed" in body, f"{family}:focus is not a 2 px dashed ring"
-            assert widgets.ACCENT in body, f"{family}:focus lost the copper ring"
+            assert widgets.TEXT in body, f"{family}:focus lost the ink ring"
 
 
 def test_the_focus_ring_clears_three_to_one_in_both_palettes(window):
@@ -243,7 +335,7 @@ def test_the_focus_ring_clears_three_to_one_in_both_palettes(window):
             widgets.set_theme(theme)
             colors = widgets.theme_colors(theme)
             for surface in ("bg_app", "bg_card", "bg_sunken"):
-                ratio = _contrast(colors["accent"], colors[surface])
+                ratio = _contrast(colors["text"], colors[surface])
                 assert ratio >= 3.0, f"{theme}: the focus ring reads {ratio:.2f}:1 on {surface}"
     finally:
         widgets.set_theme(original)
@@ -533,7 +625,7 @@ def test_a_widget_level_sheet_still_draws_the_ring(window):
         base_rules = re.findall(r"QComboBox\s*\{([^}]*)\}", sheet)
         assert len(base_rules) == 1, sheet
         assert "2px dashed" in focus_rules[0], sheet
-        assert widgets.ACCENT in focus_rules[0], "the ring lost the copper token"
+        assert widgets.TEXT in focus_rules[0], "the ring lost the ink token"
         assert _border_plus_padding(base_rules[0]) == _border_plus_padding(focus_rules[0]), (
             f"the ring changes the {name} field's height when it takes focus"
         )
@@ -542,15 +634,16 @@ def test_a_widget_level_sheet_still_draws_the_ring(window):
 def test_the_microphone_field_border_clears_three_to_one(window, app_sheet):
     """The field's edge is a real boundary, not a 1 px native hairline."""
     field = window.page_home.input_device
+    dialog = window.page_home.settings_dialog
     original = widgets.current_theme()
     try:
+        dialog.show()
         for theme in widgets.THEMES:
             widgets.set_theme(theme)
             window.page_home.refresh_theme()
-            window.page_home._arrange_footer()
             app_sheet.processEvents()
-            assert widgets.ACCENT in field.styleSheet(), (
-                f"{theme}: the field lost its accent border"
+            assert widgets.TEXT_DIM in field.styleSheet(), (
+                f"{theme}: the field lost its ink border"
             )
             image = field.grab().toImage()
             row = min(image.height() // 2, image.height() - 1)
@@ -558,7 +651,7 @@ def test_the_microphone_field_border_clears_three_to_one(window, app_sheet):
                 (
                     image.pixelColor(x, row)
                     for x in range(min(6, image.width()))
-                    if image.pixelColor(x, row).name() == widgets.ACCENT.lower()
+                    if image.pixelColor(x, row).name() == widgets.TEXT_DIM.lower()
                 ),
                 None,
             )
@@ -572,6 +665,7 @@ def test_the_microphone_field_border_clears_three_to_one(window, app_sheet):
     finally:
         widgets.set_theme(original)
         window.page_home.refresh_theme()
+        dialog.close()
 
 
 def test_a_disabled_control_keeps_its_word_in_both_palettes():

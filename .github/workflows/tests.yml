@@ -60,7 +60,7 @@ jobs:
           sudo apt-get install -y -qq \
             libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libportaudio2
       - name: Install the package and the development extras
-        # The extras carry pytest-xdist (addopts asks for two workers) and ruff.
+        # The extras carry pytest-xdist (addopts asks for four workers) and ruff.
         # pyproject's ranges are what a USER installs; the versioned pin
         # (constraints.txt) is what this job installs, so the runner resolves
         # the stack the audio references were frozen on instead of whatever is
@@ -96,7 +96,7 @@ jobs:
         # name: regenerate it rather than ship it.
         run: python scripts/make_demo.py
       - name: The suite
-        # SERIAL on purpose (`-n 0` overrides the `-n 2` addopts): two worker
+        # SERIAL on purpose (`-n 0` overrides the `-n 4` addopts): two worker
         # processes are separate PIDs, so a native crash inside one loses the
         # step's output and reports only "Segmentation fault" — and a runner
         # has two slow cores to split anyway. The budget above has the room.

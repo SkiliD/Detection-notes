@@ -9,7 +9,12 @@ from conftest import SR, sine_note
 
 from v2m.core import pitch
 from v2m.core.music import hz_to_midi
-from v2m.core.pitch import YinBlock, track_pitch_offline, yin_pitch
+from v2m.core.pitch import (
+    LOW_RUMBLE_MAX_HZ,
+    YinBlock,
+    track_pitch_offline,
+    yin_pitch,
+)
 
 sys.path.insert(0, str(Path(__file__).parent))
 from voicetruth import SungNote, detect_notes, measure, synthesize  # noqa: E402
@@ -119,6 +124,118 @@ def test_a_low_rumble_never_becomes_a_note_offline():
     assert all(n.midi > 50 for n in notes)  # no more false low note
 
 
+def test_a_low_a2_at_the_end_keeps_its_note():
+    """The HF window is the pYIN frame, centred and padded at the file edge.
+
+    A2 (MIDI 45, 110 Hz) is a real VOICE note here: synthesized with its
+    harmonics, so its 500 Hz+ share survives the gate even when the note ends
+    exactly at EOF and the centred window has to use padding for its future.
+    """
+    last_end = 0.85 + 0.8
+    voice = synthesize(
+        [SungNote(60, 0.0, 0.7), SungNote(45, 0.85, 0.8)],
+        glide_s=0.0,
+        consonant_s=0.05,
+    )
+    voice = voice[: int(last_end * SR)]
+    voice_notes = detect_notes(voice, SR)
+    assert any(n.midi == 45 for n in voice_notes), [
+        (n.midi, round(n.start, 2)) for n in voice_notes
+    ]
+    voice_track = track_pitch_offline(voice, SR)
+    low_voice = np.isfinite(voice_track.hz) & (voice_track.hz < LOW_RUMBLE_MAX_HZ)
+    assert low_voice.any()  # the A2 plateau is still a reading, not silence
+
+
+def test_a_pure_low_sine_is_not_kept_as_a_note():
+    """A pure 110 Hz tone has no 500 Hz+ share, so no finite low reading survives."""
+    pure = np.concatenate(
+        [
+            sine_note(440.0, 0.5, sr=SR),
+            np.zeros(SR // 10, dtype=np.float32),
+            sine_note(110.0, 0.8, sr=SR),
+        ]
+    )
+    pure_track = track_pitch_offline(pure, SR)
+    low_pure = np.isfinite(pure_track.hz) & (pure_track.hz < LOW_RUMBLE_MAX_HZ)
+    assert not low_pure.any(), pure_track.hz[low_pure]
+
+
+def test_a_non_confident_low_reading_without_hf_is_still_rejected():
+    """The neighbour rule does not exempt a low frame from the HF check.
+
+    A pure 110 Hz frame keeps its seven-frame neighbourhood, so a low frame
+    whose own vprob is below MIN_PITCH_QUALITY can remain finite; the
+    low-pass rumble after it then carries no 500 Hz+ share and must still be
+    rejected. Only checking confident frames would leave that rumble in.
+    """
+    from scipy.signal import butter, filtfilt
+
+    rng = np.random.default_rng(3)
+    n = int(0.4 * SR)
+    b, a = butter(4, 250 / (SR / 2), "low")
+    noise = filtfilt(b, a, rng.standard_normal(n))
+    noise = (noise / np.max(np.abs(noise)) * 0.1).astype(np.float32)
+    y = np.concatenate(
+        [
+            sine_note(110.0, 0.15, sr=SR),
+            np.zeros(int(0.01 * SR), dtype=np.float32),
+            noise,
+        ]
+    )
+    from scipy.ndimage import maximum_filter1d
+
+    hop = max(64, int(SR * 20 / 1000))
+    raw, _voiced, vprob = pitch._pyin_batched(y, SR, hop)
+    gate = vprob >= pitch.MIN_PITCH_QUALITY
+    raw_low = np.isfinite(raw) & (raw < LOW_RUMBLE_MAX_HZ)
+    non_confident = raw_low & ~gate & maximum_filter1d(gate, size=7)
+    assert non_confident.any(), "the signal must carry a neighbour-kept low frame"
+
+    track = track_pitch_offline(y, SR)
+    low = np.isfinite(track.hz) & (track.hz < LOW_RUMBLE_MAX_HZ)
+    assert not low.any(), low
+
+
+def test_the_low_hf_window_is_centred_and_exactly_2048_samples(monkeypatch):
+    """An overtone in the frame's earlier half must count for a low frame.
+
+    A window that begins at the centre would look only forward; here a 2 kHz
+    burst just before the 1.44 s centre is part of the centred 2048-sample
+    frame and keeps the low reading. A second burst 60 ms after the 1.52 s
+    centre is outside that frame and must not keep it: a 4096-sample window
+    would count it (share 0.046 against 0.000005 for the 2048 window). pYIN
+    is stubbed because this test isolates the HF window, not pitch tracking.
+    """
+    y = sine_note(110.0, 1.6, sr=SR).astype(np.float32)
+    burst_s = 1.40
+    burst_n = int(0.006 * SR)
+    t = np.arange(burst_n) / SR
+    burst = (0.2 * np.sin(2 * np.pi * 2000 * t) * np.hanning(burst_n)).astype(np.float32)
+    y[int(burst_s * SR) : int(burst_s * SR) + burst_n] += burst
+    far_s = 1.58
+    y[int(far_s * SR) : int(far_s * SR) + burst_n] += burst
+
+    hop = max(64, int(SR * 20 / 1000))
+    n_frames = len(y) // hop + 1
+    f0 = np.full(n_frames, 110.0)
+    voiced = np.ones(n_frames, dtype=bool)
+    monkeypatch.setattr(
+        pitch,
+        "_pyin_batched",
+        lambda *args, **kwargs: (f0.copy(), voiced.copy(), np.ones(n_frames)),
+    )
+    track = pitch.track_pitch_offline(y, SR)
+
+    frame = int(round(1.44 * SR / hop))
+    assert track.times[frame] == pytest.approx(1.44, abs=1e-3)
+    assert np.isfinite(track.hz[frame])
+
+    far = int(round(1.52 * SR / hop))
+    assert track.times[far] == pytest.approx(1.52, abs=1e-3)
+    assert np.isnan(track.hz[far])  # a wider window would include the 1.58 burst
+
+
 def test_a_low_rumble_never_becomes_a_live_note():
     """The same rumble through the LIVE chain: the 512 window lets a few
     "periodic" frames through by chance (measured 24/87, never more than
@@ -157,8 +274,34 @@ def test_pyin_440hz_median():
     assert abs(hz_to_midi(med) - 69.0) < 0.5
 
 
+def test_the_offline_track_carries_a_sub_cent_fine_curve():
+    """The reporting curve interpolates the period, not pYIN's 10-cent bins."""
+    expected = 440.0 * 2.0 ** (7.0 / 1200.0)
+    track = track_pitch_offline(sine_note(expected, 1.2, sr=SR), SR)
+
+    assert track.fine_hz is not None
+    assert len(track.fine_hz) == len(track.times)
+    heard = track.fine_hz[(track.times >= 0.2) & (track.times <= 1.0)]
+    heard = heard[np.isfinite(heard)]
+    assert heard.size > 20
+    measured = float(np.median(heard))
+    assert abs(1200.0 * np.log2(measured / expected)) < 1.0
+
+
+def test_the_fine_curve_does_not_change_the_pyin_lossless_export():
+    """The fine curve lives beside pYIN's; the pitch track's reading stays."""
+    y = sine_note(220.0, 1.0, sr=SR)
+    track = track_pitch_offline(y, SR)
+    assert track.fine_hz is not None
+    # the segmentation curve is still the pYIN one, unchanged by the fine pass
+    voiced = track.hz[~np.isnan(track.hz)]
+    assert voiced.size > 20
+    assert abs(float(np.median(voiced)) - 220.0) < 2.0
+
+
 def test_pyin_confidence_is_the_voicing_probability():
-    """`confidence` carries pYIN's voicing PROBABILITY, not the binary flag.
+    """On a pYIN-read frame, `confidence` carries pYIN's voicing PROBABILITY, not
+    the binary flag.
 
     The old code threw the vprob (3rd return of librosa.pyin) away for a
     1.0 flag wherever f0 existed: `clean_pitch` then had NOTHING to mask
@@ -250,6 +393,196 @@ def test_rescue_grafts_a_swallowed_voiced_burst_into_the_curve():
     assert voiced.sum() >= 4
     hz = f0[voiced]
     assert np.all(np.abs(hz - 220.0) / 220.0 < 0.05)
+
+
+def _mixed_voice_breath(sr: int = SR, voice_noise: float = 0.0) -> np.ndarray:
+    """One audible span: 200 ms of 220 Hz, then 100 ms of breath noise.
+
+    `voice_noise` adds the voice's own breathiness, so the graft's measured
+    confidence can be checked on the same span. The two parts touch, so the
+    rescue sees ONE candidate span and must graft only the voiced frames:
+    the breath is above the absolute gate but has no sustained period at
+    the short window.
+    """
+    y = np.zeros(sr * 2, dtype=np.float32)
+    i0 = int(0.5 * sr)
+    n_voice = int(0.20 * sr)
+    n_breath = int(0.10 * sr)
+    t = np.arange(n_voice) / sr
+    rng = np.random.default_rng(11)
+    voice = 0.3 * np.sin(2 * np.pi * 220.0 * t)
+    if voice_noise:
+        voice = voice + voice_noise * rng.standard_normal(n_voice)
+    y[i0 : i0 + n_voice] = voice.astype(np.float32)
+    y[i0 + n_voice : i0 + n_voice + n_breath] = (0.15 * rng.standard_normal(n_breath)).astype(
+        np.float32
+    )
+    return y
+
+
+def test_rescue_grafts_only_frames_a_periodic_short_window_covers():
+    """The rescue never paints a breath tail with the voiced plateau.
+
+    RESCUE_COVER is a share of the ELIGIBLE windows, not of the frames, so
+    a span can be accepted while a breath occupies its tail. Only frames a
+    periodic short window actually covers inherit the pitch and a
+    confidence; the breath stays unvoiced.
+    """
+    y = _mixed_voice_breath()
+    hop = 441
+    f0 = np.full(len(y) // hop, np.nan)
+    vprob = np.zeros(len(f0))
+    rescued = pitch._rescue_swallowed_spans(y, SR, hop, f0, vprob)
+    times = np.arange(len(f0)) * hop / SR
+    voiced = (times >= 0.52) & (times <= 0.68)
+    breath = (times >= 0.70) & (times <= 0.78)
+    assert rescued > 0.0
+    assert rescued == pytest.approx(np.isfinite(f0).sum() * hop / SR)
+    assert np.isfinite(f0[voiced]).all()
+    assert np.all((vprob[voiced] > 0.6) & (vprob[voiced] <= 1.0))
+    assert np.isnan(f0[breath]).all()
+    assert (vprob[breath] == 0).all()
+    # the graft counted the supported frames, not the whole 300 ms span
+    assert rescued < 0.30
+
+
+def test_rescue_keeps_the_measured_quality_on_a_mixed_span():
+    """A breathy voice + breath: the voiced part grafts with its own d'.
+
+    Same span as above with a noisy voice: the graft carries 1 - d' on
+    the voiced frames (never a constant 1.0) while the breath tail stays
+    unvoiced. The short-window support decides both in one passage.
+    """
+    y = _mixed_voice_breath(voice_noise=0.05)
+    hop = 441
+    f0 = np.full(len(y) // hop, np.nan)
+    vprob = np.zeros(len(f0))
+    rescued = pitch._rescue_swallowed_spans(y, SR, hop, f0, vprob)
+    times = np.arange(len(f0)) * hop / SR
+    voiced = (times >= 0.52) & (times <= 0.68)
+    breath = (times >= 0.70) & (times <= 0.78)
+    assert rescued > 0.0
+    assert rescued == pytest.approx(np.isfinite(f0).sum() * hop / SR)
+    assert np.isfinite(f0[voiced]).all()
+    assert np.all((vprob[voiced] >= 0.65) & (vprob[voiced] < 1.0))
+    assert np.isnan(f0[breath]).all()
+    assert (vprob[breath] == 0).all()
+
+
+def _mixed_voice_narrowband_breath(
+    sr: int = SR, band: tuple[float, float] = (300.0, 360.0)
+) -> np.ndarray:
+    """300 ms of 220 Hz, then 100 ms of narrowband breath (default 300-360 Hz).
+
+    Unlike white noise, the breath has its own short-window periodicity:
+    the span passes the coverage gate, so the support rule — not the
+    gate — must keep the breath tail unvoiced.
+    """
+    from scipy.signal import butter, sosfilt
+
+    y = np.zeros(sr * 2, dtype=np.float32)
+    i0 = int(0.5 * sr)
+    n_voice = int(0.30 * sr)
+    n_breath = int(0.10 * sr)
+    t = np.arange(n_voice) / sr
+    rng = np.random.default_rng(17)
+    y[i0 : i0 + n_voice] = (0.3 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+    sos = butter(4, band, btype="bandpass", fs=sr, output="sos")
+    breath = sosfilt(sos, rng.standard_normal(n_breath))
+    breath *= 0.15 / (np.sqrt(np.mean(breath**2)) + 1e-12)
+    y[i0 + n_voice : i0 + n_voice + n_breath] = breath.astype(np.float32)
+    return y
+
+
+def test_rescue_does_not_paint_a_periodic_breath_with_the_voice_plateau():
+    """A narrowband breath's own period must not inherit the voice's 220 Hz.
+
+    The short window reads the breath's 300-360 Hz formant, so the span
+    passes the coverage gate; only the PLATEAU's readings may support a
+    frame. The fully-breath tail stays unvoiced instead of being painted
+    with the voice median (the old all-reads support did exactly that).
+    """
+    y = _mixed_voice_narrowband_breath()
+    hop = 441
+    f0 = np.full(len(y) // hop, np.nan)
+    vprob = np.zeros(len(f0))
+    rescued = pitch._rescue_swallowed_spans(y, SR, hop, f0, vprob)
+    times = np.arange(len(f0)) * hop / SR
+    voice = (times >= 0.52) & (times <= 0.78)
+    # 0.80 is the hand-over frame: a 23 ms window centred 1.6 ms into it
+    # still reads the voice plateau, so it is supported; from 0.82 on no
+    # plateau window covers the frame.
+    breath = times >= 0.82
+    assert rescued > 0.0
+    assert rescued == pytest.approx(np.isfinite(f0).sum() * hop / SR)
+    assert np.isfinite(f0[voice]).all()
+    assert np.isnan(f0[breath]).all()
+    assert (vprob[breath] == 0).all()
+    # the graft counted the 300 ms voice, not the whole 400 ms span
+    assert rescued < 0.35
+
+
+def test_rescue_does_not_paint_a_low_periodic_breath_with_the_voice_plateau():
+    """A 100-120 Hz breath is a pitch fold of 220, not plateau support.
+
+    The fold filter drops its 110 Hz reads as subharmonics of the voice's
+    220 Hz; the support must not map them back onto 220 from 0.10 s away.
+    Only the plateau's edge may be supported by a fold, so the fully-breath
+    tail from 0.82 s stays unvoiced.
+    """
+    y = _mixed_voice_narrowband_breath(band=(100.0, 120.0))
+    hop = 441
+    f0 = np.full(len(y) // hop, np.nan)
+    vprob = np.zeros(len(f0))
+    rescued = pitch._rescue_swallowed_spans(y, SR, hop, f0, vprob)
+    times = np.arange(len(f0)) * hop / SR
+    voice = (times >= 0.52) & (times <= 0.78)
+    breath = times >= 0.82
+    assert rescued > 0.0
+    assert rescued == pytest.approx(np.isfinite(f0).sum() * hop / SR)
+    assert np.isfinite(f0[voice]).all()
+    assert np.isnan(f0[breath]).all()
+    assert (vprob[breath] == 0).all()
+    # the graft counted the 300 ms voice, not the whole 400 ms span
+    assert rescued < 0.35
+
+
+def test_rescue_carries_the_short_readings_measured_quality():
+    """A noisier swallow grafts with a lower confidence than a clean one.
+
+    The graft carries 1 - the short reading's own d' on every grafted
+    frame, and the end-to-end test below pins that this reaches
+    PitchTrack.confidence.
+    """
+    hop = 441
+
+    def grafted_probs(y: np.ndarray) -> np.ndarray:
+        f0 = np.full(len(y) // hop, np.nan)
+        vprob = np.zeros(len(f0))
+        rescued = pitch._rescue_swallowed_spans(y, SR, hop, f0, vprob)
+        assert rescued > 0.0
+        assert np.isfinite(f0).any()
+        return vprob[np.isfinite(f0)]
+
+    clean = grafted_probs(_burst_signal(noise=0.0))
+    noisy = grafted_probs(_burst_signal(noise=0.10))
+    assert np.median(noisy) < 1.0
+    assert np.median(clean) > np.median(noisy)
+    assert np.all((noisy >= 0.65) & (noisy <= 1.0))
+
+
+def test_the_rescue_quality_reaches_track_confidence():
+    """The measured short-window d' survives track_pitch_offline.
+
+    The private-array test above pins the graft; this pins the owner the
+    note layer reads, so a constant 1.0 reintroduced downstream fails.
+    """
+    track = track_pitch_offline(_burst_signal(noise=0.10), SR)
+    voiced = ~np.isnan(track.hz)
+    assert voiced.sum() >= 4
+    assert np.all(track.confidence[voiced] >= 0.65)
+    assert np.all(track.confidence[voiced] <= 1.0)
+    assert np.any(track.confidence[voiced] < 1.0)
 
 
 def test_rescue_keeps_two_audible_islands_separated_by_silence():
@@ -411,7 +744,37 @@ def test_yin_pitch_closed_form_matches_the_reference_loop():
         assert abs(hz_read - hz) / hz < 0.01
 
 
-def test_batched_pyin_matches_librosa_candidate_and_viterbi_tracks():
+def test_batched_yin_frames_match_the_per_frame_reading():
+    """`_yin_frames` IS `yin_pitch` per column: same Hz, same quality, NaN included."""
+    from v2m.core.pitch import _yin_frames
+
+    rng = np.random.default_rng(5)
+    parts = []
+    for hz in (110.0, 220.0, 440.0, None):
+        count = 2048
+        times = np.arange(count) / SR
+        tone = np.zeros(count) if hz is None else 0.3 * np.sin(2 * np.pi * hz * times)
+        parts.append(tone)
+    parts.append(0.05 * rng.standard_normal(1024))
+    parts.append(1e-5 * rng.standard_normal(1024))
+    signal = np.concatenate(parts).astype(np.float32)
+
+    for width, hop in ((2048, 441), (511, 110), (512, 110)):
+        padded = np.pad(signal, (width // 2, width // 2))
+        windows = np.lib.stride_tricks.sliding_window_view(padded, width)[::hop].T
+        frames = np.ascontiguousarray(windows)
+        expected_hz = np.full(frames.shape[1], np.nan)
+        expected_quality = np.full(frames.shape[1], np.nan)
+        for i in range(frames.shape[1]):
+            quality: dict = {}
+            expected_hz[i] = yin_pitch(frames[:, i], SR, quality_out=quality)
+            expected_quality[i] = quality.get("quality", np.nan)
+        hz, quality = _yin_frames(frames, SR)
+        assert np.array_equal(hz, expected_hz, equal_nan=True)
+        assert np.array_equal(quality, expected_quality, equal_nan=True)
+        assert np.isfinite(hz).any() and np.isnan(hz).any()
+
+
     """The compiled candidate batches preserve pYIN's full pitch reading."""
     import librosa
 

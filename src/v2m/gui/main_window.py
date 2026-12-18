@@ -36,29 +36,47 @@ from ..core.edits import (
     apply_note_edit,
     snapshot_state,
 )
-from ..core.i18n import get_language, key_fact_text, note_display_pair, set_language, tr
+from ..core.i18n import (
+    agreed_count,
+    format_number,
+    get_language,
+    key_fact_text,
+    note_count,
+    note_display_pair,
+    set_language,
+    tr,
+)
 from ..core.metronome import Metronome, qt_scheduler
 from ..core.pipeline import AnalysisResult, AnalyzeOptions, FileAnalysis
 from ..core.playback import PlaybackBuffers, PlaybackPreparer, PlaybackSession
 from ..core.reading_archives import ArchivedReading, read_archived_readings
-from ..core.take_export import ExportOptions, ExportWarning, write_take
+from ..core.take_export import (
+    PDF_FAILED,
+    PDF_MISSING_TOOL,
+    ExportOptions,
+    ExportWarning,
+    write_take,
+)
 from ..core.takes import export_stem_prefix, live_export_dir
 from . import widgets
-from .analysis_workflow import AnalysisWorkflow, WorkflowPhase
+from .analysis_workflow import (
+    WORKFLOW_BUSY_PHASES,
+    AnalysisWorkflow,
+    WorkflowPhase,
+    WorkflowTransition,
+)
 from .audition_controller import AuditionController, AuditionRequest
 from .export_destination import ExportChoice, SaveRequest, choose_export_destination
 from .finder_page import FinderPage
 from .home_page import HomePage
-from .keyboard import PianoView
 from .live_capture import LiveThread
 from .live_outcome import LiveOutcome, replay_blocked
 from .live_page import LivePage
 from .live_producer import LiveTakeSession
 from .live_session_controller import LiveSessionController
 from .live_take_facts import LiveRenderState
-from .meters import AccuracyPlot, LiveIndicator, TuningMeter
 from .mic_session import MicSession
-from .panels import ErrorBanner, WaveformView
+from .panels import ErrorBanner
 
 # The stdlib `signal` module is imported above (SIGINT), so the stub wrapper
 # that declares a Qt signal arrives under its own name.
@@ -66,7 +84,6 @@ from .qt_stubs import signal as qt_signal
 from .qt_stubs import status_bar
 from .reading_audio import ReadingAudio
 from .results_page import ResultsPage
-from .roll import PianoRoll
 
 # the opening size, the floor and the position come from ONE policy module:
 # the window reads the screen it runs on and applies the plan it returns
@@ -108,6 +125,31 @@ class MainWindow(QMainWindow):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._setup_window_frame()
+        self._init_analysis_state()
+        self._init_playback_state()
+        self._init_calibration_state()
+        self._init_preferences_and_shortcuts()
+        self._build_central_shell()
+        self._build_home_page()
+        self._build_results_page()
+        self._build_live_page()
+        self._wire_live_session()
+        self._build_finder_page()
+        self._mount_pages()
+        self.retranslate()
+        # The saved theme must reach every page the window BUILT, not only the
+        # one `retranslate` refreshes: each page assembles its own STYLE
+        # strings, and a saved light theme opened with the home page lit while
+        # the live page kept the dark sheet drawn during construction
+        # (measured: the hint line's text at #C9C2B3 against tokens #544B40).
+        # The painted views need no pass here: they read the tokens when they
+        # are constructed, after `widgets.set_theme(self._theme)` above.
+        self._refresh_page_theme()
+        self._refresh_input_device_status()
+
+    def _setup_window_frame(self) -> None:
+        """The window chrome: status bar, language, title, screen plan, drops."""
         # The status line carries the take's key qualifiers; at 900 px the full
         # line outgrows one row, so the bar wraps and grows with it.
         self.setStatusBar(widgets.WrappingStatusBar(self))
@@ -124,22 +166,28 @@ class MainWindow(QMainWindow):
         self.move(plan.x, plan.y)
         self.setAcceptDrops(True)
 
+    def _init_analysis_state(self) -> None:
+        """Analysis facts owned by the window: result, threads, workflow, edits."""
         self.result = None  # last AnalysisResult
         self.analyze_thread: AnalysisThread | None = None
         # the note finder's state lives IN the page (finder_page.FinderPage:
         # session + thread) — the window keeps no finder mirror
-        self.source_path: str | None = None
         self.audio = ReadingAudio()  # the displayed reading's audio, resolved once
         # the accuracy history lives IN the live page (its only writer);
         # the archive below consumes it through the page
         self._analysis_started_at: float = 0.0  # cache-status timing (perf_counter)
         self._replay_worker = None  # ReplayWorker: the take's own cross-check
+        # an opened file waiting for the running replay to leave the DSP
+        self._pending_analysis_path: str | None = None
         self.workflow = AnalysisWorkflow()
         self._signal_analysis_thread: SignalAnalysisThread | None = None
         self._full_reanalysis_thread: FullReanalysisThread | None = None
         # the note edits' undo/redo: whole-take states (core.edits owns the
         # history; this window snapshots its facts and applies restorations)
         self.edits = EditHistory()
+
+    def _init_playback_state(self) -> None:
+        """The live take controller, playback session, auditions and play timer."""
         # the take in progress, ONE owner: stem (minted once), signal (the
         # event's bytes), replay queue (survives a new take), sidecar and
         # timer decisions — this window is its Qt adapter (applies its
@@ -159,6 +207,9 @@ class MainWindow(QMainWindow):
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(33)  # ~30 fps playhead updates
         self._play_timer.timeout.connect(self._on_play_tick)
+
+    def _init_calibration_state(self) -> None:
+        """The calibration card's timers, hold rule and capture session."""
         # the calibration card's collector: one held pitch per round
         self._calibration_timer = QTimer(self)
         self._calibration_timer.setInterval(400)
@@ -170,6 +221,9 @@ class MainWindow(QMainWindow):
         # window only wires the card's own signals through the factory.
         self._calibration_mic = MicSession(self._build_calibration_thread, self)
         self._calibration_mic.failed.connect(self._calibration_failed)
+
+    def _init_preferences_and_shortcuts(self) -> None:
+        """Input device choice, saved theme and the window's undo/delete keys."""
         self._selected_input_key: str | None = self._read_input_device_key()
         self._theme = self._read_theme()
         widgets.set_theme(self._theme)
@@ -187,6 +241,8 @@ class MainWindow(QMainWindow):
         delete_shortcut = QShortcut(QKeySequence.StandardKey.Delete, self)
         delete_shortcut.activated.connect(self.on_delete_selection)
 
+    def _build_central_shell(self) -> None:
+        """The stacked pages and the one error banner above them."""
         # Single error banner shown above every page (no modal error popups).
         self.stack = QStackedWidget()
         self.error_banner = ErrorBanner()
@@ -198,10 +254,13 @@ class MainWindow(QMainWindow):
         root.addWidget(self.stack, stretch=1)
         self.setCentralWidget(central)
 
+    def _build_home_page(self) -> None:
+        """Build the home page with the window's take-off callbacks."""
         self.page_home = HomePage(
             open_file=self.on_open_file,
             start_live=self.on_start_live,
             open_finder=self.on_open_finder,
+            open_take=self.start_analysis,
             toggle_language=self.on_toggle_language,
             snapshot_factory=self._coherence_snapshot,
             show_status=lambda message, timeout: status_bar(self).showMessage(message, timeout),
@@ -212,7 +271,11 @@ class MainWindow(QMainWindow):
             input_device_changed=self._on_input_device_changed,
             theme=self._theme,
             theme_changed=self._on_theme_changed,
+            refresh_settings_on_init=False,
         )
+
+    def _build_results_page(self) -> None:
+        """Build the results page and inject the window's edit/export actions."""
         # The results page is a Page module (ADR 0010's full shape): it owns
         # its widgets (waveform, staff, roll, keyboard, options, play
         # buttons) and its rendering behavior; the window injects the user
@@ -249,6 +312,9 @@ class MainWindow(QMainWindow):
             stop_audition=self.stop_playback,
             toggle_live_comparison=self.on_toggle_live_comparison,
         )
+
+    def _build_live_page(self) -> None:
+        """Build the live page with the window's capture and audition verbs."""
         # The live page is a Page module (ADR 0010's full shape): it owns
         # its widgets AND its behavior — the window composes it, injecting
         # the callables it cannot own. All widget readers (tests, smoke
@@ -268,7 +334,11 @@ class MainWindow(QMainWindow):
             on_review_back=self.on_exit_live_roll,
             audition_note=self.on_audition_live_note,
             stop_audition=self.stop_playback,
+            go_home=self.on_live_home,
         )
+
+    def _wire_live_session(self) -> None:
+        """Connect the live capture session to its page, workflow and controller."""
         # the live capture's mechanism has ONE owner: the session holds the
         # thread and the render state, this window keeps the commands
         self.live_session = LiveTakeSession(
@@ -280,6 +350,9 @@ class MainWindow(QMainWindow):
         self.live_session.analysisArrived.connect(self.live_session.apply_analysis)
         self.live_session.replacementFailed.connect(self._cancel_phrase_replacement)
         self.live_session.gridChanged.connect(self.live_session.apply_grid)
+
+    def _build_finder_page(self) -> None:
+        """Build the note finder page with its thread factory and window callbacks."""
         # The finder page is a Page module (ADR 0010's shape): it owns its
         # widgets AND its behavior — window dependencies injected (where
         # home is, where errors go), thread injected as a factory. The
@@ -291,18 +364,19 @@ class MainWindow(QMainWindow):
             clear_error=self.error_banner.clear,
             audition_note=self.on_audition_key,
         )
+
+    def _mount_pages(self) -> None:
+        """Place the four pages into the window's stack in tab order."""
         self.stack.addWidget(self.page_home)
         self.stack.addWidget(self.page_results)
         self.stack.addWidget(self.page_live)
         self.stack.addWidget(self.page_finder)
-        self.retranslate()
-        # The saved theme must reach every page the window BUILT, not only the
-        # one `retranslate` refreshes: each page assembles its own styles, and
-        # a saved light theme opened with the home page lit while the live
-        # page kept the dark sheet drawn during construction (measured: the
-        # hint card at #0D1218 against tokens #F1E7D5).
-        self._refresh_page_theme()
-        self._refresh_input_device_status()
+        self.stack.currentChanged.connect(self._on_page_changed)
+
+    def _on_page_changed(self, index: int) -> None:
+        """Let the results page probe its PDF tool when it becomes active."""
+        if self.stack.widget(index) is self.page_results:
+            self.page_results.activate()
 
     # Pages are Page modules (gui/*_page.py); MainWindow owns the window
     # state (result, cache, playback, captures) and the user callbacks.
@@ -386,41 +460,27 @@ class MainWindow(QMainWindow):
         self._refresh_theme_views()
 
     def _refresh_theme_views(self) -> None:
-        """Repaint custom-drawn and locally styled widgets from current tokens."""
-        from . import staff
+        """Re-ink every page's painted widgets from the current tokens.
 
-        for widget in self.findChildren(QWidget):
-            if isinstance(widget, PianoRoll):
-                widget.setBackground(widgets.BG_APP)
-                # pyqtgraph's own words follow the palette too, or a theme switch
-                # leaves the pitch rows and the seconds in the other theme's ink.
-                widgets.ink_plot(widget)
-                widget.set_notes(widget._last_notes, force=True)
-                widget.set_live_preview(getattr(widget, "_live_preview", None))
-                widget._render_selection()
-            elif isinstance(widget, WaveformView):
-                widget.setBackground(widgets.BG_APP)
-                widgets.ink_plot(widget)
-            elif isinstance(widget, staff.StaffView):
-                widget.update()
-            elif isinstance(widget, PianoView):
-                widget.update()
-            elif isinstance(widget, TuningMeter):
-                widget.update()
-            elif isinstance(widget, AccuracyPlot):
-                widget.update()
-            elif isinstance(widget, LiveIndicator):
-                widget.set_theme()
+        Each page owns the widgets it built and names one repaint pass for its
+        subtree; the window composes the four pages and never enumerates
+        widget types or reaches into a page's children. The page-local styles
+        are rebuilt on the same pass, and the home page's deck follows the
+        language the same way it did after a theme switch.
+        """
+        for page in (self.page_home, self.page_finder, self.page_live, self.page_results):
+            page.retheme()
         self._refresh_page_theme()
         self.page_home.retranslate()
 
     def _refresh_page_theme(self) -> None:
         """Rebuild every page's own styles from the active palette.
 
-        The pages assemble their stylesheets themselves (the hand-drawn views
-        above take the tokens in their constructors). Everything a page builds
-        from a STRING is rebuilt here, so the startup path and a theme switch
-        share one call instead of the startup path refreshing only home.
+        The pages assemble their stylesheets themselves (the painted views
+        take the tokens in their constructors and again through `retheme`).
+        Everything a page builds from a STRING is rebuilt here, so the startup
+        path and a theme switch share one call instead of the startup path
+        refreshing only home.
         """
         self.page_home.refresh_theme()
         self.page_finder.refresh_theme()
@@ -432,16 +492,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(tr("ui window title"))
         self.page_home.retranslate()
         self.page_home.set_theme(self._theme)
-        self.page_home.refresh_theme()
         self.page_finder.retranslate()
         self.page_results.retranslate()
         self.page_live.retranslate()
         self.page_live.refresh_accuracy()
-        self._refresh_expected_note(self.live.t)
-        for view in (self.page_results.staff, self.page_live.staff_live):
-            view.setToolTip(tr("ui staff tooltip"))
-        for roll in (self.page_results.piano, self.page_live.piano_live):
-            roll.set_axis_labels(tr("ui axis note"), tr("ui axis time"))
+        self.page_live.refresh_expected(self.live.t)
         if (
             self.live_session.thread is None or not self.live_session.thread.isRunning()
         ) and not self.page_live.review_active():
@@ -651,6 +706,11 @@ class MainWindow(QMainWindow):
         self.stop_playback()
         self.stack.setCurrentWidget(self.page_home)
 
+    def on_live_home(self) -> None:
+        """Leave the live page for home: a running capture is stopped."""
+        self.live_session.leave()
+        self.on_back_home()
+
     def on_show_live_roll(self) -> None:
         """Review the frozen live roll: the notes as the take captured them.
 
@@ -700,10 +760,7 @@ class MainWindow(QMainWindow):
         self.error_banner.clear()
         self.stop_playback()
         self.page_results.set_full_reanalysis(True)
-        options = AnalyzeOptions(
-            min_note_s=self.page_results.min_note_ms() / 1000.0,
-            min_conf=AnalyzeOptions().min_conf,
-        )
+        options = AnalyzeOptions(min_note_s=self.page_results.min_note_ms() / 1000.0)
         worker = FullReanalysisThread(context.signal, source.sr, source.source, options)
         self._full_reanalysis_thread = worker
         worker.progress.connect(
@@ -779,7 +836,8 @@ class MainWindow(QMainWindow):
                 )
         self.page_results.finish_full_reanalysis()
         status_bar(self).showMessage(
-            tr("ui status full reanalyzed").format(n=len(result.notes)), 8_000
+            tr("ui status full reanalyzed").format(count=note_count(len(result.notes))),
+            8_000,
         )
 
     def _on_full_reanalysis_failed(self, error: str, token: int) -> None:
@@ -870,7 +928,10 @@ class MainWindow(QMainWindow):
         self._publish_reading_diff(previous, reinterpreted)
 
         status_bar(self).showMessage(
-            tr("ui status reinterpreted").format(n=len(reinterpreted.notes)), 8_000
+            tr("ui status reinterpreted").format(
+                count=note_count(len(reinterpreted.notes))
+            ),
+            8_000,
         )
 
     # ------------------------------------------------------------------
@@ -883,10 +944,37 @@ class MainWindow(QMainWindow):
         self.start_analysis(path)
 
     def start_analysis(self, path: str) -> None:
-        """Validate the input early, then run the analysis in a thread."""
-        if self.workflow.phase is WorkflowPhase.FULL_REANALYSIS:
+        """Validate, let the workflow take over, then mutate the page and run.
+
+        A NORMAL live capture owns the DSP until it is stopped: opening a file
+        while one runs is refused BEFORE the workflow decision, so no page or
+        replacement state can change for a request that cannot run. A pending
+        replacement is the one takeover the workflow accepts; its returned
+        resolution is applied only after that acceptance, and its still-running
+        capture is stopped before the file worker starts.
+
+        A replay also owns the DSP until its worker's `finished` arrives. The
+        validated file request stops that replay and waits for its thread: the
+        interrupted stem goes back to the FRONT of the queue, so the analysis
+        starts with one DSP thread, then the take order resumes.
+        """
+        if self._pending_analysis_path is not None:
+            self.show_error(tr("err ui analysis busy"), timeout=6_000)
             return
-        self.error_banner.clear()
+        live_running = (
+            self.live_session.thread is not None
+            and self.live_session.thread.isRunning()
+        )
+        if live_running and self.workflow.phase is not WorkflowPhase.REPLACEMENT_CAPTURE:
+            self.show_error(tr("err ui file while live"), timeout=6_000)
+            return
+        if self.workflow.phase in (
+            WorkflowPhase.FILE_ANALYSIS,
+            WorkflowPhase.FULL_REANALYSIS,
+            WorkflowPhase.SPLICE_ANALYSIS,
+        ):
+            self.show_error(tr("err ui analysis busy"), timeout=6_000)
+            return
         p = Path(path)
         if not p.exists():
             self.show_error(tr("err ui missing").format(path=path))
@@ -908,27 +996,76 @@ class MainWindow(QMainWindow):
             self.show_error(tr("err ui unreadable").format(e=e))
             return
 
-        was_capturing_replacement = (
-            self.workflow.phase is WorkflowPhase.REPLACEMENT_CAPTURE
-        )
-        self._abandon_pending_replacement()
-        if was_capturing_replacement:
+        replay = self._replay_worker
+        if replay is not None and replay.isRunning():
+            self.take_ctl.enqueue_replay(Path(replay.stem).name, front=True)
+            self._pending_analysis_path = path
+            replay.stop()
+            status_bar(self).showMessage(tr("ui status analysis waits replay"), 6_000)
+            return
+
+        start = self.workflow.begin_file_analysis(path, abandon_replacement=True)
+        if start is None:
+            return
+        # Accepted: clear the old banner, invalidate a live reading still queued
+        # for this page, then apply the takeover facts. The page is untouched
+        # before this point.
+        self.error_banner.clear()
+        self.live_session.invalidate_analysis()
+        self._apply_abandoned_replacement(start.abandoned)
+        if start.stop_live:
             self.on_stop_live()
         self.page_results.begin_analysis()
         self.stack.setCurrentWidget(self.page_results)
-        self.source_path = path
         self.page_results.set_source_name(p.name)
-        self.analyze_thread = AnalysisThread(path, AnalyzeOptions())
-        self.analyze_thread.progress.connect(self._on_progress)
-        self.analyze_thread.finishedOk.connect(self._on_analysis_done)
-        self.analyze_thread.failed.connect(self._on_error)
-        self.analyze_thread.start()
+        worker = AnalysisThread(path, AnalyzeOptions())
+        self.analyze_thread = worker
+        token = start.run.token
+        worker.progress.connect(
+            lambda fraction, message, token=token: self._on_progress(
+                fraction, message, token
+            )
+        )
+        worker.finishedOk.connect(
+            lambda outcome, token=token: self._on_analysis_done(outcome, token)
+        )
+        worker.failed.connect(
+            lambda error, token=token: self._on_analysis_failed(error, token)
+        )
+        worker.finished.connect(
+            lambda current=worker: self._on_analysis_thread_finished(current)
+        )
+        worker.start()
         self._analysis_started_at = time.perf_counter()
 
-    def _on_progress(self, fraction: float, message: str) -> None:
+    def _on_progress(self, fraction: float, message: str, token: int) -> None:
+        if not self.workflow.is_current(token, WorkflowPhase.FILE_ANALYSIS):
+            return
         self.page_results.set_progress(int(fraction * 100))
-        name = Path(self.source_path).name if self.source_path else tr("ui no file")
+        context = self.workflow.file_analysis
+        name = Path(context.path).name if context is not None else tr("ui no file")
         self.page_results.set_file_label(f"{name} — {message}")
+
+    def _on_analysis_thread_finished(self, worker: AnalysisThread) -> None:
+        """Release the worker, then let the replay queue resume.
+
+        A completion/failure signal can reach the GUI before QThread's own
+        `finished` signal. The workflow is already IDLE by then, so this is
+        the point where a queued replay may start without overlapping the
+        analysis thread.
+        """
+        if self.analyze_thread is worker and not worker.isRunning():
+            self.analyze_thread = None
+            self._pump_replay_queue()
+
+    def _on_analysis_failed(self, error: str, token: int) -> None:
+        """Report a file failure only while its token still owns the phase."""
+        transition = self.workflow.fail_file_analysis(token)
+        if transition is None:
+            return
+        self.page_results.set_progress(0)
+        self.show_error(error, timeout=8_000)
+        self._pump_replay_queue()
 
     def _coherence_snapshot(self):
         """The core snapshot is the one aggregation pass for every view."""
@@ -949,12 +1086,24 @@ class MainWindow(QMainWindow):
             block = coherence_report(observation, res.notes)
             checked, n = block["checked"], len(block["suspects"])
             if n:
-                return tr("ui coherence suspects").format(n=n, checked=checked)
-            return tr("ui coherence clean").format(checked=checked)
+                return tr("ui coherence suspects").format(
+                    suspects=agreed_count(n, "unit suspect one", "unit suspect many"),
+                    checked=agreed_count(
+                        checked, "unit audited note one", "unit audited note many"
+                    ),
+                )
+            return tr("ui coherence clean").format(
+                checked=agreed_count(
+                    checked, "unit audited note one", "unit audited note many"
+                )
+            )
         except Exception:
             return ""
 
-    def _on_analysis_done(self, outcome: FileAnalysis) -> None:
+    def _on_analysis_done(self, outcome: FileAnalysis, token: int) -> None:
+        transition = self.workflow.complete_file_analysis(token)
+        if transition is None or transition.file_analysis is None:
+            return
         res = outcome.analysis
         # a new file is a new take: its old splice decision is already
         # abandoned when the validated analysis starts.
@@ -980,6 +1129,7 @@ class MainWindow(QMainWindow):
         if outcome.cache_used:
             elapsed_ms = 1000.0 * (time.perf_counter() - self._analysis_started_at)
             status_bar(self).showMessage(tr("ui status cache").format(ms=elapsed_ms), 8_000)
+        self._pump_replay_queue()
 
     # ------------------------------------------------------------------
     # Exports
@@ -991,11 +1141,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self.result is None:
             return
-        if self.workflow.phase in (
-            WorkflowPhase.REPLACEMENT_DECISION,
-            WorkflowPhase.SPLICE_ANALYSIS,
-            WorkflowPhase.FULL_REANALYSIS,
-        ):
+        if self.workflow.phase in WORKFLOW_BUSY_PHASES:
             return  # a splice decision or fresh evidence pass is in progress
         res = self.result
         stem = export_stem_prefix(
@@ -1028,7 +1174,7 @@ class MainWindow(QMainWindow):
         # receipt — it never re-derives what was written.
         receipt = write_take(res, stem, signal=archive_signal, options=options)
         if receipt.failed:
-            if receipt.pdf_status in ("missing_tool", "failed"):
+            if receipt.pdf_status in (PDF_MISSING_TOOL, PDF_FAILED):
                 self._show_export_warning(ExportWarning("pdf", receipt.warning_detail("pdf")))
             else:
                 detail = receipt.warning_detail("export")
@@ -1148,9 +1294,17 @@ class MainWindow(QMainWindow):
                 row = snapshot.sessions[-1]
                 status_bar(self).showMessage(
                     tr("ui coherence session verdict").format(
-                        suspects=row["suspects"],
-                        checked=row["checked"],
-                        takes=row["takes"],
+                        suspects=agreed_count(
+                            row["suspects"], "unit suspect one", "unit suspect many"
+                        ),
+                        checked=agreed_count(
+                            row["checked"],
+                            "unit audited note one",
+                            "unit audited note many",
+                        ),
+                        takes=agreed_count(
+                            row["takes"], "unit take one", "unit take many"
+                        ),
                     ),
                     10_000,
                 )
@@ -1190,14 +1344,8 @@ class MainWindow(QMainWindow):
         """
         res = outcome.result
         self.result = res
-        self.live.signal = outcome.signal
-        self.live.automatic_signal = (
-            outcome.signal.copy() if outcome.signal is not None else None
-        )
-        self.live.automatic_result = outcome.detached
+        self.live.publish_reading(outcome)
         self.audio.clear()
-        self.source_path = "live"
-        self.live.accuracy_target = "results"
         # export FIRST: presentation must not prevent the take's artifacts
         self.stop_playback()
         self._restage_sources()
@@ -1207,10 +1355,12 @@ class MainWindow(QMainWindow):
             self.show_error(str(e), timeout=8_000)
         # a reading without a tempo or a key names that absence rather than
         # raising inside the queued slot that applies it
-        bpm = res.tempo.bpm if res.tempo is not None else "—"
+        bpm = format_number(res.tempo.bpm, 0) if res.tempo is not None else "—"
         key = key_fact_text(res.key)
         status_bar(self).showMessage(
-            tr("ui status live ready").format(bpm=bpm, key=key, n=len(res.notes)),
+            tr("ui status live ready").format(
+                bpm=bpm, key=key, count=note_count(len(res.notes))
+            ),
             12_000,
         )
 
@@ -1238,15 +1388,18 @@ class MainWindow(QMainWindow):
         streams on one device is a failure, and the card's timer must stop
         with the capture it feeds.
         """
-        card = self.page_home.calibration_card
-        if card.isVisible() or self._calibration_mic.running or self._calibration_timer.isActive():
-            card.setVisible(False)
+        if (
+            self.page_home.calibration_open()
+            or self._calibration_mic.running
+            or self._calibration_timer.isActive()
+        ):
+            self.page_home.close_calibration_card()
             self._on_calibrate_toggled(False)
 
     def _on_calibrate_toggled(self, on: bool) -> None:
         """The card's open/close starts/stops the round collector AND its mic."""
         if on:
-            self.page_home.calibration_card.start()
+            self.page_home.start_calibration_card()
             self._calibration_hold.rearm()
             self._start_calibration_capture()
             self._calibration_timer.start()
@@ -1285,7 +1438,7 @@ class MainWindow(QMainWindow):
         """Drop the CARD's mic (the take's own thread is never touched)."""
         self._calibration_mic.stop()
         self._calibration_hold.rearm()
-        self.page_home.calibration_card.set_driver_effects(False)
+        self.page_home.set_calibration_driver_effects(False)
 
     def _on_calibration_pitch(self, t: float, hz: float) -> None:
         """The card's own capture: one of the two pitch feeds."""
@@ -1298,11 +1451,10 @@ class MainWindow(QMainWindow):
         read before dropping it; no second read of a dead thread here.
         """
         self._calibration_hold.rearm()
-        card = self.page_home.calibration_card
-        if card.isVisible():
+        if self.page_home.calibration_open():
             self._calibration_timer.stop()
-            card.set_driver_effects(False)
-            card.set_error(msg, failure_key)
+            self.page_home.set_calibration_driver_effects(False)
+            self.page_home.set_calibration_error(msg, failure_key)
 
     def _calibration_feed_tick(self) -> None:
         """Feed the armed round a pitch only once the note has HELD.
@@ -1311,15 +1463,14 @@ class MainWindow(QMainWindow):
         held pitch is evidence for the round. The hold rule keeps the seam
         frame of a note change from counting.
         """
-        card = self.page_home.calibration_card
-        if not card.isVisible():
+        if not self.page_home.calibration_open():
             return
         now = time.monotonic()
-        card.set_heard(self._calibration_hold.heard(now))
+        self.page_home.set_calibration_heard(self._calibration_hold.heard(now))
         hz = self._calibration_hold.held(now)
         if hz is None:
             return
-        if card.feed(hz):
+        if self.page_home.feed_calibration(hz):
             self._calibration_hold.rearm()
 
     def _pump_replay_queue(self) -> None:
@@ -1327,16 +1478,21 @@ class MainWindow(QMainWindow):
 
         A replay's real-time DSP (the same `LiveCapture` -> YIN ->
         segmenter cost as a capture) competes with the LIVE capture's
-        drain thread when both run. The CONTROLLER owns the queue and the
-        decision (its `pump_replay` reads the adapter's facts: capture
-        timer, worker thread); this adapter only applies — start the
-        named worker, re-pump from `on_stop_live` and from the worker's
-        own `finished` signal.
+        drain thread and with a file-analysis QThread when both run. The
+        CONTROLLER owns the queue and the decision (its `pump_replay` reads
+        the adapter's facts: capture timer, worker thread); this adapter only
+        applies — start the named worker, re-pump from `on_stop_live`, from
+        the replay's own `finished` signal and from the analysis thread's.
         """
         if replay_blocked(
             self.workflow.phase,
             signal_thread_running=self._signal_analysis_thread is not None,
         ):
+            return
+        # The workflow becomes IDLE when it ACCEPTS the completion, which can
+        # be before the QThread has returned from run(). A replay started in
+        # that window would compete with the analysis's DSP.
+        if self.analyze_thread is not None and self.analyze_thread.isRunning():
             return
         capture_running = (
             self.live_session.thread is not None
@@ -1358,8 +1514,16 @@ class MainWindow(QMainWindow):
         self._replay_worker.start()
 
     def _on_replay_worker_finished(self) -> None:
-        """One replay ended: tell the controller, try the next queued one."""
+        """One replay ended: tell the controller, then run or resume the queue."""
         self.take_ctl.replay_finished()
+        pending = self._pending_analysis_path
+        self._pending_analysis_path = None
+        if pending is not None:
+            # The wait is over: drop its line before the page takes over. The
+            # stopped replay is no longer on the DSP, so the file analysis may
+            # start; its own completion/failure re-pumps the queue.
+            status_bar(self).clearMessage()
+            self.start_analysis(pending)
         self._pump_replay_queue()
 
     def _finish_phrase_replacement(self, replacement_result, signal_bytes: bytes) -> None:
@@ -1376,9 +1540,7 @@ class MainWindow(QMainWindow):
             return
         first, last = context.first, context.last
         self.live.record_audio = context.record_audio
-        self.page_live.set_replacement_mode(False)
-        self.page_results.set_replacement_active(False)
-        self.page_results.set_replacement_analyzing(True)
+        self._apply_replacement_transition(self.workflow.replacement_transition())
         self.live.last_take_notes = []
         try:
             from ..core.edits import splice_phrase
@@ -1399,30 +1561,20 @@ class MainWindow(QMainWindow):
                 original.notes[last].end + delta,
             )
         except Exception as error:
-            transition = self.workflow.fail_replacement(context.token)
-            if transition is not None and transition.replacement is not None:
-                self._apply_edit_state(transition.replacement.before)
-                self.live.record_audio = transition.replacement.record_audio
-            self.page_results.set_replacement_analyzing(False)
-            self.show_error(tr("err replacement failed").format(e=error), timeout=8_000)
-            self._pump_replay_queue()
+            self._apply_replacement_transition(
+                self.workflow.fail_replacement(context.token), error=str(error)
+            )
             return
 
         if not self.workflow.set_splice_window(context.token, phrase_window):
-            transition = self.workflow.fail_replacement(context.token)
-            if transition is not None and transition.replacement is not None:
-                self._apply_edit_state(transition.replacement.before)
-                self.live.record_audio = transition.replacement.record_audio
-            self.page_results.set_replacement_analyzing(False)
-            self._pump_replay_queue()
+            self._apply_replacement_transition(self.workflow.fail_replacement(context.token))
             return
         self.result = original
         self.live.signal = original_signal
         self.take_ctl.set_signal(original_signal.tobytes())
         self._restage_sources()
         self.show_result(original, original_signal)
-        self.page_results.label_play_pos.setText(tr("ui replacement analyzing"))
-        self.page_results.set_replacement_analyzing(True)
+        self._apply_replacement_transition(self.workflow.replacement_transition())
         self._clear_reading_diff()
         worker = SignalAnalysisThread(merged_signal, original.sr, source="live")
         self._signal_analysis_thread = worker
@@ -1471,7 +1623,6 @@ class MainWindow(QMainWindow):
         if worker is not None and self._signal_analysis_thread is worker:
             self._signal_analysis_thread = None
         result.source = transition.replacement.source.source
-        self.page_results.set_replacement_analyzing(False)
         invalidate_breakdown(result)
         self.live.last_take_notes = []
         self.stop_playback()
@@ -1482,8 +1633,8 @@ class MainWindow(QMainWindow):
         self.cache_signal(result.source, spliced)
 
         self._restage_sources()
-        self.page_results.set_replacement_pending(True)
         self.show_result(result, self.live.signal)
+        self._apply_replacement_transition(transition)
         status_bar(self).showMessage(tr("ui replacement pending"), 8_000)
         # Nothing is exported and no stale pre-decision replay may run
         # before the singer keeps or cancels the splice.
@@ -1493,58 +1644,86 @@ class MainWindow(QMainWindow):
         transition = self.workflow.resolve_replacement(accept=True)
         if transition is None or transition.resolution is None or self.result is None:
             return
-        resolution = transition.resolution
-        self.page_results.set_replacement_pending(False)
-        if resolution.record_history:
-            self.edits.record(resolution.replacement.before)
-            self.result.manual_pitch_corrections = True
-            if self.live.automatic_result is None:
-                before = resolution.replacement.before.result
-                automatic_result = copy.copy(before)
-                automatic_result.notes = [copy.copy(note) for note in before.notes]
-                automatic_result.manual_pitch_corrections = False
-                self.live.automatic_result = automatic_result
-            if (
-                self.live.automatic_signal is None
-                and resolution.replacement.before.signal is not None
-            ):
-                self.live.automatic_signal = np.asarray(
-                    resolution.replacement.before.signal, dtype=np.float32
-                ).copy()
-        self._sync_edit_history()
-        status_bar(self).showMessage(
-            tr("ui replacement accepted").format(n=len(self.result.notes)), 8_000
-        )
-        self._pump_replay_queue()
+        self._apply_replacement_transition(transition)
 
     def _on_cancel_replacement(self) -> None:
         """Refuse the splice: the take returns to what it was."""
         transition = self.workflow.resolve_replacement(accept=False)
         if transition is None or transition.resolution is None:
             return
-        self.page_results.set_replacement_pending(False)
-        self._apply_edit_state(transition.resolution.replacement.before)
-        self._sync_edit_history()
-        status_bar(self).showMessage(tr("ui replacement cancelled"), 6_000)
-        self._pump_replay_queue()
+        self._apply_replacement_transition(transition, status_key="ui replacement cancelled")
 
     def _abandon_pending_replacement(self) -> None:
-        """Drop an unaccepted splice silently, restoring the take it edited.
+        """Decide then apply an unaccepted splice (the live start path)."""
+        self._apply_abandoned_replacement(self.workflow.abandon_replacement())
 
-        A pending decision belongs to its take: a NEW take (or a new file
-        analysis) abandons it — the pre-replacement state is restored
-        WITHOUT refilling the views (the caller is on its way elsewhere)
-        and the edit history is untouched (nothing was ever applied).
+    def _apply_abandoned_replacement(self, transition: WorkflowTransition | None) -> None:
+        """Apply an ALREADY decided abandonment to the page and live state.
+
+        This never calls `abandon_replacement` itself: a file start receives
+        the resolution from the same workflow call that accepted the new run,
+        so applying it twice would lose the transition.
         """
-        transition = self.workflow.abandon_replacement()
-        if transition is None or transition.resolution is None:
+        self._apply_replacement_transition(transition)
+
+    def _apply_replacement_transition(
+        self,
+        transition: WorkflowTransition | None,
+        *,
+        error: str | None = None,
+        status_key: str | None = None,
+    ) -> None:
+        """The ONE place a replacement transition reaches the pages and take.
+
+        `transition.replacement_view` drives all four page facts in one order;
+        a resolution then accepts the splice into history, restores the saved
+        take, or abandons it without showing it again.
+        """
+        if transition is None:
             return
-        self.page_results.set_replacement_pending(False)
-        self.page_results.set_replacement_active(False)
-        self.page_results.set_replacement_analyzing(False)
-        self.page_live.set_replacement_mode(False)
-        self.live.record_audio = transition.resolution.replacement.record_audio
-        self._apply_edit_state(transition.resolution.replacement.before, show=False)
+        view = transition.replacement_view
+        if view is not None:
+            self.page_results.set_replacement_active(view.active)
+            self.page_results.set_replacement_pending(view.pending)
+            self.page_results.set_replacement_analyzing(view.analyzing)
+            self.page_live.set_replacement_mode(view.live_mode)
+        resolution = transition.resolution
+        if resolution is None:
+            return
+        replacement = resolution.replacement
+        self.live.record_audio = replacement.record_audio
+        if resolution.record_history:
+            self.edits.record(replacement.before)
+            if self.result is not None:
+                self.result.manual_pitch_corrections = True
+            if self.live.automatic_result is None:
+                before = replacement.before.result
+                automatic_result = copy.copy(before)
+                automatic_result.notes = [copy.copy(note) for note in before.notes]
+                automatic_result.manual_pitch_corrections = False
+                self.live.automatic_result = automatic_result
+            if self.live.automatic_signal is None and replacement.before.signal is not None:
+                self.live.automatic_signal = np.asarray(
+                    replacement.before.signal, dtype=np.float32
+                ).copy()
+            self._sync_edit_history()
+            if self.result is not None:
+                status_bar(self).showMessage(
+                    tr("ui replacement accepted").format(count=note_count(len(self.result.notes))),
+                    8_000,
+                )
+            self._pump_replay_queue()
+            return
+        if resolution.show_restored_state:
+            self._apply_edit_state(replacement.before)
+            self._sync_edit_history()
+            if error is not None:
+                self.show_error(tr("err replacement failed").format(e=error), timeout=8_000)
+            if status_key is not None:
+                status_bar(self).showMessage(tr(status_key), 6_000)
+            self._pump_replay_queue()
+            return
+        self._apply_edit_state(replacement.before, show=False)
 
     def on_audition_replacement(self) -> None:
         """Play the re-sung phrase, as the spliced take will sound there."""
@@ -1888,19 +2067,7 @@ class MainWindow(QMainWindow):
             return
         if worker is not None and self._signal_analysis_thread is worker:
             self._signal_analysis_thread = None
-        replacement = transition.replacement
-        self.page_results.set_replacement_analyzing(False)
-        self.page_results.set_replacement_active(False)
-        self.page_live.set_replacement_mode(False)
-        self._clear_reading_diff()
-        self.live.record_audio = replacement.record_audio
-        self._apply_edit_state(replacement.before)
-        self.show_result(replacement.source, replacement.signal)
-        self.take_ctl.set_signal(
-            replacement.signal.tobytes() if replacement.signal is not None else b""
-        )
-        self.show_error(tr("err replacement failed").format(e=error), timeout=8_000)
-        self._pump_replay_queue()
+        self._apply_replacement_transition(transition, error=error)
 
     def on_correct_note(self, index: int, midi: int) -> None:
         """Correct one selected note and publish its committed take state."""
@@ -1959,10 +2126,15 @@ class MainWindow(QMainWindow):
         if not indices:
             return
         try:
+            deleted = len(indices)
             self._publish_note_edit(
                 DeleteNotesIntent(indices=tuple(indices)),
-                acknowledgement_key="ui status notes deleted",
-                n=len(indices),
+                acknowledgement_key=(
+                    "ui status notes deleted one"
+                    if deleted == 1
+                    else "ui status notes deleted"
+                ),
+                n=deleted,
             )
         except Exception as error:
             self.show_error(tr("err note deletion failed").format(e=error), timeout=8_000)
@@ -1984,14 +2156,13 @@ class MainWindow(QMainWindow):
         )
         if replacement is None:
             return
-        self.page_results.set_replacement_active(True)
         try:
             self.on_start_live()
         except Exception as error:
             self._cancel_phrase_replacement(str(error))
             return
         self.live.record_audio = replacement.record_audio
-        self.page_live.set_replacement_mode(True)
+        self._apply_replacement_transition(self.workflow.replacement_transition())
         self.page_live.announce(tr("ui replacement prompt"))
 
     def on_finish_phrase_replacement(self) -> None:
@@ -2045,19 +2216,7 @@ class MainWindow(QMainWindow):
         transition = self.workflow.fail_replacement(context.token) if context else None
         if transition is None or transition.replacement is None:
             return
-        replacement = transition.replacement
-        self.page_live.set_replacement_mode(False)
-        self.page_results.set_replacement_analyzing(False)
-        self.page_results.set_replacement_active(False)
-        self._clear_reading_diff()
-        self.live.record_audio = replacement.record_audio
-        self._apply_edit_state(replacement.before, show=False)
-        self.take_ctl.set_signal(
-            replacement.signal.tobytes() if replacement.signal is not None else b""
-        )
-        self.show_result(replacement.source, replacement.signal)
-        self.show_error(tr("err replacement failed").format(e=error), timeout=8_000)
-        self._pump_replay_queue()
+        self._apply_replacement_transition(transition, error=error)
 
     def _announce_regression(self, snapshot=None) -> None:
         """Warn when the real-time health DEGRADED against the previous week.
@@ -2087,8 +2246,11 @@ class MainWindow(QMainWindow):
         A replay costs the take's duration (real-time delivery): closing
         the app must break its wait loop (`stop()`), never join a running
         capture for the whole take again — and never leave a worker thread
-        keeping the process alive after the window is gone.
+        keeping the process alive after the window is gone. A file request
+        waiting for that replay is cancelled HERE, before `stop()` can make
+        its `finished` slot start pYIN on a window that is already closing.
         """
+        self._pending_analysis_path = None
         worker = self._replay_worker
         if worker is not None:
             worker.stop()
@@ -2113,7 +2275,7 @@ class MainWindow(QMainWindow):
         """Start/stop the click; the spin box follows the same state."""
         self.page_live.set_bpm_enabled(on)
         if on:
-            self.page_live.clicks.start()
+            self.page_live.start_clicker()
             # the take's live grid (published by LiveTake) seeds the tempo
             bpm = self.live.grid.bpm
             if bpm and bpm != 120.0:
@@ -2125,7 +2287,7 @@ class MainWindow(QMainWindow):
             if self.metronome is not None:
                 self.metronome.stop()
                 self.metronome = None
-            self.page_live.clicks.stop()
+            self.page_live.stop_clicker()
             self.page_live.show_beat("")
 
     def on_metronome_bpm_changed(self, bpm: int) -> None:
@@ -2144,7 +2306,7 @@ class MainWindow(QMainWindow):
             self.metronome.bpm = bpm
 
     def _on_metronome_beat(self, beat: int, accent: bool) -> None:
-        self.page_live.clicks.play(accent)
+        self.page_live.play_beat_click(accent)
         self.page_live.show_beat(tr("ui beat count").format(beat=beat))
 
     # ------------------------------------------------------------------
@@ -2222,14 +2384,13 @@ class MainWindow(QMainWindow):
         """The card's own capture: name its endpoint's chain only if it applied."""
         thread = self._calibration_mic.thread
         name = thread.device_name if thread is not None else ""
-        self.page_home.calibration_card.set_driver_effects(
+        self.page_home.set_calibration_driver_effects(
             not raw and driver_fx.driver_effects_active(name)
         )
 
     def _on_finder_capture_opened(self, raw: bool) -> None:
         """The finder's capture: a raw open already bypassed the chain."""
-        thread = self.page_finder.thread
-        name = thread.device_name if thread is not None else ""
+        name = self.page_finder.capture_endpoint_name()
         self.page_finder.set_driver_effects(not raw and driver_fx.driver_effects_active(name))
 
     def on_open_finder(self) -> None:
@@ -2249,15 +2410,6 @@ class MainWindow(QMainWindow):
             if note.start <= t < note.end:
                 return note.midi
         return None
-
-    def _refresh_expected_note(self, t: float) -> None:
-        expected = self._expected_midi(t)
-        if expected is None:
-            self.page_live.label_expected.setText(tr("ui expected none"))
-        else:
-            self.page_live.label_expected.setText(
-                tr("ui expected note").format(note=note_display_pair(expected))
-            )
 
     # ------------------------------------------------------------------
     # Drag & drop

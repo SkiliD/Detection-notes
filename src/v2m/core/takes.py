@@ -22,10 +22,20 @@ must not import the engraving stack.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
+
+from .reading_rules import (
+    InvalidReading,
+    declared_duration,
+    declared_tempo,
+    note_row,
+    reported_n_notes,
+)
 
 # Where live takes land: one folder for every live export, one sub-folder per
 # take (timestamped, so no two takes can collide). ONE owner: the export
@@ -160,6 +170,250 @@ def take_dir_stem(take_dir: Path) -> str | None:
     """
     name = Path(take_dir).name
     return name if parse_take_name(name) else None
+
+
+# The preview keeps every note up to this count; beyond it, the curve is
+# sampled down so a long take cannot make the home page paint thousands of
+# segments. The report's note count and duration stay untouched.
+PREVIEW_LIMIT = 240
+# A practice week with more named entries than this is not summarised: the
+# block would otherwise make the home page read an unbounded archive.
+WEEK_ENTRY_LIMIT = 40
+
+
+@dataclass(frozen=True)
+class TakePoint:
+    """One valid note of a take's preview, read from its exported report."""
+
+    start_s: float
+    end_s: float
+    midi: int
+
+
+@dataclass(frozen=True)
+class TakeSummary:
+    """One archived take reduced to what a list prints and reopens.
+
+    The report's schema is read HERE, once, so a view never decodes JSON
+    fields itself; `audio` is None when the take was recorded without a WAV
+    (the recording boxes is a user choice), and the row then keeps its facts
+    without promising a file.
+    """
+
+    stem: str
+    moment: dt.datetime
+    notes: int
+    duration: float
+    audio: Path | None
+    bpm: float | None = None
+    preview: tuple[TakePoint, ...] = ()
+
+
+@dataclass(frozen=True)
+class WeekSummary:
+    """The latest practice week: Monday to Sunday of the newest take."""
+
+    monday: dt.date
+    sunday: dt.date
+    takes: int
+    notes: int
+    seconds: float
+
+
+@dataclass(frozen=True)
+class HomeArchive:
+    """The home page's one archive read: latest takes and their week."""
+
+    takes: tuple[TakeSummary, ...]
+    week: WeekSummary | None
+
+
+def _summary_moment(stem: str) -> dt.datetime | None:
+    """The clock a take name minted, or None for a name no calendar wrote.
+
+    `parse_take_name` checks the SHAPE only (a hand-made but well-formed name
+    still parses), so the calendar is read here too.
+    """
+    stamp = parse_take_name(stem)
+    if stamp is None:
+        return None
+    try:
+        return dt.datetime.strptime("".join(stamp), "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+
+
+def _sample_preview(points: list[TakePoint]) -> tuple[TakePoint, ...]:
+    """Keep every point up to the limit, else evenly sample the list.
+
+    For more than `PREVIEW_LIMIT` points the first and last stay, with 238
+    evenly spaced points between them. The step `(n - 1) / 239` is greater
+    than one, so the rounded indices are strictly increasing and unique.
+    """
+    total = len(points)
+    if total <= PREVIEW_LIMIT:
+        return tuple(points)
+    return tuple(
+        points[round(i * (total - 1) / (PREVIEW_LIMIT - 1))]
+        for i in range(PREVIEW_LIMIT)
+    )
+
+
+def _preview_from(report: dict) -> tuple[TakePoint, ...]:
+    """The report's valid preview points, in order; bad notes are skipped.
+
+    Each row goes through the shared frozen-format rule (`reading_rules`),
+    so the preview accepts exactly the rows the other readers accept.
+    """
+    raw = report.get("notes")
+    if not isinstance(raw, list):
+        return ()
+    points: list[TakePoint] = []
+    for entry in raw:
+        try:
+            row = note_row(entry)
+        except InvalidReading:
+            continue
+        points.append(TakePoint(start_s=row.start_s, end_s=row.end_s, midi=row.midi))
+    return _sample_preview(points)
+
+
+def _archive_folders(base: Path) -> list[tuple[Path, str]]:
+    """Take folders under `base`, newest first, with their stems."""
+    try:
+        folders = sorted(
+            (folder for folder in base.iterdir() if folder.is_dir()),
+            key=lambda folder: folder.name,
+            reverse=True,
+        )
+    except OSError:
+        return []
+    listed: list[tuple[Path, str]] = []
+    for folder in folders:
+        stem = take_dir_stem(folder)
+        if stem is not None:
+            listed.append((folder, stem))
+    return listed
+
+
+def _read_summary(folder: Path, stem: str) -> TakeSummary | None:
+    """One readable take's summary, with BPM and preview; else None."""
+    moment = _summary_moment(stem)
+    if moment is None:
+        return None
+    report = read_report(report_path(folder / stem))
+    if report is None:
+        return None
+    notes = reported_n_notes(report)
+    if notes is None:
+        return None
+    try:
+        seconds = declared_duration(report)
+    except InvalidReading:
+        return None
+    audio = stem_path(folder / stem, ".wav")
+    return TakeSummary(
+        stem=stem,
+        moment=moment,
+        notes=notes,
+        duration=seconds,
+        audio=audio if audio.exists() else None,
+        bpm=declared_tempo(report),
+        preview=_preview_from(report),
+    )
+
+
+def recent_takes(root: str | Path | None = None, limit: int = 6) -> list[TakeSummary]:
+    """The latest archived takes that still have a readable report.
+
+    Newest first from the directory names (the take stems sort by their own
+    timestamp). A stray folder, a hand-edited date or a folder without its
+    JSON is skipped rather than guessed: a summary that prints wrong facts is
+    worse than a shorter list. `limit` bounds the walk, and a limit below one
+    returns nothing — an empty list is a fact, one row is a bug.
+    """
+    if limit <= 0:
+        return []
+    base = Path(root) if root is not None else LIVE_TAKES_DIR
+    rows: list[TakeSummary] = []
+    for folder, stem in _archive_folders(base):
+        if _summary_moment(stem) is None:
+            continue
+        summary = _read_summary(folder, stem)
+        if summary is None:
+            continue
+        rows.append(summary)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def home_archive(limit: int = 6, root: str | Path | None = None) -> HomeArchive:
+    """One archive read for the home page: latest takes and their week.
+
+    The folder is listed once. The reports of the first readable takes are
+    read (remembering every attempted folder, unreadable included), then the
+    other named entries of that newest take's Monday-to-Sunday week are read
+    once each. More than `WEEK_ENTRY_LIMIT` named entries in the week drop the
+    summary without reading any extra report; only readable reports count in
+    the sums, and an empty week has no summary.
+    """
+    if limit <= 0:
+        return HomeArchive(takes=(), week=None)
+    base = Path(root) if root is not None else LIVE_TAKES_DIR
+    entries: list[tuple[Path, str, dt.datetime]] = []
+    for folder, stem in _archive_folders(base):
+        moment = _summary_moment(stem)
+        if moment is not None:
+            entries.append((folder, stem, moment))
+
+    rows: list[TakeSummary] = []
+    summaries: dict[Path, TakeSummary] = {}
+    attempted: set[Path] = set()
+    for folder, stem, _moment in entries:
+        attempted.add(folder)
+        summary = _read_summary(folder, stem)
+        if summary is None:
+            continue
+        rows.append(summary)
+        summaries[folder] = summary
+        if len(rows) >= limit:
+            break
+    taken = tuple(rows)
+    if not taken:
+        return HomeArchive(takes=taken, week=None)
+
+    newest_date = taken[0].moment.date()
+    monday = newest_date - dt.timedelta(days=newest_date.weekday())
+    sunday = monday + dt.timedelta(days=6)
+    week_entries = [
+        (folder, stem)
+        for folder, stem, moment in entries
+        if monday <= moment.date() <= sunday
+    ]
+    if len(week_entries) > WEEK_ENTRY_LIMIT:
+        return HomeArchive(takes=taken, week=None)
+
+    week_rows: list[TakeSummary] = []
+    for folder, stem in week_entries:
+        if folder in attempted:
+            summary = summaries.get(folder)
+        else:
+            summary = _read_summary(folder, stem)
+        if summary is not None:
+            week_rows.append(summary)
+    if not week_rows:
+        return HomeArchive(takes=taken, week=None)
+    return HomeArchive(
+        takes=taken,
+        week=WeekSummary(
+            monday=monday,
+            sunday=sunday,
+            takes=len(week_rows),
+            notes=sum(row.notes for row in week_rows),
+            seconds=sum(row.duration for row in week_rows),
+        ),
+    )
 
 
 def automatic_reading_dir(take_dir: str | Path) -> Path:

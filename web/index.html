@@ -3,20 +3,22 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <!-- The page loads everything from its own folder and ONE blob: — the
-         audio worklet’s module, built in memory (`app.js`). No CDN, no inline
-         script, no eval: the policy stays `'self'` plus that blob, and
-         `web/test/csp.test.mjs` drives the page to prove no violation is
-         logged. It must sit BEFORE the resources it governs.
+    <!-- The page loads everything from its own folder, ONE blob: — the audio
+         worklet’s module, built in memory (`capture.js`; its source is
+         `tap.js`) — and talks to the opt-in loopback companion at exactly one
+         origin (`connect-src`, `companion.js`). No CDN, no inline script, no
+         eval: the policy stays `'self'` plus that blob and that loopback
+         origin, and `web/test/csp.test.mjs` drives the page to prove no
+         violation is logged. It must sit BEFORE the resources it governs.
          NB: frame-ancestors is NOT here on purpose — browsers ignore it in a
          <meta> (only an HTTP header carries it), and a directive that does
          nothing is a false sense of safety; a server that ships this page
          should send `frame-ancestors 'self'` as a header. -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
+      content="default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' http://127.0.0.1:8765; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
-    <title>Voix → MIDI — le direct</title>
+    <title>Voix → MIDI : le direct</title>
     <link rel="stylesheet" href="style.css" />
     <!-- The theme must sit on the page before the first paint (see the file’s
          own comment). External, so the policy above needs no inline exception. -->
@@ -26,135 +28,148 @@
     <header class="masthead">
       <div class="wrap">
         <h1 data-i18n="title">Voix → MIDI</h1>
-        <p class="deck" data-i18n="deck">Chantez une phrase ; les notes s’écrivent en direct.</p>
+        <p class="deck" data-i18n="deck">Chantez une phrase. Les notes s’écrivent en direct.</p>
         <div class="tools">
           <button id="theme" class="link" type="button" data-i18n-aria="theme_aria"></button>
           <button id="lang" class="link" type="button">EN</button>
+          <button id="help" class="link" type="button" data-i18n="help" data-i18n-aria="help_aria" aria-controls="guide" aria-expanded="false">Aide</button>
         </div>
       </div>
     </header>
 
     <main class="wrap">
-      <!-- A tutorial that costs a singer who knows the page no height: one
-           summary line, and the five steps behind it. It sits FIRST because a
-           first visit needs the order of operations before the buttons. -->
-      <details class="guide">
+      <div class="live">
+        <section class="take" aria-labelledby="take-title">
+          <h2 id="take-title" data-i18n="take">La prise</h2>
+          <div class="transport">
+            <div class="actions">
+              <button id="record" class="primary" type="button" data-i18n="record">Chanter</button>
+              <button id="stop" class="link-quiet" type="button" data-i18n="stop" disabled>Arrêter</button>
+              <label class="file">
+                <input id="file" type="file" accept="audio/*" />
+                <span data-i18n="file">Analyser un fichier</span>
+              </label>
+              <button id="demo" class="link-quiet" type="button" data-i18n="demo">Démonstration</button>
+            </div>
+            <!-- The status is a live state, not a label: app.js owns it through
+                 setStatus(), so it carries no data-i18n to be overwritten by the
+                 generic language scan. -->
+            <p id="status" class="status" role="status">Micro arrêté.</p>
+            <!-- Opt-in desktop analysis: unchecked on every visit (never
+                 stored), and it only asks the companion once a take exists. -->
+            <label class="companion">
+              <input id="companion" type="checkbox" />
+              <span data-i18n="companion_enable">Analyse via le companion (v2m serve)</span>
+            </label>
+            <button id="companion-retry" class="link-quiet" type="button" data-i18n="companion_retry" hidden>Réessayer</button>
+            <p id="companion-status" class="status companion-status" role="status" hidden></p>
+          </div>
+        </section>
+
+        <section class="roll-section">
+          <h2 data-i18n="roll">Le direct</h2>
+          <div class="roll-frame">
+            <canvas
+              id="roll"
+              height="220"
+              data-i18n-aria="roll_aria"
+              aria-label="Le direct : la hauteur des notes dans le temps ; flèches : avancer ou reculer d’une seconde."
+            ></canvas>
+          </div>
+          <p id="example" class="example" hidden>Exemple — la démonstration. Chantez pour commencer.</p>
+          <p id="clock" class="roll-clock" hidden>
+            <span id="clock-pos">0:00.0</span>
+            <span class="clock-sep">/</span>
+            <span id="clock-total">0:00.0</span>
+          </p>
+          <div class="hints">
+            <p data-i18n="hint_space">Espace : écouter, puis arrêter.</p>
+            <p data-i18n="hint_seek">Cliquez sur le graphique, ou utilisez les flèches : écoutez à partir de cette seconde.</p>
+          </div>
+        </section>
+
+        <section id="readout" class="readout">
+          <!-- The note name IS the announcement. The Hz line beside it moves on
+               every frame, so it sits outside this polite live region: a reader
+               would hear a hundred numbers over the music. -->
+          <p id="note" class="note" aria-live="polite" aria-atomic="true"></p>
+          <p id="hz" class="hz"></p>
+          <span class="meter-label" data-i18n="level" aria-hidden="true">Niveau</span>
+          <div class="meter" aria-hidden="true"><div id="level" class="meter-fill"></div></div>
+        </section>
+
+      </div>
+
+      <div class="sheet">
+          <section class="notes-section">
+          <div class="notes-head">
+            <h2 data-i18n="notes">Notes</h2>
+            <div class="notes-actions">
+              <button id="listen" class="link-quiet" type="button" disabled data-i18n="listen">Écouter la prise</button>
+              <button id="voice" class="link-quiet" type="button" disabled data-i18n="listen_voice">Voix + piano</button>
+              <button id="export" type="button" disabled data-i18n="export">Exporter le MIDI</button>
+              <button id="bundle" class="link-quiet" type="button" disabled data-i18n="bundle">Tout télécharger (.zip)</button>
+            </div>
+          </div>
+          <div class="balance-row">
+            <span class="balance-end" data-i18n="balance_piano">Piano</span>
+            <input
+              id="balance"
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value="50"
+              data-i18n-aria="balance"
+            />
+            <span class="balance-end" data-i18n="balance_voice">Voix</span>
+            <button id="balance-reset" class="balance-reset" type="button" data-i18n="balance_reset">Réinitialiser</button>
+          </div>
+          <div id="notes-table" class="table-scroll" tabindex="0">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col" data-i18n="col_start">Début</th>
+                  <th scope="col" data-i18n="col_dur">Durée</th>
+                  <th scope="col" data-i18n="col_note">Note</th>
+                  <th scope="col" data-i18n="col_cents">Cents</th>
+                  <th scope="col" data-i18n="col_voice">Voix</th>
+                </tr>
+              </thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <p id="intonation" class="intonation" hidden></p>
+          <p id="registers" class="intonation" hidden></p>
+          <p id="position" class="intonation" hidden></p>
+          <p id="empty" class="fineprint">Votre prise s’écrira ici, une ligne par note.</p>
+        </section>
+
+      </div>
+
+      <details id="guide" class="guide">
         <summary data-i18n="guide_title">Prise en main</summary>
         <ol class="guide-steps">
-          <!-- The first step says "sing", which a newcomer cannot do before
-               hearing anything: the step carries its own demo entrance, so an
-               example is one click from the instruction instead of a hunt for
-               the transport below. The sentence keeps `data-i18n` on its own
-               span, because the label lives beside it, not around it. -->
           <li>
             <span data-i18n="guide_1">Appuyez sur « Chanter », autorisez le micro et chantez une phrase. « Arrêter » referme le micro ; la prise reste affichée.</span>
             <button id="guide-demo" class="guide-link" type="button" data-i18n="guide_demo">Entendre un exemple</button>
           </li>
           <li data-i18n="guide_2">Sans micro, « Démonstration » charge un exemple. « Analyser un fichier » lit un WAV, MP3 ou M4A.</li>
-          <li data-i18n="guide_3">Le direct montre la hauteur dans le temps ; le tableau détaille chaque note (début, durée, note, cents, doute).</li>
-          <li data-i18n="guide_4">« Écouter la prise » rejoue les notes. « Voix + piano » superpose la voix et l’accompagnement ; le curseur règle l’équilibre.</li>
+          <li data-i18n="guide_3">Le direct montre la hauteur dans le temps ; le tableau détaille chaque note.</li>
+          <li data-i18n="guide_4">« Écouter la prise » rejoue les notes. « Voix + piano » ajoute l’accompagnement ; le curseur règle l’équilibre.</li>
           <li data-i18n="guide_5">« Exporter le MIDI » écrit un fichier MIDI. « Tout télécharger (.zip) » ajoute l’audio, notes.json et une notice.</li>
         </ol>
         <p class="fineprint" data-i18n="guide_note">La démonstration rejoue une prise préparée, pas votre voix.</p>
         <p class="guide-print">
           <button id="print" class="guide-link" type="button" data-i18n="guide_print">Imprimer la page</button>
+          <button id="guide-close" class="guide-link" type="button" data-i18n="guide_close">Fermer</button>
         </p>
       </details>
 
-      <section class="take" aria-labelledby="take-title">
-        <h2 id="take-title" data-i18n="take">La prise</h2>
-        <div class="transport">
-          <div class="actions">
-            <button id="record" class="primary" type="button" data-i18n="record">Chanter</button>
-            <button id="stop" type="button" data-i18n="stop" disabled>Arrêter</button>
-            <label class="file">
-              <input id="file" type="file" accept="audio/*" />
-              <span data-i18n="file">Analyser un fichier</span>
-            </label>
-            <button id="demo" type="button" data-i18n="demo">Démonstration</button>
-          </div>
-          <p id="status" class="status" role="status" data-i18n="idle">Micro arrêté.</p>
-        </div>
-      </section>
-
-      <section class="readout">
-        <!-- The note name IS the announcement. The Hz line beside it moves on
-             every frame, so it sits outside this polite region: a reader
-             would hear a hundred numbers over the music. -->
-        <p id="note" class="note" aria-live="polite" aria-atomic="true"></p>
-        <p id="hz" class="hz"></p>
-        <div class="meter" aria-hidden="true"><div id="level" class="meter-fill"></div></div>
-      </section>
-
-      <section class="roll-section">
-        <h2 data-i18n="roll">Le direct</h2>
-        <div class="roll-frame">
-          <canvas
-            id="roll"
-            height="220"
-            data-i18n-aria="roll_aria"
-            aria-label="Le direct : la hauteur des notes dans le temps ; flèches : avancer ou reculer d’une seconde."
-          ></canvas>
-        </div>
-        <p id="clock" class="roll-clock" hidden>
-          <span id="clock-pos">0:00.0</span>
-          <span class="clock-sep">/</span>
-          <span id="clock-total">0:00.0</span>
-        </p>
-        <div class="hints">
-          <p data-i18n="hint_space">Espace : écouter, puis arrêter.</p>
-          <p data-i18n="hint_seek">Clic sur le graphique, ou flèches : écouter à partir de cette seconde.</p>
-        </div>
-      </section>
-
-      <section class="notes-section">
-        <div class="notes-head">
-          <h2 data-i18n="notes">Notes</h2>
-          <div class="notes-actions">
-            <button id="listen" type="button" disabled data-i18n="listen">Écouter la prise</button>
-            <button id="voice" type="button" disabled data-i18n="listen_voice">Voix + piano</button>
-            <button id="export" type="button" disabled data-i18n="export">Exporter le MIDI</button>
-            <button id="bundle" type="button" disabled data-i18n="bundle">Tout télécharger (.zip)</button>
-          </div>
-        </div>
-        <div class="balance-row">
-          <span class="balance-end" data-i18n="balance_piano">Piano</span>
-          <input
-            id="balance"
-            type="range"
-            min="0"
-            max="100"
-            step="5"
-            value="50"
-            data-i18n-aria="balance"
-          />
-          <span class="balance-end" data-i18n="balance_voice">Voix</span>
-          <button id="balance-reset" class="balance-reset" type="button" data-i18n="balance_reset">Réinitialiser</button>
-        </div>
-        <div id="notes-table" class="table-scroll" tabindex="0">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">#</th>
-                <th scope="col" data-i18n="col_start">Début</th>
-                <th scope="col" data-i18n="col_dur">Durée</th>
-                <th scope="col" data-i18n="col_note">Note</th>
-                <th scope="col" data-i18n="col_cents">Cents</th>
-                <th scope="col" data-i18n="col_voice">Voix</th>
-              </tr>
-            </thead>
-            <tbody id="rows"></tbody>
-          </table>
-        </div>
-        <p id="intonation" class="intonation" hidden></p>
-        <p id="registers" class="intonation" hidden></p>
-        <p id="position" class="intonation" hidden></p>
-        <p id="empty" class="fineprint" data-i18n="empty">Aucune note.</p>
-      </section>
-
       <footer class="footer">
-        <p class="fineprint" data-i18n="file_note">La page écrit ce qu’elle entend (début, durée, hauteur, justesse). Tempo, mesure et tonalité viennent de l’application de bureau. Le MIDI exporté bat à 120 BPM.</p>
-        <p class="fineprint" data-i18n="fineprint">Rien ne sort de votre ordinateur. Le micro est pris tel quel, sans filtre.</p>
+        <p class="fineprint" data-i18n="file_note">La page mesure la hauteur et la justesse. Le tempo, la mesure et la tonalité viennent du bureau ; le MIDI bat à 120 BPM.</p>
+        <p class="fineprint" data-i18n="fineprint">Rien ne sort de votre ordinateur. Le micro est enregistré brut, sans filtre.</p>
       </footer>
     </main>
 

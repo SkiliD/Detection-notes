@@ -269,6 +269,42 @@ def test_one_sentence_per_present_cause_only():
     assert "49" in lines[4]  # 48.6 -> 49
 
 
+def test_a_single_note_cause_uses_the_singular_sentence():
+    lines = explain(_block(off1=1, moved=1, absorbed=1, contours=1))
+    text = "\n".join(lines)
+    assert "(s)" not in text
+    assert "1 note" in lines[1]
+    assert "1 note" in lines[2]
+    assert "1 note" in lines[3]
+    assert "1 note" in lines[4]
+
+
+def test_the_singular_explanations_hold_in_english():
+    from v2m.core.i18n import set_language
+
+    set_language("en")
+    try:
+        lines = explain(_block(off1=1, moved=1, absorbed=1, contours=1))
+        text = "\n".join(lines)
+        assert "(s)" not in text
+        assert "1 note" in lines[1]
+        assert "1 note" in lines[2]
+        assert "1 note" in lines[3]
+        assert "1 note" in lines[4]
+    finally:
+        set_language("fr")
+
+
+def test_many_note_causes_use_the_plural_sentence():
+    lines = explain(_block(off1=2, moved=2, absorbed=2, contours=2))
+    text = "\n".join(lines)
+    assert "(s)" not in text
+    assert "2 notes" in lines[1]
+    assert "2 notes" in lines[2]
+    assert "2 notes" in lines[3]
+    assert "2 notes" in lines[4]
+
+
 def test_an_absent_cause_never_gets_a_sentence():
     lines = explain(_block(off1=0, moved=0, absorbed=0, contours=0, rate=0.0))
     # head alone: the gap decomposes to nothing, the explainer stays honest
@@ -279,3 +315,43 @@ def test_the_off1_family_reads_as_a_rounding_not_a_mistake():
     line = explain(_block(moved=0, absorbed=0))[1]
     # the sentence names the recadre/rounding nature (fr or en per language)
     assert ("arrondi" in line) or ("rounding" in line)
+
+
+def test_nearest_final_agrees_with_the_linear_scan_on_ties_and_unsorted():
+    finals = [
+        FakeNote(0.00, 0.40, 60),
+        FakeNote(0.50, 0.90, 62),
+        FakeNote(1.00, 1.40, 64),
+        FakeNote(1.50, 1.90, 65),
+    ]
+    lives = [FakeNote(0.26, 0.60, 60), FakeNote(1.24, 1.60, 64), FakeNote(5.00, 5.30, 67)]
+
+    def naive(live_list, final_list):
+        out = []
+        for live in live_list:
+            best = min(final_list, key=lambda fn: abs(fn.start - live.start))
+            shift = float(best.start) - float(live.start)
+            if best.midi == live.midi and abs(shift) <= 0.12:
+                continue
+            reason = (
+                "off1"
+                if abs(int(best.midi) - int(live.midi)) == 1 and abs(shift) <= 0.12
+                else "moved"
+            )
+            out.append((live.start, best.start, round(shift, 4), reason))
+        return out
+
+    def got(live_list, final_list):
+        return [
+            (m.live.start, m.final.start, m.onset_shift_s, m.reason)
+            for m in match(live_list, final_list, window=0.12)
+        ]
+
+    # sorted finals take the bisect path — same result as the linear scan
+    assert got(lives, finals) == naive(lives, finals)
+    # an exact tie (0.75 is 0.25 from both 0.50 and 1.00) keeps the EARLIER final
+    (m,) = match([FakeNote(0.75, 1.00, 60)], finals, window=0.12)
+    assert m.final.start == 0.50
+    # unsorted finals fall back to the linear scan — same result again
+    shuffled = [finals[2], finals[0], finals[3], finals[1]]
+    assert got(lives, shuffled) == naive(lives, shuffled)

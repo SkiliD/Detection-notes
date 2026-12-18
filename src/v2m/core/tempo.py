@@ -11,6 +11,7 @@ import numpy as np
 from .meter import dotted_pulse_tempo
 
 BPM_RANGE = (60.0, 180.0)  # beat-track fallback range (a lone voice halves/doubles)
+MIN_NOTES_FOR_TEMPO_REFINE = 3  # below this, onset refinement cannot mean anything
 
 # The refine scan's one-entry cache (see refine_bpm_with_onsets): a repeated
 # call with unchanged onsets/parameters re-answers without re-scanning.
@@ -46,9 +47,15 @@ def detect_tempo(
         candidates = [bpm, bpm * 2, bpm / 2, bpm * 2 / 3, bpm * 3 / 2]
         valid = [b for b in candidates if lo <= b <= hi]
         if valid:
-            bpm = valid[0]
+            accepted = valid[0]
         else:
-            bpm = float(np.clip(bpm, lo, hi))
+            accepted = float(np.clip(bpm, lo, hi))
+        if accepted != bpm:
+            # the beat times were spaced at the REJECTED bpm: rescale their
+            # spacing to the accepted one (they stay anchored at t=0), so a
+            # TempoResult never reports a bpm its beats contradict
+            beat_times = beat_times * (bpm / accepted)
+            bpm = accepted
     return TempoResult(bpm=round(bpm, 1), beats=np.asarray(beat_times, dtype=float))
 
 
@@ -170,4 +177,26 @@ def refine_bpm_with_onsets(
     _REFINE_CACHE.clear()
     _REFINE_CACHE[key] = best_bpm
     return best_bpm
+
+
+def refine_for_notes(notes, tempo: TempoResult | None, duration_s: float) -> TempoResult | None:
+    """The take's final tempo, refined on its own note onsets.
+
+    `beat_track` returns a ROUNDED bpm (e.g. 117.5 for a true 120), and figure
+    labeling plus the score fragment on a grid off by 1-2 %. The refine fixes
+    that; a dotted pulse is corrected AFTER it, because beat_track lands on an
+    integer multiple of the dotted pulse and the refine stays exact on that
+    grid. The beats are then rebuilt from the refined bpm, so no `TempoResult`
+    reports a bpm its beats contradict.
+
+    Fewer than `MIN_NOTES_FOR_TEMPO_REFINE` notes cannot mean a tempo, so the
+    caller's reading comes back untouched (or None, when there was none).
+    """
+    if tempo is None or tempo.bpm <= 0 or len(notes) < MIN_NOTES_FOR_TEMPO_REFINE:
+        return tempo
+    refined = refine_bpm_with_onsets(np.array([n.start for n in notes], dtype=float), tempo.bpm)
+    refined = dotted_pulse_tempo(notes, refined)
+    t0 = float(tempo.beats[0]) if len(tempo.beats) else 0.0
+    beat_times = np.arange(t0, duration_s, 60.0 / refined)
+    return TempoResult(bpm=round(refined, 2), beats=beat_times)
 

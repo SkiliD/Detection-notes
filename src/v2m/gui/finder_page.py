@@ -45,7 +45,7 @@ signals there and renders the session's failure.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, cast
+from typing import TYPE_CHECKING, Callable, ClassVar, cast
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -67,6 +67,7 @@ from .finder_session import FinderSession
 from .keyboard import PianoView
 from .meters import LevelMeter, TuningMeter
 from .mic_session import MicSession
+from .retheme import retheme_tree
 from .widgets import (
     action_button_style,
     cents_deviation,
@@ -82,28 +83,34 @@ if TYPE_CHECKING:
 # an answer, and a first-run page must not shout one it does not have.
 def finder_note_style() -> str:
     """Style the answer note with the current theme's prominent text color."""
-    return f"font-size: 34pt; font-weight: bold; color: {widgets.NOTE_TEXT_COLOR};"
+    return (
+        f"font-size: {widgets.TYPE_DISPLAY:g}pt; font-weight: bold; "
+        f"color: {widgets.NOTE_TEXT_COLOR};"
+    )
 
 
 def finder_idle_style() -> str:
     """Keep an idle prompt quiet while respecting the active text palette."""
-    return f"font-size: 15pt; font-style: italic; color: {widgets.TEXT_FAINT};"
+    return f"font-size: {widgets.TYPE_SECTION:g}pt; color: {widgets.TEXT_FAINT};"
 
 
 # The answer card is a reading column, not a page-wide table: bounded so
 # the needle keeps a readable scale on a wide window.
 ANSWER_CARD_MAX_W = 620
 def caption_style() -> str:
-    return f"color: {widgets.TEXT_DIM}; font-size: 9pt;"
+    return f"color: {widgets.TEXT_DIM}; font-size: {widgets.TYPE_CAPTION:g}pt;"
 
 
 def chip_style() -> str:
     return (
         "QPushButton {"
         f" background: {widgets.BG_CARD}; border: 1px solid {widgets.BORDER}; "
-        f"border-radius: 2px; padding: 3px 12px; font-weight: bold; color: {widgets.TEXT};"
+        f"border-radius: 12px; padding: 3px 12px; font-weight: bold; color: {widgets.TEXT};"
         "}"
-        f"QPushButton:hover, QPushButton:focus {{ border-color: {widgets.ACCENT}; }}"
+        f"QPushButton:hover {{ border-color: {widgets.TEXT}; }}"
+        # The shell's focus ring, not a second hover: the padding pays for
+        # the 2 px edge, so focusing a filter chip never grows the row.
+        f"QPushButton:focus {{ border: 2px dashed {widgets.TEXT}; padding: 2px 11px; }}"
     )
 # The keyboard's spans, in the order the selector lists them: a singer
 # reads a voice range (three octaves around the sung register), a low
@@ -118,6 +125,19 @@ _UNSET = object()
 
 class FinderPage(QWidget):
     """Build, run and render the finder — the page IS the feature."""
+
+    SURFACE: ClassVar[frozenset[str]] = frozenset(
+        {
+            "capture_endpoint_name",
+            "leave",
+            "open",
+            "refresh_theme",
+            "retranslate",
+            "set_driver_effects",
+            "set_input_device_status",
+            "set_note",
+        }
+    )
 
     def __init__(
         self,
@@ -293,7 +313,7 @@ class FinderPage(QWidget):
         self.history_row = QWidget()
         self._history_layout = QHBoxLayout(self.history_row)
         self._history_layout.setContentsMargins(0, 0, 0, 0)
-        self._history_layout.setSpacing(6)
+        self._history_layout.setSpacing(widgets.SPACE_TIGHT)
         self._history_layout.addStretch(1)
         self._history_layout.addStretch(1)
         root.addWidget(self.history_row)
@@ -353,6 +373,11 @@ class FinderPage(QWidget):
         """The capture thread, for callers that must stop and wait (tests)."""
         return self.mic.thread
 
+    def capture_endpoint_name(self) -> str:
+        """The endpoint name of the finder's current capture thread, or empty."""
+        thread = self.thread
+        return thread.device_name if thread is not None else ""
+
     @property
     def history_chips(self) -> tuple[QPushButton, ...]:
         """The history's chips, oldest first — what a Tab walk reaches."""
@@ -370,6 +395,10 @@ class FinderPage(QWidget):
         self._audition_note(0)  # stop the currently auditioned key
         self._go_home()
 
+    def retheme(self) -> None:
+        """Re-ink the page's painted widgets from the active palette."""
+        retheme_tree(self)
+
     def refresh_theme(self) -> None:
         """Reapply local theme-dependent colors and redraw the finder views."""
         self.label_state.setStyleSheet(caption_style())
@@ -384,8 +413,9 @@ class FinderPage(QWidget):
         self.label_note.setStyleSheet(
             finder_note_style() if self.session.display is not None else finder_idle_style()
         )
-        self.label_tuning.setStyleSheet(f"color: {widgets.TEXT}; font-size: 11pt;")
-        self.tuning.update()
+        self.label_tuning.setStyleSheet(
+            f"color: {widgets.TEXT}; font-size: {widgets.TYPE_BODY:g}pt;"
+        )
         self.level.refresh_theme()
         self._refresh_history(force=True)
         self.update()
@@ -609,7 +639,9 @@ class FinderPage(QWidget):
         if cents is None:
             self.label_tuning.setText("")
             return
-        self.label_tuning.setStyleSheet(f"color: {widgets.TEXT}; font-size: 11pt;")
+        self.label_tuning.setStyleSheet(
+            f"color: {widgets.TEXT}; font-size: {widgets.TYPE_BODY:g}pt;"
+        )
         self.label_tuning.setText(
             f"{format_number(cents, 0, sign=True)} ¢ — {tuning_advice(cents)}"
         )

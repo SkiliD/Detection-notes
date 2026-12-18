@@ -54,6 +54,9 @@ from .compare import breakdown
 # The mic's rate: a real capture opens its device there, so a replay does
 # too (LiveCapture resamples to the analysis rate exactly as for a voice).
 REPLAY_SR = 44_100
+REPLAY_DEADLINE_MIN_S = 30.0  # a replay never waits less than this…
+REPLAY_DEADLINE_S_PER_AUDIO_S = 2.5  # …nor more than this per second of audio
+REPLAY_POLL_S = 0.01  # delivery poll interval
 
 # Changes to any of these sources can change a replayed live or final
 # reading. Keep the set beside the fingerprint that consumes it.
@@ -166,20 +169,12 @@ def _final_reading(take, wav_path: Path, y: np.ndarray):
     re-detected (cheap, librosa beat_track — a fraction of pYIN) because it
     is the caller's argument to the seam, not part of the evidence.
     """
-    from .pipeline import (
-        LIVE_CONF,
-        AnalyzeOptions,
-        cached_observation,
-        detect_tempo,
-        interpret_observation,
-    )
+    from .observation import VoiceObservation
+    from .pipeline import AnalyzeOptions, detect_tempo, interpret_observation
 
-    try:
-        cached = cached_observation(
-            str(wav_path), y, audio_io.SR, AnalyzeOptions(min_conf=LIVE_CONF)
-        )
-    except Exception:
-        cached = None  # a corrupt cache is worth exactly a missing one
+    cached = VoiceObservation.load_cache(
+        str(wav_path), audio_io.SR, len(y) / audio_io.SR, use_attacks=True
+    )
     if cached is not None:
         try:
             tempo = detect_tempo(y, audio_io.SR)
@@ -187,27 +182,19 @@ def _final_reading(take, wav_path: Path, y: np.ndarray):
                 cached,
                 tempo=tempo,
                 source="live",
-                opts=AnalyzeOptions(min_conf=LIVE_CONF),
+                opts=AnalyzeOptions(),
                 report=lambda f, m: None,
             )
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError):
             pass  # fall through to finalize — same rule as a missing cache
     result = take.finalize()[0]
     # seed the take's evidence cache: THIS replay's pYIN pass becomes the
     # NEXT analysis's fast path (the same auto-save `analyze_file`
-    # performs). Best-effort twice over — a read-only folder or an
-    # observation the result does not carry changes nothing today.
-    try:
-        observation = getattr(result, "observation", None)
-        if observation is not None:
-            stat = wav_path.stat()
-            observation.source_size = stat.st_size
-            observation.source_mtime = stat.st_mtime
-            from .takes import evidence_path
-
-            observation.save(evidence_path(wav_path))
-    except Exception:
-        pass
+    # performs). The cache verb is best-effort: an absent observation on
+    # the result or an unwritten cache changes nothing today.
+    observation = getattr(result, "observation", None)
+    if observation is not None:
+        observation.save_cache(wav_path)
     return result
 
 
@@ -235,7 +222,9 @@ def replay_take(
     factory = stream_factory or _fake_input_stream(y, REPLAY_SR, stop, finished=finished)
     take = LiveTake(stream_factory=factory)
     audio_s = len(y) / REPLAY_SR
-    deadline = time.monotonic() + max(30.0, audio_s * 2.5)
+    deadline = time.monotonic() + max(
+        REPLAY_DEADLINE_MIN_S, audio_s * REPLAY_DEADLINE_S_PER_AUDIO_S
+    )
     try:
         take.start()
         if output_factory is not None:
@@ -253,7 +242,7 @@ def replay_take(
                 raise RuntimeError("Replay capture stopped before delivery completed")
             if time.monotonic() > deadline:
                 raise TimeoutError("Replay delivery did not complete before its deadline")
-            time.sleep(0.01)
+            time.sleep(REPLAY_POLL_S)
     finally:
         # This drains captured blocks and flushes the held note before snapshotting.
         signal = take.stop()

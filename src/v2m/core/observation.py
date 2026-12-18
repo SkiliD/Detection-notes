@@ -5,7 +5,10 @@ reading of it:
 
 - the pitch curve, **cleaned** (`clean_pitch`: octave-jump median, unvoiced
   frames masked, the derivative transition mask computed) — the curve a
-  segmenter can actually be run on, and the only curve the analysis keeps;
+  segmenter can actually be run on, and the only curve segmentation reads;
+- the **fine curve** (`PitchTrack.fine_hz`): the same frames read by YIN's
+  parabolic interpolation for the intonation report. It is measurement
+  evidence, never a segmentation or label input (ADR 0049);
 - the **attacks** (`onsets.detect_attacks`, or None when the caller asked for
   geometry only);
 - the **frame clock** (`sample_rate`, `frame_dt`): how long one pitch frame
@@ -15,8 +18,8 @@ reading of it:
   quantizes per note. It is deliberately NOT merged with the offline
   detector's 20 ms envelope: accents and attack picking are two different
   measures, kept separate from attack picking;
-- the take's measured **tuning offset**, filled by `notes.interpret` (the
-  only side effect, documented and idempotent).
+- the take's measured **tuning offset and its ambiguity**, filled by
+  `notes.interpret` (the only side effect, documented and idempotent).
 
 `pipeline.analyze_signal` builds one observation per signal with
 `from_signal` and hands it to `notes.interpret`; the object travels on
@@ -37,9 +40,10 @@ import numpy as np
 from .music import PIANO_MAX_MIDI, PIANO_MIN_MIDI, hz_to_midi
 from .onsets import ACCENT_HOP, Attacks, accent_envelope, detect_attacks
 from .pitch import PitchTrack, track_pitch_offline
+from .takes import evidence_path
 
-DEFAULT_MIN_CONF = 0.6
 DEFAULT_GAP_S = 0.050  # gaps < 50 ms are interpolated
+CACHE_DURATION_TOL_S = 0.05  # a cached observation matches a take within this duration
 # f0 stabilization: a frame whose |df0/dt| exceeds this (semitones/second)
 # is a TRANSITION (portamento ramp, note hand-over), not a plateau. The
 # threshold sits ABOVE the vibrato peaks and BELOW the true ramps, both
@@ -54,7 +58,18 @@ TRANSITION_ST_S = 40.0
 # Version 4 requires independent audible islands in the swallow rescue:
 # earlier cached curves may bridge silence, so they cannot serve a fresh
 # reading (the cache saves time, never changes the engine's decisions).
-FORMAT_VERSION = 5
+# Version 5 added the voice-contextualized attack selection (ALG02).
+# Version 6 makes the rescue evidence-carrying: only frames a periodic
+# short window covers are grafted, and their confidence is 1 − that
+# reading's measured d' (not a constant 1.0).
+# Version 7 adds the tuning offset's ambiguity flag: a near-cut offset is
+# reported but not absorbed, so an old cached reading cannot stand in for
+# the new interpretation.
+# Version 8 adds the high-resolution YIN curve and its reported tuning offset:
+# an old cache has no fine measurement and would print the pYIN grid.
+# Version 9 centres the low-rumble HF check on pYIN's frame and checks every
+# finite low read: an old cache can carry a low reading the gate now rejects.
+FORMAT_VERSION = 9
 
 
 @dataclass
@@ -74,6 +89,15 @@ class VoiceObservation:
     accent_envelope: np.ndarray | None = None  # smoothed RMS per accent hop
     accent_hop: int = ACCENT_HOP  # samples per accent-envelope frame
     tuning_offset_st: float = 0.0  # measured by interpret (never by hand)
+    # True when the measured offset is NOT safely absorbable (the take sits
+    # at the semitone cut or beyond TUNING_OFFSET_MAX_ST); the notes were
+    # rounded WITHOUT it. Persisted so a cached reading keeps the fact.
+    tuning_offset_ambiguous: bool = False
+    # The take's offset measured on the high-resolution plateau pitches. It is
+    # a REPORTING measurement: the labels and `Note.deviation` still use the
+    # pYIN offset above, so resolving the intonation never re-keys a note.
+    # None when the fine curve is absent or its estimate is not absorbable.
+    tuning_offset_fine_st: float | None = None
     # Provenance of the take this evidence came from, filled by `save` when
     # the sibling audio is available: what makes a CACHED observation valid
     # for an audio file (same size, same mtime) rather than a guess. Zero
@@ -86,17 +110,15 @@ class VoiceObservation:
         cls,
         y: np.ndarray,
         sr: int,
-        min_conf: float = DEFAULT_MIN_CONF,
         use_attacks: bool = True,
     ) -> "VoiceObservation":
         """Listen once: pYIN, the evidence gates, the cleanup and the clock.
 
-        `min_conf` is passed to `clean_pitch`, which accepts it for API
-        stability and does NOT apply it as a hard mask (ADR 0005) — the
-        parameter stays so the pipeline keeps one policy object.
+        The voicing probability stays as evidence (ADR 0005): `clean_pitch`
+        masks only unvoiced frames, never a confidence threshold.
         """
         track = track_pitch_offline(y, sr)
-        clean_pitch(track, min_conf=min_conf)
+        clean_pitch(track)
         attacks = detect_attacks(y, sr) if use_attacks else None
         times = track.times
         frame_dt = float(np.median(np.diff(times))) if len(times) > 1 else 0.01
@@ -128,6 +150,11 @@ class VoiceObservation:
             "pitch_times": np.asarray(self.pitch.times),
             "pitch_hz": np.asarray(self.pitch.hz),
             "pitch_confidence": np.asarray(self.pitch.confidence),
+            "pitch_fine_hz": (
+                np.asarray(self.pitch.fine_hz)
+                if self.pitch.fine_hz is not None
+                else np.zeros(0, dtype=float)
+            ),
             "pitch_transition": (
                 np.asarray(transition) if transition is not None else np.zeros(0, dtype=bool)
             ),
@@ -147,6 +174,10 @@ class VoiceObservation:
             "frame_dt": self.frame_dt,
             "accent_hop": self.accent_hop,
             "tuning_offset_st": self.tuning_offset_st,
+            "tuning_offset_ambiguous": 1 if self.tuning_offset_ambiguous else 0,
+            "tuning_offset_fine_st": (
+                self.tuning_offset_fine_st if self.tuning_offset_fine_st is not None else np.nan
+            ),
             "has_attacks": 1 if self.attacks is not None else 0,
             "format_version": FORMAT_VERSION,
             "source_size": self.source_size,
@@ -170,40 +201,50 @@ class VoiceObservation:
         stay able to read evidence one version old).
         """
         with np.load(path, allow_pickle=False) as data:
-            files = set(data.files)
+            return cls._from_npz(data)
 
-            def scalar(key: str, default: int = 0) -> int:
-                return int(data[key]) if key in files else default
+    @classmethod
+    def _from_npz(cls, data) -> "VoiceObservation":
+        """Build from an OPEN `np.load` handle (the cache reads one file once)."""
+        files = set(data.files)
 
-            def fscalar(key: str, default: float = 0.0) -> float:
-                return float(data[key]) if key in files else default
+        def scalar(key: str, default: int = 0) -> int:
+            return int(data[key]) if key in files else default
 
-            transition = data["pitch_transition"]
-            track = PitchTrack(
-                times=data["pitch_times"],
-                hz=data["pitch_hz"],
-                confidence=data["pitch_confidence"],
-                transition=transition if transition.size else None,
+        def fscalar(key: str, default: float = 0.0) -> float:
+            return float(data[key]) if key in files else default
+
+        transition = data["pitch_transition"]
+        fine = data["pitch_fine_hz"] if "pitch_fine_hz" in files else np.zeros(0)
+        track = PitchTrack(
+            times=data["pitch_times"],
+            hz=data["pitch_hz"],
+            confidence=data["pitch_confidence"],
+            transition=transition if transition.size else None,
+            fine_hz=fine if fine.size else None,
+        )
+        attacks: Attacks | None = None
+        if int(data["has_attacks"]):
+            attacks = Attacks(
+                times=data["attacks_times"],
+                strengths=data["attacks_strengths"],
             )
-            attacks: Attacks | None = None
-            if int(data["has_attacks"]):
-                attacks = Attacks(
-                    times=data["attacks_times"],
-                    strengths=data["attacks_strengths"],
-                )
-            env = data["accent_envelope"]
-            return cls(
-                pitch=track,
-                attacks=attacks,
-                duration_s=float(data["duration_s"]),
-                sample_rate=int(data["sample_rate"]),
-                frame_dt=float(data["frame_dt"]),
-                accent_envelope=env if env.size else None,
-                accent_hop=int(data["accent_hop"]),
-                tuning_offset_st=float(data["tuning_offset_st"]),
-                source_size=scalar("source_size"),
-                source_mtime=fscalar("source_mtime"),
-            )
+        env = data["accent_envelope"]
+        fine_offset = fscalar("tuning_offset_fine_st", float("nan"))
+        return cls(
+            pitch=track,
+            attacks=attacks,
+            duration_s=float(data["duration_s"]),
+            sample_rate=int(data["sample_rate"]),
+            frame_dt=float(data["frame_dt"]),
+            accent_envelope=env if env.size else None,
+            accent_hop=int(data["accent_hop"]),
+            tuning_offset_st=float(data["tuning_offset_st"]),
+            tuning_offset_ambiguous=bool(scalar("tuning_offset_ambiguous")),
+            tuning_offset_fine_st=fine_offset if np.isfinite(fine_offset) else None,
+            source_size=scalar("source_size"),
+            source_mtime=fscalar("source_mtime"),
+        )
 
     def matches_take(self, audio: str | Path, sr: int, duration_s: float) -> bool:
         """Can this evidence replace pYIN for THIS audio file?
@@ -220,7 +261,7 @@ class VoiceObservation:
         """
         if self.sample_rate != sr:
             return False
-        if abs(self.duration_s - duration_s) > 0.05:
+        if abs(self.duration_s - duration_s) > CACHE_DURATION_TOL_S:
             return False
         if self.source_size or self.source_mtime:
             audio_path = Path(audio)
@@ -230,14 +271,69 @@ class VoiceObservation:
             return stat.st_size == self.source_size and stat.st_mtime == self.source_mtime
         return True
 
+    @classmethod
+    def load_cache(
+        cls,
+        audio: str | Path,
+        sr: int,
+        duration_s: float,
+        use_attacks: bool,
+    ) -> "VoiceObservation | None":
+        """The take's cached evidence, or None when it cannot serve.
 
-def clean_pitch(track, min_conf: float = DEFAULT_MIN_CONF) -> None:
+        The cache saves time, never changes a reading: an absent, unreadable
+        or another-layout `.npz`, another take (rate, duration, size+mtime)
+        or missing attacks when they are asked all return None and the caller
+        rebuilds the evidence with `from_signal`. `load` stays tolerant — the
+        reinterpret tool re-reads evidence one version old — while the layout
+        guard belongs to the cache alone. `use_attacks` compares the PRESENCE
+        of attacks (None <-> not-None), never their count: an empty count is
+        legitimate evidence.
+        """
+        cache = evidence_path(audio)
+        if not cache.exists():
+            return None
+        try:
+            # one open handle serves both the version probe and the load:
+            # the .npz is read once, not twice
+            with np.load(cache, allow_pickle=False) as data:
+                version = int(data["format_version"]) if "format_version" in set(data.files) else 0
+                if version != FORMAT_VERSION:
+                    return None
+                observation = cls._from_npz(data)
+        except (OSError, ValueError, KeyError):
+            # an unreadable cache is an absent cache: NEVER let a corrupt file
+            # cost the user their analysis
+            return None
+        if not observation.matches_take(audio, sr, duration_s):
+            return None
+        if use_attacks != (observation.attacks is not None):
+            return None
+        return observation
+
+    def save_cache(self, audio: str | Path) -> None:
+        """Record the audio's provenance and write this evidence beside it.
+
+        Best-effort by contract: any write failure is silent — a read-only
+        folder or a failed `stat` must never cost a reading. `matches_take`
+        validates the cache through this same size+mtime.
+        """
+        try:
+            stat = Path(audio).stat()
+            self.source_size = stat.st_size
+            self.source_mtime = stat.st_mtime
+            self.save(evidence_path(audio))
+        except Exception:
+            pass
+
+
+def clean_pitch(track) -> None:
     """Median filter against octave jumps + masking of unvoiced frames.
 
     Modifies track.hz / track.confidence in place.
 
-    `min_conf` is accepted for API stability but is NOT applied as a hard
-    mask, and that refusal is measured, twice: pYIN scores every TRANSITION
+    No confidence threshold is applied as a hard mask, and that refusal is
+    measured, twice: pYIN scores every TRANSITION
     frame low (a glide in a 93 ms window is noise — measured on the truth
     harness, every frame of a 250 ms portamento carries vprob 0.016-0.62)
     while a breath ON a held note scores 0.49-0.59. Any threshold that
@@ -247,8 +343,10 @@ def clean_pitch(track, min_conf: float = DEFAULT_MIN_CONF) -> None:
     and broke a measure closure (102/96 divisions) — refused. The mask
     therefore only drops UNVOICED frames (`confidence == 0`, i.e. no f0):
     with the old binary flag it was already a no-op, and the voicing doubt
-    now travels OUT instead — Note.confidence carries the real vprob, so
-    report.json, the MIDI velocities and the MusicXML colors mean something.
+    now travels OUT instead — Note.confidence carries the frame's measured
+    voicing evidence (pYIN's vprob, or 1 − the rescue's short-window d'),
+    so report.json, the MIDI velocities and the MusicXML colors mean
+    something.
     """
     hz = track.hz.copy()
     voiced = ~np.isnan(hz) & (track.confidence > 0.0)

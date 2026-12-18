@@ -203,3 +203,12 @@ def test_the_staff_takes_its_fallback_duration_from_the_grid():
     for dur_s in (100.0, 1.1, 0.5, 0.35, 0.01):
         w = notated_duration(_note(60, 0.0, dur_s), grid)
         assert w == grid.written(dur_s)
+
+
+def test_every_beat_unit_has_a_slot_duration():
+    # the full denominator table: a hand-built meter never KeyErrors
+    assert Meter(4, 16).slot_quarters == 0.25
+    assert Meter(4, 16).measure_quarters == 1.0
+    assert Meter(2, 32).slot_quarters == 0.125
+    assert Meter(1, 1).slot_quarters == 4.0
+    assert Meter(6, 8).slot_quarters == 1.5  # the compound dotted beat is unchanged
